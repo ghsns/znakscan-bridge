@@ -1,0 +1,116 @@
+namespace ZnakScanBridge.App;
+
+internal sealed class CliOptions
+{
+    public string? ConfigPath { get; private set; }
+    public string? InDir { get; private set; }
+    public string? OutDir { get; private set; }
+    public string? ProcessedDir { get; private set; }
+    public int? Port { get; private set; }
+    public bool? DeleteAfterProcess { get; private set; }
+    public bool Headless { get; private set; }
+    public bool Minimized { get; private set; }
+    public bool ResetToken { get; private set; }
+    public int? RunSeconds { get; private set; }
+    public bool ShowHelp { get; private set; }
+    public string? Error { get; private set; }
+
+    public static CliOptions Parse(string[] args)
+    {
+        var result = new CliOptions();
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            string? value = null;
+            var eq = arg.IndexOf('=');
+            if (arg.StartsWith("--", StringComparison.Ordinal) && eq > 0)
+            {
+                value = arg[(eq + 1)..];
+                arg = arg[..eq];
+            }
+
+            string? NextValue()
+            {
+                if (value is not null)
+                    return value;
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    return args[++i];
+                return null;
+            }
+
+            switch (arg.ToLowerInvariant())
+            {
+                case "--config":
+                    result.ConfigPath = NextValue();
+                    break;
+                case "--in":
+                    result.InDir = NextValue();
+                    break;
+                case "--out":
+                    result.OutDir = NextValue();
+                    break;
+                case "--processed":
+                    result.ProcessedDir = NextValue();
+                    break;
+                case "--port":
+                    if (int.TryParse(NextValue(), out var port))
+                        result.Port = port;
+                    else
+                        result.Error = "Некорректный --port";
+                    break;
+                case "--delete-after-process":
+                    result.DeleteAfterProcess = true;
+                    break;
+                case "--keep-processed":
+                    result.DeleteAfterProcess = false;
+                    break;
+                case "--headless":
+                    result.Headless = true;
+                    break;
+                case "--minimized":
+                    result.Minimized = true;
+                    break;
+                case "--reset-token":
+                    result.ResetToken = true;
+                    break;
+                case "--run-seconds":
+                    if (int.TryParse(NextValue(), out var seconds) && seconds > 0)
+                        result.RunSeconds = seconds;
+                    else
+                        result.Error = "Некорректный --run-seconds";
+                    break;
+                case "--help":
+                case "-h":
+                case "/?":
+                    result.ShowHelp = true;
+                    break;
+                default:
+                    if (arg.StartsWith("--", StringComparison.Ordinal))
+                        result.Error ??= $"Неизвестный параметр: {arg}";
+                    break;
+            }
+        }
+
+        return result;
+    }
+
+    public static string HelpText =>
+        """
+        ZnakScan Bridge — локальный мост заданий для 1С/Excel и телефона.
+
+        Параметры:
+          --config <путь>        путь к config.json (по умолчанию %APPDATA%\ZnakScanBridge\config.json)
+          --in <папка>           папка входящих заданий
+          --out <папка>          папка результатов
+          --processed <папка>    папка обработанных заданий
+          --port <число>         порт HTTP (по умолчанию 8737)
+          --delete-after-process удалять задание после ack вместо перемещения в Processed
+          --keep-processed       перемещать задание в Processed (по умолчанию)
+          --headless             запуск без окна и трея (для тестов/сервиса)
+          --minimized            запуск свёрнутым в трей
+          --run-seconds <число>  выйти автоматически (headless)
+          --reset-token          сгенерировать новый токен при запуске
+          --help                 эта справка
+        """;
+}

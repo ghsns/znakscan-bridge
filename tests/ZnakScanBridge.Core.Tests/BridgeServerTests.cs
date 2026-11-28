@@ -1,0 +1,359 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace ZnakScanBridge.Core.Tests;
+
+public sealed class BridgeServerTests : IDisposable
+{
+    private readonly TempDir _temp = new();
+    private readonly ConfigStore _config;
+    private readonly TaskStore _tasks;
+    private readonly BridgeLog _log;
+    private readonly OperationLog _ops;
+    private readonly BridgeServer _server;
+    private readonly HttpClient _client;
+    private readonly HttpClient _anon;
+    private readonly int _port;
+    private readonly string _baseUrl;
+    private readonly string _inDir;
+
+    public BridgeServerTests()
+    {
+        _port = TestFiles.FreeTcpPort();
+        _baseUrl = $"http://127.0.0.1:{_port}/";
+        _config = new ConfigStore(_temp.Combine("config.json"), _temp.Path);
+        _config.Load();
+        _inDir = _config.Current.InDir;
+
+        _log = new BridgeLog(_temp.Combine("logs"));
+        _ops = new OperationLog();
+        _tasks = new TaskStore(
+            _config.Current.InDir,
+            _config.Current.OutDir,
+            _config.Current.ProcessedDir,
+            _config.StatePath,
+            new TaskStoreOptions { StableAge = TimeSpan.Zero },
+            log: _log);
+
+        _server = new BridgeServer(_config, _tasks, _log, _ops, new BridgeServerOptions
+        {
+            ListenerPrefixes = new[] { _baseUrl },
+            Version = "test",
+        });
+
+        Assert.True(_server.Start(), _server.LastError);
+
+        _client = new HttpClient { BaseAddress = new Uri(_baseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        _client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", _config.Current.Token);
+        _anon = new HttpClient { BaseAddress = new Uri(_baseUrl), Timeout = TimeSpan.FromSeconds(20) };
+    }
+
+    private string WriteTask(string name = "task001.csv", string content = "code,value\r\n123,ok\r\n")
+    {
+        var path = Path.Combine(_inDir, name);
+        File.WriteAllText(path, content, new UTF8Encoding(false));
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(-2));
+        return path;
+    }
+
+    private static async Task<JsonDocument> JsonAsync(HttpResponseMessage response)
+    {
+        var text = await response.Content.ReadAsStringAsync();
+        return JsonDocument.Parse(text);
+    }
+
+    [Fact]
+    public async Task Health_WorksWithoutToken()
+    {
+        var response = await _anon.GetAsync("health");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var doc = await JsonAsync(response);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal("test", doc.RootElement.GetProperty("version").GetString());
+    }
+
+    [Fact]
+    public async Task Api_WithoutToken_Returns401()
+    {
+        foreach (var path in new[] { "status", "tasks", "task", "result" })
+        {
+            var response = path == "result"
+                ? await _anon.PostAsync("result", new StringContent(""))
+                : await _anon.GetAsync(path);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        var bad = new HttpRequestMessage(HttpMethod.Get, "status");
+        bad.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "not-the-token-1234567890");
+        var badResponse = await _client.SendAsync(bad);
+        Assert.Equal(HttpStatusCode.Unauthorized, badResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task Pair_WithToken_RecordsDevice_AndNeverEchoesToken()
+    {
+        var token = _config.Current.Token;
+        var body = JsonSerializer.Serialize(new { token, device = "Pixel 7", platform = "android" });
+        using var content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        var response = await _anon.PostAsync("pair", content);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(token, text);
+        using var doc = JsonDocument.Parse(text);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal("Pixel 7", doc.RootElement.GetProperty("device").GetProperty("name").GetString());
+
+        Assert.Single(_config.Current.PairedDevices);
+        Assert.Equal("Pixel 7", _config.Current.PairedDevices[0].Name);
+    }
+
+    [Fact]
+    public async Task Pair_WithBadToken_IsRejected()
+    {
+        using var content = new StringContent("{\"token\":\"wrong-token-12345678901234567890\"}",
+            Encoding.UTF8, "application/json");
+        var response = await _anon.PostAsync("pair", content);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(_config.Current.PairedDevices);
+    }
+
+    [Fact]
+    public async Task Pair_GetJson_ReturnsDevice()
+    {
+        var url = $"pair?token={Uri.EscapeDataString(_config.Current.Token)}&format=json&device=TestPhone";
+        var response = await _anon.GetAsync(url);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var doc = await JsonAsync(response);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal("TestPhone", doc.RootElement.GetProperty("device").GetProperty("name").GetString());
+        Assert.Single(_config.Current.PairedDevices);
+    }
+
+    [Fact]
+    public async Task FullQueueFlow_ClaimResultAck_AndNoReprocessing()
+    {
+        var content = "code,value\r\n111,ok\r\n";
+        var taskPath = WriteTask("task001.csv", content);
+
+        // List
+        var listResponse = await _client.GetAsync("tasks");
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+        using var listDoc = await JsonAsync(listResponse);
+        var tasks = listDoc.RootElement.GetProperty("tasks");
+        Assert.Equal(1, tasks.GetArrayLength());
+        var task = tasks[0];
+        var id = task.GetProperty("id").GetString()!;
+        Assert.Equal("task001.csv", task.GetProperty("file").GetString());
+        Assert.Equal(TestFiles.Sha256Hex(content), task.GetProperty("sha256").GetString());
+        Assert.Equal("pending", task.GetProperty("status").GetString());
+
+        // Claim by phone A
+        using var claimRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
+        claimRequest.Headers.Add("X-Device-Id", "phone-A");
+        var claimResponse = await _client.SendAsync(claimRequest);
+        Assert.Equal(HttpStatusCode.OK, claimResponse.StatusCode);
+        using var claimDoc = await JsonAsync(claimResponse);
+        Assert.Equal("claimed", claimDoc.RootElement.GetProperty("status").GetString());
+        Assert.True(claimDoc.RootElement.GetProperty("ttl_seconds").GetInt32() >= 600);
+
+        // Phone B cannot take it
+        using var claimBRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
+        claimBRequest.Headers.Add("X-Device-Id", "phone-B");
+        var claimBResponse = await _client.SendAsync(claimBRequest);
+        Assert.Equal(HttpStatusCode.Conflict, claimBResponse.StatusCode);
+        using var claimBDoc = await JsonAsync(claimBResponse);
+        Assert.Equal("already_claimed", claimBDoc.RootElement.GetProperty("error").GetString());
+
+        // Result bound to task id
+        var resultBytes = Encoding.UTF8.GetBytes("code,result\r\n123,ok\r\n");
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(id), "task_id");
+        var filePart = new ByteArrayContent(resultBytes);
+        filePart.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+        form.Add(filePart, "file", "result.csv");
+
+        var resultResponse = await _client.PostAsync($"result?task_id={id}", form);
+        Assert.Equal(HttpStatusCode.OK, resultResponse.StatusCode);
+        using var resultDoc = await JsonAsync(resultResponse);
+        Assert.True(resultDoc.RootElement.GetProperty("saved").GetBoolean());
+        Assert.Equal(id, resultDoc.RootElement.GetProperty("task_id").GetString());
+        var savedPath = resultDoc.RootElement.GetProperty("path").GetString()!;
+        Assert.True(File.Exists(savedPath));
+        Assert.Equal(resultBytes, await File.ReadAllBytesAsync(savedPath));
+
+        // Status includes result
+        var statusResponse = await _client.GetAsync($"tasks/{id}/status");
+        Assert.Equal(HttpStatusCode.OK, statusResponse.StatusCode);
+        using var statusDoc = await JsonAsync(statusResponse);
+        Assert.NotEqual(JsonValueKind.Null, statusDoc.RootElement.GetProperty("result_received_at").ValueKind);
+        Assert.Equal("claimed", statusDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
+
+        // Ack moves to Processed
+        var ackResponse = await _client.PostAsync($"tasks/{id}/ack", null);
+        Assert.Equal(HttpStatusCode.OK, ackResponse.StatusCode);
+        using var ackDoc = await JsonAsync(ackResponse);
+        Assert.Equal("done", ackDoc.RootElement.GetProperty("status").GetString());
+        var processedPath = ackDoc.RootElement.GetProperty("processed_path").GetString()!;
+        Assert.True(File.Exists(processedPath));
+        Assert.False(File.Exists(taskPath));
+
+        // Not offered again
+        var listAfter = await _client.GetAsync("tasks");
+        using var listAfterDoc = await JsonAsync(listAfter);
+        Assert.Equal(0, listAfterDoc.RootElement.GetProperty("count").GetInt32());
+
+        var statusAfter = await _client.GetAsync($"tasks/{id}/status");
+        using var statusAfterDoc = await JsonAsync(statusAfter);
+        Assert.Equal("done", statusAfterDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
+
+        // Idempotent ack
+        var ackAgain = await _client.PostAsync($"tasks/{id}/ack", null);
+        Assert.Equal(HttpStatusCode.OK, ackAgain.StatusCode);
+        using var ackAgainDoc = await JsonAsync(ackAgain);
+        Assert.True(ackAgainDoc.RootElement.GetProperty("already_done").GetBoolean());
+
+        // No token leaked in status
+        var fullStatus = await _client.GetStringAsync("status");
+        Assert.DoesNotContain(_config.Current.Token, fullStatus);
+    }
+
+    [Fact]
+    public async Task LongPoll_ReturnsWhenNewTaskAppears()
+    {
+        var longPoll = _client.GetAsync("tasks?wait=5");
+        await Task.Delay(300);
+
+        WriteTask("taskLP.csv");
+        _tasks.Refresh();
+
+        var response = await longPoll.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        var files = doc.RootElement.GetProperty("tasks").EnumerateArray()
+            .Select(t => t.GetProperty("file").GetString()).ToArray();
+        Assert.Contains("taskLP.csv", files);
+    }
+
+    [Fact]
+    public async Task TaskFile_CanBeDownloadedByNameAndId()
+    {
+        var content = "a,b\r\n1,2\r\n";
+        WriteTask("taskDL.csv", content);
+        var view = Assert.Single(_tasks.GetTasks());
+
+        var byName = await _client.GetAsync("task/file?name=taskDL.csv");
+        Assert.Equal(HttpStatusCode.OK, byName.StatusCode);
+        Assert.Equal(content, await byName.Content.ReadAsStringAsync());
+
+        var byId = await _client.GetAsync($"task/file?id={view.Id}");
+        Assert.Equal(HttpStatusCode.OK, byId.StatusCode);
+        Assert.Equal(content, await byId.Content.ReadAsStringAsync());
+
+        var traversal = await _client.GetAsync("task/file?name=" + Uri.EscapeDataString("..\\secret.csv"));
+        Assert.Equal(HttpStatusCode.BadRequest, traversal.StatusCode);
+    }
+
+    [Fact]
+    public async Task LegacyTaskEndpoint_ReturnsPendingMetadata()
+    {
+        var content = "x,y\r\n1,2\r\n";
+        WriteTask("taskLegacy.csv", content);
+
+        var response = await _client.GetAsync("task");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("taskLegacy.csv", doc.RootElement.GetProperty("name").GetString());
+        Assert.Equal(TestFiles.Sha256Hex(content), doc.RootElement.GetProperty("sha256").GetString());
+        Assert.Equal("pending", doc.RootElement.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task Result_RequiresTaskReference()
+    {
+        using var form = new MultipartFormDataContent();
+        var file = new ByteArrayContent(Encoding.UTF8.GetBytes("a,b\r\n"));
+        file.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+        form.Add(file, "file", "r.csv");
+
+        var response = await _client.PostAsync("result", form);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Result_RejectsUnsupportedExtension()
+    {
+        WriteTask("taskExt.csv");
+        var id = _tasks.GetTasks().Single().Id;
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(id), "task_id");
+        var file = new ByteArrayContent(Encoding.UTF8.GetBytes("data"));
+        file.Headers.ContentType = new MediaTypeHeaderValue("text/plain");
+        form.Add(file, "file", "result.txt");
+
+        var response = await _client.PostAsync($"result?task_id={id}", form);
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Status_ListsInOutAndRecent()
+    {
+        WriteTask("taskStatus.csv");
+        _tasks.GetTasks();
+
+        var response = await _client.GetAsync("status");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.True(doc.RootElement.TryGetProperty("in_dir", out _));
+        Assert.True(doc.RootElement.TryGetProperty("out_dir", out _));
+        Assert.True(doc.RootElement.TryGetProperty("processed_dir", out _));
+        Assert.True(doc.RootElement.TryGetProperty("recent", out _));
+        Assert.True(doc.RootElement.GetProperty("in_files").GetArrayLength() >= 1);
+    }
+
+    [Fact]
+    public async Task OversizedMultipart_Returns413()
+    {
+        var port = TestFiles.FreeTcpPort();
+        var prefix = $"http://127.0.0.1:{port}/";
+        using var server = new BridgeServer(_config, _tasks, _log, _ops, new BridgeServerOptions
+        {
+            ListenerPrefixes = new[] { prefix },
+            Version = "test",
+            MaxUploadBytes = 512,
+        });
+        Assert.True(server.Start(), server.LastError);
+
+        using var client = new HttpClient { BaseAddress = new Uri(prefix) };
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", _config.Current.Token);
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("pkg_x"), "task_id");
+        var file = new ByteArrayContent(new byte[4096]);
+        file.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+        form.Add(file, "file", "big.csv");
+
+        var response = await client.PostAsync("result?task_id=pkg_x", form);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+    }
+
+    public void Dispose()
+    {
+        _client.Dispose();
+        _anon.Dispose();
+        _server.Dispose();
+        _log.Dispose();
+        _temp.Dispose();
+    }
+}

@@ -1,0 +1,221 @@
+using ZnakScanBridge.Core;
+
+namespace ZnakScanBridge.App;
+
+/// <summary>Owns config, queue, watcher, HTTP server and logging for both UI and headless modes.</summary>
+internal sealed class AppBootstrap : IDisposable
+{
+    private readonly object _gate = new();
+    private InboxWatcher _watcher;
+    private System.Threading.Timer? _rescanTimer;
+    private bool _started;
+    private bool _disposed;
+    private bool? _lastAutostart;
+    private (string In, string Out, string Processed, bool Delete)? _lastFolders;
+
+    public AppBootstrap(CliOptions cli)
+    {
+        Config = new ConfigStore(cli.ConfigPath);
+        Config.Load();
+
+        var needsUpdate = cli.InDir is not null || cli.OutDir is not null ||
+                          cli.ProcessedDir is not null || cli.Port is not null ||
+                          cli.DeleteAfterProcess is not null;
+        if (needsUpdate)
+        {
+            Config.Update(c =>
+            {
+                if (cli.InDir is not null) c.InDir = ResolvePath(cli.InDir);
+                if (cli.OutDir is not null) c.OutDir = ResolvePath(cli.OutDir);
+                if (cli.ProcessedDir is not null) c.ProcessedDir = ResolvePath(cli.ProcessedDir);
+                if (cli.Port is { } port) c.Port = port;
+                if (cli.DeleteAfterProcess is { } delete) c.DeleteAfterProcess = delete;
+            });
+        }
+
+        if (cli.ResetToken)
+            Config.RegenerateToken();
+
+        Log = new BridgeLog(Config.LogDir);
+        foreach (var warning in Config.Warnings)
+            Log.Warn(warning);
+
+        var cfg = Config.Current;
+        Log.Info($"{AppInfo.Title} {AppInfo.Version} запускается.");
+        Log.Info($"Папки: In={cfg.InDir}; Out={cfg.OutDir}; Processed={cfg.ProcessedDir}; " +
+                 $"удалять после обработки={cfg.DeleteAfterProcess}.");
+
+        Operations = new OperationLog();
+        Tasks = new TaskStore(
+            cfg.InDir,
+            cfg.OutDir,
+            cfg.ProcessedDir,
+            Config.StatePath,
+            new TaskStoreOptions { StableAge = TimeSpan.FromMilliseconds(800) },
+            log: Log);
+        Server = new BridgeServer(
+            Config,
+            Tasks,
+            Log,
+            Operations,
+            new BridgeServerOptions { Version = AppInfo.Version });
+        _watcher = new InboxWatcher(cfg.InDir);
+
+        Config.Changed += OnConfigChanged;
+        Server.StateChanged += () => ServerStateChanged?.Invoke();
+        Tasks.Changed += change => PackagesChanged?.Invoke(change);
+        _lastFolders = (cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
+    }
+
+    public ConfigStore Config { get; }
+    public BridgeLog Log { get; }
+    public OperationLog Operations { get; }
+    public TaskStore Tasks { get; }
+    public BridgeServer Server { get; }
+    public bool FirstRun => Config.CreatedNew;
+
+    public event Action<PackageChange>? PackagesChanged;
+    public event Action? ConfigChanged;
+    public event Action? ServerStateChanged;
+
+    public void Start()
+    {
+        lock (_gate)
+        {
+            if (_started || _disposed)
+                return;
+            _started = true;
+        }
+
+        _watcher.Changed += OnInboxChanged;
+        _watcher.Start();
+
+        Server.Start();
+        _rescanTimer = new System.Threading.Timer(_ => SafeRefresh(), null, 1200, 1200);
+
+        Log.Info(Server.IsRunning
+            ? $"HTTP: {Server.BoundPrefix} ({(Server.LanMode ? "LAN" : "только localhost")})."
+            : $"HTTP не запущен: {Server.LastError}");
+
+        var cfg = Config.Current;
+        if (cfg.Autostart)
+            SyncAutostart(true);
+
+        var initial = Tasks.Refresh();
+        Log.Info($"Очередь: ожидают {initial.Count(v => v.Status == PackageStatus.Pending && !v.ResultReceived)}, " +
+                 $"в работе {initial.Count(v => v.Status == PackageStatus.Claimed)}.");
+    }
+
+    public int RunHeadless(int? runSeconds)
+    {
+        Start();
+        Log.Info("Headless-режим: окно и трей не создаются.");
+
+        if (runSeconds is { } seconds)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(seconds);
+            while (!_disposed && DateTime.UtcNow < deadline)
+                Thread.Sleep(200);
+        }
+        else
+        {
+            using var stop = new ManualResetEventSlim(false);
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = true;
+                stop.Set();
+            };
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Set();
+
+            while (!_disposed && !stop.Wait(250))
+            {
+                // keep process alive; HTTP server and watcher run on their own threads
+            }
+        }
+
+        Dispose();
+        var ok = Server.IsRunning && Server.LastError is null;
+        return ok ? 0 : 1;
+    }
+
+    private void OnInboxChanged()
+    {
+        SafeRefresh();
+    }
+
+    private void SafeRefresh()
+    {
+        if (_disposed)
+            return;
+        try
+        {
+            Tasks.Refresh();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Ошибка сканирования папки In", ex);
+        }
+    }
+
+    private void OnConfigChanged(AppConfig cfg)
+    {
+        var folders = (cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
+        if (_lastFolders != folders)
+        {
+            _lastFolders = folders;
+            try
+            {
+                Tasks.Configure(cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
+                _watcher.SetDirectory(cfg.InDir);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Не удалось применить новые папки", ex);
+            }
+        }
+
+        if (_lastAutostart != cfg.Autostart)
+        {
+            _lastAutostart = cfg.Autostart;
+            SyncAutostart(cfg.Autostart);
+        }
+
+        ConfigChanged?.Invoke();
+    }
+
+    private void SyncAutostart(bool enabled)
+    {
+        try
+        {
+            Autostart.SetEnabled(enabled);
+            Log.Info(enabled ? "Автозапуск включён." : "Автозапуск выключен.");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Не удалось изменить автозапуск: {ex.Message}");
+        }
+    }
+
+    private static string ResolvePath(string value)
+    {
+        var expanded = Environment.ExpandEnvironmentVariables(value.Trim().Trim('"'));
+        return Path.GetFullPath(expanded);
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+        }
+
+        _rescanTimer?.Dispose();
+        _rescanTimer = null;
+        try { _watcher.Dispose(); } catch { /* ignore */ }
+        try { Server.Dispose(); } catch { /* ignore */ }
+        Log.Info("ZnakScan Bridge остановлен.");
+        Log.Dispose();
+    }
+}

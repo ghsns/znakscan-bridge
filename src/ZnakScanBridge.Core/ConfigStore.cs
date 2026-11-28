@@ -1,0 +1,245 @@
+using System.Text.Json;
+
+namespace ZnakScanBridge.Core;
+
+/// <summary>
+/// Loads/saves %APPDATA%\ZnakScanBridge\config.json (or an explicit path used by tests/CLI).
+/// All mutations are serialized and persisted atomically (temp file + move).
+/// </summary>
+public sealed class ConfigStore
+{
+    private readonly object _gate = new();
+    private readonly List<string> _warnings = new();
+    private readonly string? _defaultRoot;
+    private AppConfig _config = new();
+    private bool _loaded;
+
+    public ConfigStore(string? configPath = null, string? defaultRoot = null)
+    {
+        _defaultRoot = string.IsNullOrWhiteSpace(defaultRoot) ? null : Path.GetFullPath(defaultRoot);
+        ConfigPath = string.IsNullOrWhiteSpace(configPath)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge", "config.json")
+            : Path.GetFullPath(configPath);
+        BaseDir = Path.GetDirectoryName(ConfigPath) ?? Environment.CurrentDirectory;
+        LogDir = Path.Combine(BaseDir, "logs");
+        StatePath = Path.Combine(BaseDir, "state.json");
+    }
+
+    public string ConfigPath { get; }
+    public string BaseDir { get; }
+    public string LogDir { get; }
+    public string StatePath { get; }
+    public bool CreatedNew { get; private set; }
+    public IReadOnlyList<string> Warnings { get { lock (_gate) return _warnings.ToArray(); } }
+    public AppConfig Current { get { lock (_gate) return _config.Clone(); } }
+
+    public event Action<AppConfig>? Changed;
+
+    public AppConfig Load()
+    {
+        lock (_gate)
+        {
+            if (_loaded)
+                return _config.Clone();
+
+            Directory.CreateDirectory(BaseDir);
+            _warnings.Clear();
+
+            var config = AppConfig.CreateDefault(_defaultRoot);
+            var created = true;
+
+            if (File.Exists(ConfigPath))
+            {
+                try
+                {
+                    var json = File.ReadAllText(ConfigPath);
+                    var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonDefaults.Config);
+                    if (loaded is not null)
+                    {
+                        config = loaded;
+                        created = false;
+                    }
+                }
+                catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+                {
+                    var backup = Path.Combine(
+                        BaseDir,
+                        $"config.bad-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+                    TryMove(ConfigPath, backup);
+                    _warnings.Add($"Файл настроек повреждён ({ex.Message}). Создан новый; старый сохранён как {Path.GetFileName(backup)}.");
+                }
+            }
+
+            Normalize(config);
+            _config = config;
+            _loaded = true;
+            CreatedNew = created;
+
+            try
+            {
+                SaveLocked();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _warnings.Add($"Не удалось сохранить настройки: {ex.Message}");
+            }
+
+            return _config.Clone();
+        }
+    }
+
+    public AppConfig Update(Action<AppConfig> mutate)
+    {
+        AppConfig snapshot;
+        lock (_gate)
+        {
+            EnsureLoadedLocked();
+            var config = _config.Clone();
+            mutate(config);
+            Normalize(config);
+            _config = config;
+            snapshot = config.Clone();
+            try
+            {
+                SaveLocked();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _warnings.Add($"Не удалось сохранить настройки: {ex.Message}");
+            }
+        }
+
+        Changed?.Invoke(snapshot);
+        return snapshot;
+    }
+
+    public string RegenerateToken()
+    {
+        var token = TokenGenerator.Create();
+        Update(c =>
+        {
+            c.Token = token;
+            c.PairedDevices.Clear();
+        });
+        return token;
+    }
+
+    public void AddPair(string name, string ip, string? userAgent, string? platform)
+    {
+        Update(c =>
+        {
+            c.PairedDevices.RemoveAll(d =>
+                string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(d.Ip, ip, StringComparison.OrdinalIgnoreCase));
+
+            c.PairedDevices.Add(new PairedDevice
+            {
+                Name = string.IsNullOrWhiteSpace(name) ? "Устройство" : name.Trim(),
+                Ip = ip,
+                PairedAt = DateTimeOffset.UtcNow,
+                UserAgent = userAgent,
+                Platform = platform,
+            });
+
+            if (c.PairedDevices.Count > 20)
+                c.PairedDevices = c.PairedDevices.OrderByDescending(d => d.PairedAt).Take(20).ToList();
+        });
+    }
+
+    private void EnsureLoadedLocked()
+    {
+        if (!_loaded)
+            throw new InvalidOperationException("ConfigStore.Load() must be called first.");
+    }
+
+    private void SaveLocked()
+    {
+        Directory.CreateDirectory(BaseDir);
+        var json = JsonSerializer.Serialize(_config, JsonDefaults.Config);
+        var tmp = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, ConfigPath, overwrite: true);
+    }
+
+    private void Normalize(AppConfig c)
+    {
+        c.Version = 1;
+
+        var fallbackRoot = _defaultRoot ?? AppConfig.DefaultRoot;
+        c.InDir = NormalizePath(c.InDir, Path.Combine(fallbackRoot, "In"));
+        c.OutDir = NormalizePath(c.OutDir, Path.Combine(fallbackRoot, "Out"));
+        c.ProcessedDir = NormalizePath(c.ProcessedDir, Path.Combine(fallbackRoot, "Processed"));
+
+        if (string.Equals(c.InDir, c.OutDir, StringComparison.OrdinalIgnoreCase))
+        {
+            var sibling = Path.Combine(Path.GetDirectoryName(c.InDir) ?? fallbackRoot, "Out");
+            c.OutDir = string.Equals(sibling, c.InDir, StringComparison.OrdinalIgnoreCase)
+                ? Path.Combine(c.InDir, "_Out")
+                : sibling;
+            _warnings.Add("Папки In и Out совпадали; Out перенесена в соседнюю папку.");
+        }
+
+        if (string.Equals(c.InDir, c.ProcessedDir, StringComparison.OrdinalIgnoreCase))
+            c.ProcessedDir = Path.Combine(Path.GetDirectoryName(c.InDir) ?? fallbackRoot, "Processed");
+
+        if (string.Equals(c.OutDir, c.ProcessedDir, StringComparison.OrdinalIgnoreCase))
+            c.ProcessedDir = Path.Combine(Path.GetDirectoryName(c.OutDir) ?? fallbackRoot, "Processed");
+
+        EnsureDir(c.InDir, "In");
+        EnsureDir(c.OutDir, "Out");
+        EnsureDir(c.ProcessedDir, "Processed");
+
+        if (c.Port is < 1024 or > 65535)
+        {
+            c.Port = 8737;
+            _warnings.Add("Порт вне диапазона 1024–65535; используется 8737.");
+        }
+
+        if (!TokenGenerator.IsWellFormed(c.Token))
+        {
+            c.Token = TokenGenerator.Create();
+            _warnings.Add("Токен отсутствовал или был повреждён; сгенерирован новый. Телефон нужно сопрячь заново.");
+        }
+
+        c.PairedDevices ??= new List<PairedDevice>();
+        c.PairedDevices = c.PairedDevices
+            .Where(d => d is not null && !string.IsNullOrWhiteSpace(d.Name))
+            .OrderByDescending(d => d.PairedAt)
+            .Take(20)
+            .ToList();
+
+        if (c.CreatedAt == default)
+            c.CreatedAt = DateTimeOffset.UtcNow;
+    }
+
+    private void EnsureDir(string dir, string label)
+    {
+        try
+        {
+            Directory.CreateDirectory(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            _warnings.Add($"Папка {label} недоступна ({dir}): {ex.Message}");
+        }
+    }
+
+    private static string NormalizePath(string? value, string fallback)
+    {
+        var path = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim().Trim('"');
+        try
+        {
+            path = Environment.ExpandEnvironmentVariables(path);
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return Path.GetFullPath(fallback);
+        }
+    }
+
+    private static void TryMove(string from, string to)
+    {
+        try { File.Move(from, to, overwrite: true); } catch { /* best effort */ }
+    }
+}

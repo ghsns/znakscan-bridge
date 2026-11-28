@@ -1,0 +1,732 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace ZnakScanBridge.Core;
+
+/// <summary>
+/// The queue: scans In, keeps package state (pending / claimed / done) in state.json,
+/// enforces claim TTL and moves acked files to Processed (or deletes them).
+/// Thread-safe; long-polling uses a change signal with a version guard.
+/// </summary>
+public sealed class TaskStore
+{
+    private sealed record HashCacheEntry(long Length, long LastWriteTicks, string Sha256);
+
+    private readonly object _gate = new();
+    private readonly PackageStateStore _states;
+    private readonly TaskStoreOptions _options;
+    private readonly TimeProvider _time;
+    private readonly BridgeLog? _log;
+    private readonly ChangeSignal _signal = new();
+    private readonly Dictionary<string, HashCacheEntry> _hashCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _seenPending = new(StringComparer.Ordinal);
+    private string _inDir;
+    private string _outDir;
+    private string _processedDir;
+    private bool _deleteAfterProcess;
+    private int _lastPendingCount = -1;
+    private int _lastClaimedCount = -1;
+    private bool _firstSnapshot = true;
+    private long _version;
+    private DateTimeOffset _lastPrune = DateTimeOffset.MinValue;
+
+    public TaskStore(
+        string inDir,
+        string outDir,
+        string processedDir,
+        string statePath,
+        TaskStoreOptions? options = null,
+        TimeProvider? time = null,
+        BridgeLog? log = null)
+    {
+        _inDir = Path.GetFullPath(inDir);
+        _outDir = Path.GetFullPath(outDir);
+        _processedDir = Path.GetFullPath(processedDir);
+        _options = options ?? new TaskStoreOptions();
+        _time = time ?? TimeProvider.System;
+        _log = log;
+        _states = new PackageStateStore(statePath);
+        if (_states.LoadWarning is { } warning)
+            _log?.Warn(warning);
+        EnsureDirectories();
+    }
+
+    public event Action<PackageChange>? Changed;
+
+    public string InDir { get { lock (_gate) return _inDir; } }
+    public string OutDir { get { lock (_gate) return _outDir; } }
+    public string ProcessedDir { get { lock (_gate) return _processedDir; } }
+    public bool DeleteAfterProcess { get { lock (_gate) return _deleteAfterProcess; } }
+    public TimeSpan ClaimTtl => _options.ClaimTtl;
+
+    public void Configure(string inDir, string outDir, string processedDir, bool deleteAfterProcess)
+    {
+        lock (_gate)
+        {
+            _inDir = Path.GetFullPath(inDir);
+            _outDir = Path.GetFullPath(outDir);
+            _processedDir = Path.GetFullPath(processedDir);
+            _deleteAfterProcess = deleteAfterProcess;
+            _hashCache.Clear();
+            EnsureDirectories();
+            _lastPendingCount = -1;
+            _lastClaimedCount = -1;
+        }
+
+        Refresh();
+    }
+
+    public IReadOnlyList<PackageView> Refresh()
+    {
+        PackageChange change;
+        IReadOnlyList<PackageView> views;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+            views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: false);
+            if (change.Changed)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (change.Changed)
+            RaiseChanged(change);
+
+        return views;
+    }
+
+    public IReadOnlyList<PackageView> GetTasks(string? statusFilter = null)
+    {
+        var views = Refresh();
+        return Filter(views, statusFilter);
+    }
+
+    public PackageView? GetTaskView(string id)
+    {
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var state = _states.Get(id);
+            return state is null ? null : ToView(state);
+        }
+    }
+
+    public PackageDetails? GetTaskDetails(string id)
+    {
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var state = _states.Get(id);
+            return state is null
+                ? null
+                : new PackageDetails(ToView(state), state.ResultReceivedAt, state.ResultPath, state.ProcessedPath, state.DeletedAfterProcess);
+        }
+    }
+
+    public async Task<IReadOnlyList<PackageView>> WaitForTasksAsync(
+        TimeSpan wait,
+        string? statusFilter,
+        CancellationToken cancellationToken)
+    {
+        var views = Refresh();
+
+        var wantsPending = statusFilter is null or "" or "all" or "waiting" or PackageStatus.Pending;
+        if (wait <= TimeSpan.Zero || !wantsPending ||
+            Filter(views, statusFilter).Any(v => v.Status == PackageStatus.Pending && !v.ResultReceived))
+            return Filter(views, statusFilter);
+
+        var deadline = DateTimeOffset.UtcNow + wait;
+        if (wait > TimeSpan.FromSeconds(60))
+            deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(60);
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                break;
+
+            var chunk = remaining > TimeSpan.FromSeconds(2) ? TimeSpan.FromSeconds(2) : remaining;
+            var version = Volatile.Read(ref _version);
+            await _signal.WaitAsync(chunk, cancellationToken).ConfigureAwait(false);
+
+            views = Refresh();
+            if (Volatile.Read(ref _version) != version ||
+                Filter(views, statusFilter).Any(v => v.Status == PackageStatus.Pending && !v.ResultReceived))
+                break;
+        }
+
+        return Filter(views, statusFilter);
+    }
+
+    public ClaimOutcome Claim(string id, string device)
+    {
+        ClaimOutcome outcome;
+        PackageChange change;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+
+            var state = _states.Get(id);
+            if (state is null)
+            {
+                outcome = new ClaimOutcome(ClaimStatus.NotFound, null, "task not found");
+            }
+            else if (state.Status == PackageStatus.Done)
+            {
+                outcome = new ClaimOutcome(ClaimStatus.Done, ToView(state), "task already done");
+            }
+            else if (state.Status == PackageStatus.Missing)
+            {
+                outcome = new ClaimOutcome(ClaimStatus.Missing, ToView(state), "task file is missing");
+            }
+            else if (state.Status == PackageStatus.Claimed &&
+                     !SameDevice(state.ClaimedBy, device) &&
+                     (state.ClaimExpiresAt is null || state.ClaimExpiresAt > now))
+            {
+                outcome = new ClaimOutcome(ClaimStatus.ClaimedByOther, ToView(state), "task is claimed by another device");
+            }
+            else
+            {
+                state.Status = PackageStatus.Claimed;
+                state.ClaimedBy = string.IsNullOrWhiteSpace(device) ? "unknown" : device;
+                state.ClaimedAt = now;
+                state.ClaimExpiresAt = state.ResultReceivedAt is null ? now + _options.ClaimTtl : null;
+                _states.Put(state);
+                _states.SaveIfDirty();
+                outcome = new ClaimOutcome(ClaimStatus.Ok, ToView(state));
+                _log?.Info($"Задание {state.FileName} взято в работу ({state.ClaimedBy}).");
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: true);
+            Interlocked.Increment(ref _version);
+            _signal.Pulse();
+        }
+
+        RaiseChanged(change);
+        return outcome;
+    }
+
+    public AckOutcome Ack(string id, bool? deleteOverride = null)
+    {
+        AckOutcome outcome;
+        PackageChange change;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+
+            var state = _states.Get(id);
+            if (state is null)
+            {
+                outcome = new AckOutcome(AckStatus.NotFound, null, Message: "task not found");
+            }
+            else if (state.Status == PackageStatus.Done)
+            {
+                outcome = new AckOutcome(AckStatus.AlreadyDone, ToView(state), state.ProcessedPath, state.DeletedAfterProcess);
+            }
+            else
+            {
+                var delete = deleteOverride ?? _deleteAfterProcess;
+                var source = SafePath(_inDir, state.FileName);
+                string? processedPath = null;
+                var deleted = false;
+
+                try
+                {
+                    if (source is not null && File.Exists(source))
+                    {
+                        if (delete)
+                        {
+                            File.Delete(source);
+                            deleted = true;
+                        }
+                        else
+                        {
+                            Directory.CreateDirectory(_processedDir);
+                            var destination = FileNames.UniquePath(_processedDir, Path.GetFileName(source));
+                            File.Move(source, destination);
+                            processedPath = destination;
+                        }
+                    }
+
+                    state.Status = PackageStatus.Done;
+                    state.DoneAt = now;
+                    state.ProcessedPath = processedPath;
+                    state.DeletedAfterProcess = deleted;
+                    state.ClaimExpiresAt = null;
+                    _states.Put(state);
+                    _states.SaveIfDirty();
+                    _hashCache.Remove(source ?? "");
+                    outcome = new AckOutcome(AckStatus.Ok, ToView(state), processedPath, deleted);
+                    _log?.Info($"Задание {state.FileName} обработано ({(deleted ? "удалено" : "перемещено в Processed")}).");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _log?.Error($"Не удалось завершить задание {state.FileName}", ex);
+                    outcome = new AckOutcome(AckStatus.FileBusy, ToView(state), Message: ex.Message);
+                }
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: true);
+            Interlocked.Increment(ref _version);
+            _signal.Pulse();
+        }
+
+        RaiseChanged(change);
+        return outcome;
+    }
+
+    public ResultOutcome SaveResult(
+        string? taskId,
+        string? taskFileName,
+        byte[] data,
+        string? uploadFileName,
+        string? contentType,
+        string device)
+    {
+        ResultOutcome outcome;
+        PackageChange change;
+
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+
+            var state = ResolveTaskLocked(taskId, taskFileName);
+            if (state is null)
+            {
+                outcome = new ResultOutcome(ResultStatus.NotFound, null, "task not found");
+                var v0 = BuildWaitingViewsLocked();
+                change = BuildChangeLocked(v0, force: false);
+                return outcome;
+            }
+
+            var sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+            if (state.ResultReceivedAt is not null &&
+                string.Equals(state.ResultSha256, sha, StringComparison.OrdinalIgnoreCase) &&
+                state.ResultPath is { } existing && File.Exists(existing))
+            {
+                outcome = new ResultOutcome(ResultStatus.Ok, new SavedResult(
+                    state.Id,
+                    state.FileName,
+                    state.ResultName ?? Path.GetFileName(existing),
+                    existing,
+                    state.ResultSize ?? data.LongLength,
+                    sha,
+                    new DateTimeOffset(File.GetLastWriteTimeUtc(existing), TimeSpan.Zero),
+                    Duplicate: true));
+                var v1 = BuildWaitingViewsLocked();
+                change = BuildChangeLocked(v1, force: false);
+                return outcome;
+            }
+
+            if (state.Status == PackageStatus.Done)
+            {
+                outcome = new ResultOutcome(ResultStatus.Conflict, null, "task already done");
+                var v2 = BuildWaitingViewsLocked();
+                change = BuildChangeLocked(v2, force: false);
+                return outcome;
+            }
+
+            var uploadExt = Path.GetExtension(uploadFileName ?? "");
+            if (uploadExt.Length > 1 && !FileNames.HasAllowedExtension(uploadFileName))
+            {
+                outcome = new ResultOutcome(ResultStatus.Conflict, null, "result must be .csv or .json");
+                var v3 = BuildWaitingViewsLocked();
+                change = BuildChangeLocked(v3, force: false);
+                return outcome;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(_outDir);
+                var ext = FileNames.ExtensionFor(uploadFileName, contentType);
+                var baseName = FileNames.BuildResultBaseName(state.FileName, now);
+                var finalPath = FileNames.UniquePath(_outDir, baseName + ext);
+                var tempPath = Path.Combine(_outDir, $".tmp-{Guid.NewGuid():N}{ext}");
+
+                try
+                {
+                    File.WriteAllBytes(tempPath, data);
+                    File.Move(tempPath, finalPath);
+                }
+                catch
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* ignore */ }
+                    throw;
+                }
+
+                state.ResultReceivedAt = now;
+                state.ResultName = Path.GetFileName(finalPath);
+                state.ResultPath = finalPath;
+                state.ResultSha256 = sha;
+                state.ResultSize = data.LongLength;
+
+                if (state.Status == PackageStatus.Pending || state.Status == PackageStatus.Missing)
+                {
+                    state.Status = PackageStatus.Claimed;
+                    state.ClaimedBy = string.IsNullOrWhiteSpace(device) ? "result" : device;
+                    state.ClaimedAt = now;
+                }
+                state.ClaimExpiresAt = null;
+
+                _states.Put(state);
+                _states.SaveIfDirty();
+
+                outcome = new ResultOutcome(ResultStatus.Ok, new SavedResult(
+                    state.Id,
+                    state.FileName,
+                    state.ResultName,
+                    finalPath,
+                    data.LongLength,
+                    sha,
+                    now));
+                _log?.Info($"Результат сохранён: {state.ResultName} ({data.LongLength} Б).");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log?.Error("Не удалось сохранить результат", ex);
+                outcome = new ResultOutcome(ResultStatus.Error, null, ex.Message);
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: true);
+            Interlocked.Increment(ref _version);
+            _signal.Pulse();
+        }
+
+        RaiseChanged(change);
+        return outcome;
+    }
+
+    public IReadOnlyList<ResultFileInfo> ListResults(int max = 100)
+    {
+        lock (_gate)
+        {
+            try
+            {
+                if (!Directory.Exists(_outDir))
+                    return Array.Empty<ResultFileInfo>();
+
+                return Directory.EnumerateFiles(_outDir, "*", SearchOption.TopDirectoryOnly)
+                    .Where(f => !FileNames.IsTempName(f) && FileNames.HasAllowedExtension(f))
+                    .Select(f => new FileInfo(f))
+                    .Where(fi => fi.Exists)
+                    .OrderByDescending(fi => fi.LastWriteTimeUtc)
+                    .Take(Math.Max(1, max))
+                    .Select(fi => new ResultFileInfo(fi.Name, fi.FullName, fi.Length, fi.LastWriteTimeUtc))
+                    .ToArray();
+            }
+            catch
+            {
+                return Array.Empty<ResultFileInfo>();
+            }
+        }
+    }
+
+    public int CountDoneToday()
+    {
+        lock (_gate)
+        {
+            var today = _time.GetUtcNow().UtcDateTime.Date;
+            return _states.All().Count(s =>
+                s.Status == PackageStatus.Done && s.DoneAt is { } done && done.UtcDateTime.Date == today);
+        }
+    }
+
+    private void ScanLocked(DateTimeOffset now)
+    {
+        EnsureDirectories();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var path in EnumerateTaskFiles())
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists)
+                    continue;
+                if (now - fi.LastWriteTimeUtc < _options.StableAge)
+                    continue;
+                if (fi.Length <= 0)
+                    continue;
+
+                var sha = TryHash(path, fi);
+                if (sha is null)
+                    continue;
+
+                var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
+                var state = _states.Get(id);
+
+                if (state is null)
+                {
+                    state = new PackageState
+                    {
+                        Id = id,
+                        FileName = fi.Name,
+                        Size = fi.Length,
+                        Sha256 = sha,
+                        CreatedAt = SafeCreatedAt(fi, now),
+                        FirstSeenAt = now,
+                        Status = PackageStatus.Pending,
+                    };
+                    _states.Put(state);
+                }
+                else
+                {
+                    var dirty = false;
+                    if (state.Status == PackageStatus.Missing)
+                    {
+                        state.Status = state.ResultReceivedAt is null ? PackageStatus.Pending : PackageStatus.Claimed;
+                        state.ClaimedAt = null;
+                        state.ClaimExpiresAt = null;
+                        dirty = true;
+                    }
+
+                    if (state.FileName != fi.Name || state.Size != fi.Length ||
+                        !string.Equals(state.Sha256, sha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        state.FileName = fi.Name;
+                        state.Size = fi.Length;
+                        state.Sha256 = sha;
+                        dirty = true;
+                    }
+
+                    if (state.FirstSeenAt == default)
+                    {
+                        state.FirstSeenAt = now;
+                        dirty = true;
+                    }
+
+                    if (dirty)
+                        _states.Put(state);
+                }
+
+                seen.Add(id);
+
+                if (state.Status == PackageStatus.Claimed &&
+                    state.ResultReceivedAt is null &&
+                    state.ClaimExpiresAt is { } expires && expires <= now)
+                {
+                    state.Status = PackageStatus.Pending;
+                    state.ClaimedBy = null;
+                    state.ClaimedAt = null;
+                    state.ClaimExpiresAt = null;
+                    _states.Put(state);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // File is being written or removed; retry on the next scan.
+            }
+        }
+
+        foreach (var state in _states.All())
+        {
+            if (state.Status == PackageStatus.Done)
+                continue;
+
+            if (!seen.Contains(state.Id))
+            {
+                if (state.Status is PackageStatus.Pending or PackageStatus.Claimed)
+                {
+                    state.Status = PackageStatus.Missing;
+                    state.ClaimedBy = null;
+                    state.ClaimedAt = null;
+                    state.ClaimExpiresAt = null;
+                    _states.Put(state);
+                }
+            }
+        }
+
+        _states.SaveIfDirty();
+
+        if (now - _lastPrune > TimeSpan.FromHours(1))
+        {
+            _lastPrune = now;
+            _states.Prune(now);
+        }
+    }
+
+    private IEnumerable<string> EnumerateTaskFiles()
+    {
+        try
+        {
+            if (!Directory.Exists(_inDir))
+                return Array.Empty<string>();
+
+            return Directory.EnumerateFiles(_inDir, "*", SearchOption.TopDirectoryOnly)
+                .Where(f => !FileNames.IsTempName(f) && FileNames.IsTaskFile(Path.GetFileName(f)))
+                .ToArray();
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    private string? TryHash(string path, FileInfo fi)
+    {
+        if (_hashCache.TryGetValue(path, out var cached) &&
+            cached.Length == fi.Length &&
+            cached.LastWriteTicks == fi.LastWriteTimeUtc.Ticks)
+            return cached.Sha256;
+
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
+            var sha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+
+            if (_hashCache.Count > _options.HashCacheLimit)
+                _hashCache.Clear();
+            _hashCache[path] = new HashCacheEntry(fi.Length, fi.LastWriteTimeUtc.Ticks, sha);
+            return sha;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static string ComputeId(string fileName, long size, DateTime lastWriteUtc, string sha)
+    {
+        var raw = $"{fileName}\n{size}\n{lastWriteUtc.Ticks}\n{sha}";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
+        return "pkg_" + Convert.ToHexString(hash)[..16].ToLowerInvariant();
+    }
+
+    private static DateTimeOffset SafeCreatedAt(FileInfo fi, DateTimeOffset now)
+    {
+        try
+        {
+            var created = new DateTimeOffset(fi.CreationTimeUtc, TimeSpan.Zero);
+            if (created.Year >= 2000 && created <= now.AddDays(1))
+                return created;
+        }
+        catch { /* ignore */ }
+        return now;
+    }
+
+    private PackageState? ResolveTaskLocked(string? taskId, string? taskFileName)
+    {
+        if (!string.IsNullOrWhiteSpace(taskId))
+            return _states.Get(taskId.Trim());
+
+        if (string.IsNullOrWhiteSpace(taskFileName))
+            return null;
+
+        var name = Path.GetFileName(taskFileName.Trim());
+        if (name.Length == 0)
+            return null;
+
+        return _states.All()
+            .Where(s => s.Status != PackageStatus.Done &&
+                        string.Equals(s.FileName, name, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.FirstSeenAt)
+            .FirstOrDefault();
+    }
+
+    private IReadOnlyList<PackageView> BuildWaitingViewsLocked()
+    {
+        return _states.All()
+            .Where(s => s.Status is PackageStatus.Pending or PackageStatus.Claimed)
+            .OrderBy(s => s.CreatedAt)
+            .ThenBy(s => s.FileName, StringComparer.OrdinalIgnoreCase)
+            .Take(_options.MaxListed)
+            .Select(ToView)
+            .ToArray();
+    }
+
+    private PackageChange BuildChangeLocked(IReadOnlyList<PackageView> views, bool force)
+    {
+        var pending = views
+            .Where(v => v.Status == PackageStatus.Pending && !v.ResultReceived)
+            .Select(v => v.Id)
+            .ToArray();
+
+        var added = pending.Where(id => !_seenPending.Contains(id)).ToArray();
+        _seenPending.UnionWith(pending);
+        if (_seenPending.Count > 5000)
+        {
+            _seenPending.Clear();
+            _seenPending.UnionWith(pending);
+        }
+
+        var pendingCount = pending.Length;
+        var claimedCount = views.Count(v => v.Status == PackageStatus.Claimed);
+        var countsChanged = pendingCount != _lastPendingCount || claimedCount != _lastClaimedCount;
+        var firstScan = _firstSnapshot;
+        var changed = force || firstScan || added.Length > 0 || countsChanged;
+
+        _lastPendingCount = pendingCount;
+        _lastClaimedCount = claimedCount;
+        _firstSnapshot = false;
+
+        return new PackageChange(added, pendingCount, claimedCount, firstScan, changed);
+    }
+
+    private static IReadOnlyList<PackageView> Filter(IReadOnlyList<PackageView> views, string? statusFilter)
+    {
+        return statusFilter switch
+        {
+            null or "" or "all" or "waiting" => views,
+            PackageStatus.Pending => views.Where(v => v.Status == PackageStatus.Pending).ToArray(),
+            PackageStatus.Claimed => views.Where(v => v.Status == PackageStatus.Claimed).ToArray(),
+            _ => views,
+        };
+    }
+
+    private static PackageView ToView(PackageState s) => new(
+        s.Id,
+        s.FileName,
+        s.Size,
+        s.CreatedAt,
+        s.Sha256,
+        s.Status,
+        s.ClaimedBy,
+        s.ClaimedAt,
+        s.ClaimExpiresAt,
+        s.ResultReceivedAt is not null,
+        s.ResultName,
+        s.DoneAt,
+        s.ProcessedPath is null ? null : Path.GetFileName(s.ProcessedPath));
+
+    private static bool SameDevice(string? claimedBy, string device) =>
+        !string.IsNullOrWhiteSpace(claimedBy) &&
+        string.Equals(claimedBy, device, StringComparison.OrdinalIgnoreCase);
+
+    private static string? SafePath(string directory, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            return null;
+        if (!string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal))
+            return null;
+        return Path.Combine(directory, fileName);
+    }
+
+    private void EnsureDirectories()
+    {
+        foreach (var dir in new[] { _inDir, _outDir, _processedDir })
+        {
+            try { Directory.CreateDirectory(dir); } catch { /* reported by the UI */ }
+        }
+    }
+
+    private void RaiseChanged(PackageChange change)
+    {
+        try { Changed?.Invoke(change); } catch { /* subscriber must not break the queue */ }
+    }
+}
+
+public sealed record ResultFileInfo(string Name, string FullPath, long Size, DateTimeOffset Modified);

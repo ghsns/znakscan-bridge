@@ -1,0 +1,208 @@
+namespace ZnakScanBridge.Core;
+
+public static class PackageStatus
+{
+    public const string Pending = "pending";
+    public const string Claimed = "claimed";
+    public const string Done = "done";
+    public const string Missing = "missing";
+}
+
+public sealed class PackageState
+{
+    public string Id { get; set; } = "";
+    public string FileName { get; set; } = "";
+    public long Size { get; set; }
+    public string Sha256 { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset FirstSeenAt { get; set; }
+    public string Status { get; set; } = PackageStatus.Pending;
+    public string? ClaimedBy { get; set; }
+    public DateTimeOffset? ClaimedAt { get; set; }
+    public DateTimeOffset? ClaimExpiresAt { get; set; }
+    public DateTimeOffset? ResultReceivedAt { get; set; }
+    public string? ResultName { get; set; }
+    public string? ResultPath { get; set; }
+    public string? ResultSha256 { get; set; }
+    public long? ResultSize { get; set; }
+    public DateTimeOffset? DoneAt { get; set; }
+    public string? ProcessedPath { get; set; }
+    public bool DeletedAfterProcess { get; set; }
+
+    public PackageState Clone() => (PackageState)MemberwiseClone();
+}
+
+public sealed class PackageStateFile
+{
+    public int Version { get; set; } = 1;
+    public Dictionary<string, PackageState> Tasks { get; set; } = new(StringComparer.Ordinal);
+}
+
+public sealed class PackageStateStore
+{
+    private readonly object _gate = new();
+    private readonly string _path;
+    private PackageStateFile _data = new();
+    private bool _dirty;
+    private bool _loaded;
+
+    public PackageStateStore(string path)
+    {
+        _path = path;
+    }
+
+    public string? LoadWarning { get; private set; }
+
+    public PackageState? Get(string id)
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            return _data.Tasks.TryGetValue(id, out var state) ? state.Clone() : null;
+        }
+    }
+
+    public IReadOnlyList<PackageState> All()
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            return _data.Tasks.Values.Select(s => s.Clone()).ToArray();
+        }
+    }
+
+    public void Put(PackageState state)
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            _data.Tasks[state.Id] = state.Clone();
+            _dirty = true;
+        }
+    }
+
+    public void Remove(string id)
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            if (_data.Tasks.Remove(id))
+                _dirty = true;
+        }
+    }
+
+    public void MarkDirty()
+    {
+        lock (_gate) _dirty = true;
+    }
+
+    public void SaveIfDirty()
+    {
+        lock (_gate)
+        {
+            if (!_dirty)
+                return;
+            EnsureLoaded();
+            SaveLocked();
+        }
+    }
+
+    public void Save()
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            SaveLocked();
+        }
+    }
+
+    private void SaveLocked()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(_path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var json = System.Text.Json.JsonSerializer.Serialize(_data, JsonDefaults.Config);
+            var tmp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, _path, overwrite: true);
+            _dirty = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LoadWarning = $"Не удалось сохранить state.json: {ex.Message}";
+        }
+    }
+
+    private void EnsureLoaded()
+    {
+        if (_loaded)
+            return;
+        _loaded = true;
+
+        if (!File.Exists(_path))
+            return;
+
+        try
+        {
+            var json = File.ReadAllText(_path);
+            var data = System.Text.Json.JsonSerializer.Deserialize<PackageStateFile>(json, JsonDefaults.Config);
+            if (data?.Tasks is not null)
+            {
+                _data = data;
+                _data.Tasks = new Dictionary<string, PackageState>(data.Tasks, StringComparer.Ordinal);
+            }
+        }
+        catch (Exception ex)
+        {
+            LoadWarning = $"state.json повреждён ({ex.Message}); очередь восстановлена по папке In.";
+            try
+            {
+                File.Move(_path, _path + ".bad-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"), overwrite: true);
+            }
+            catch { /* ignore */ }
+        }
+    }
+
+    public void Prune(DateTimeOffset now, int doneRetentionDays = 30, int maxEntries = 2000)
+    {
+        lock (_gate)
+        {
+            EnsureLoaded();
+            var cutoff = now.AddDays(-doneRetentionDays);
+            foreach (var pair in _data.Tasks.ToArray())
+            {
+                var s = pair.Value;
+                if (s.Status == PackageStatus.Done && s.DoneAt is { } done && done < cutoff)
+                {
+                    _data.Tasks.Remove(pair.Key);
+                    _dirty = true;
+                }
+                else if (s.Status == PackageStatus.Missing && s.FirstSeenAt < cutoff)
+                {
+                    _data.Tasks.Remove(pair.Key);
+                    _dirty = true;
+                }
+            }
+
+            if (_data.Tasks.Count > maxEntries)
+            {
+                var remove = _data.Tasks.Values
+                    .Where(s => s.Status is PackageStatus.Done or PackageStatus.Missing)
+                    .OrderBy(s => s.FirstSeenAt)
+                    .Take(_data.Tasks.Count - maxEntries)
+                    .Select(s => s.Id)
+                    .ToArray();
+                foreach (var id in remove)
+                {
+                    _data.Tasks.Remove(id);
+                    _dirty = true;
+                }
+            }
+
+            SaveIfDirty();
+        }
+    }
+}

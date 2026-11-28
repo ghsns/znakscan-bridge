@@ -1,0 +1,88 @@
+﻿#requires -Version 5.1
+<#
+    ZnakScan Bridge — сборка self-contained single-file exe.
+    Требуется .NET 8 SDK. Скрипт не требует прав администратора.
+#>
+param(
+    [switch]$SkipTests,
+    [switch]$SkipClean
+)
+
+$ErrorActionPreference = 'Stop'
+try {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $OutputEncoding = [Console]::OutputEncoding
+} catch { }
+$bridge = $PSScriptRoot
+$app = Join-Path $bridge 'src\ZnakScanBridge.App\ZnakScanBridge.csproj'
+$tests = Join-Path $bridge 'tests\ZnakScanBridge.Core.Tests\ZnakScanBridge.Core.Tests.csproj'
+$dist = Join-Path $bridge 'dist'
+$exe = Join-Path $dist 'ZnakScanBridge.exe'
+
+function Resolve-Dotnet8 {
+    $candidates = @()
+    if ($env:DOTNET8_ROOT) { $candidates += (Join-Path $env:DOTNET8_ROOT 'dotnet.exe') }
+    if ($env:DOTNET_ROOT) { $candidates += (Join-Path $env:DOTNET_ROOT 'dotnet.exe') }
+    $candidates += (Join-Path $bridge '..\.tools\dotnet8\dotnet.exe')
+    $candidates += 'C:\Program Files\dotnet\dotnet.exe'
+
+    $onPath = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+    if ($onPath) { $candidates += $onPath.Source }
+
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate)) { continue }
+        try {
+            $sdks = & $candidate --list-sdks 2>$null
+            if ($sdks -match '^8\.') { return $candidate }
+        } catch { }
+    }
+
+    throw "Не найден .NET 8 SDK. Установите его с https://dot.net или задайте DOTNET8_ROOT."
+}
+
+$dotnet = Resolve-Dotnet8
+$version = & $dotnet --version
+Write-Host "ZnakScan Bridge build" -ForegroundColor Cyan
+Write-Host "  dotnet: $dotnet ($version)"
+
+Push-Location $bridge
+try {
+    if (-not $SkipClean -and (Test-Path $dist)) {
+        Get-ChildItem -LiteralPath $dist -Force | Remove-Item -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force $dist | Out-Null
+
+    if (-not $SkipTests) {
+        Write-Host "`n== Тесты ==" -ForegroundColor Cyan
+        & $dotnet test $tests -c Release --nologo -v:m
+        if ($LASTEXITCODE -ne 0) { throw "Тесты не прошли (exit $LASTEXITCODE)." }
+    }
+
+    Write-Host "`n== Публикация ==" -ForegroundColor Cyan
+    & $dotnet publish $app -c Release -r win-x64 --self-contained true `
+        -p:PublishSingleFile=true `
+        -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:EnableCompressionInSingleFile=true `
+        -p:DebugType=none `
+        -p:DebugSymbols=false `
+        -p:PublishTrimmed=false `
+        -o $dist --nologo -v:m
+    if ($LASTEXITCODE -ne 0) { throw "Публикация не удалась (exit $LASTEXITCODE)." }
+
+    if (-not (Test-Path -LiteralPath $exe)) { throw "Не найден $exe" }
+
+    $file = Get-Item -LiteralPath $exe
+    $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sizeMb = [math]::Round($file.Length / 1MB, 1)
+    $sumFile = Join-Path $dist 'SHA256SUMS.txt'
+    "$hash  ZnakScanBridge.exe" | Set-Content -LiteralPath $sumFile -Encoding ASCII
+
+    Write-Host "`nГотово." -ForegroundColor Green
+    Write-Host ("  {0}" -f $exe)
+    Write-Host ("  размер: {0} МБ ({1:N0} байт)" -f $sizeMb, $file.Length)
+    Write-Host ("  SHA-256: {0}" -f $hash)
+    Write-Host ("  контрольная сумма: {0}" -f $sumFile)
+}
+finally {
+    Pop-Location
+}

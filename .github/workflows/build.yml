@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      # build.ps1 runs xUnit tests and publishes the self-contained single-file exe
+      # to dist/, then writes dist/SHA256SUMS.txt.
+      - name: Test and publish
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Show checksum
+        shell: pwsh
+        run: |
+          $exe = Join-Path dist 'ZnakScanBridge.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          Get-Content dist/SHA256SUMS.txt
+          Get-Item $exe | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZnakScanBridge-win-x64
+          path: |
+            dist/ZnakScanBridge.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ZnakScanBridge.exe
+            dist/SHA256SUMS.txt
+            README.md
+            LICENSE
+            THIRD-PARTY-NOTICES.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true

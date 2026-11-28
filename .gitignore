@@ -1,0 +1,21 @@
+# Build output
+bin/
+obj/
+dist/
+.publish/
+*.user
+*.suo
+.vs/
+
+# Local test runs / integration artifacts
+.tmp/
+tmp/
+TestResults/
+*.trx
+coverage*.xml
+coverage*.json
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

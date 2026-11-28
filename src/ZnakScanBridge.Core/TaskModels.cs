@@ -1,0 +1,85 @@
+namespace ZnakScanBridge.Core;
+
+public sealed record PackageView(
+    string Id,
+    string File,
+    long Size,
+    DateTimeOffset CreatedAt,
+    string Sha256,
+    string Status,
+    string? ClaimedBy,
+    DateTimeOffset? ClaimedAt,
+    DateTimeOffset? ClaimExpiresAt,
+    bool ResultReceived,
+    string? ResultName,
+    DateTimeOffset? DoneAt,
+    string? ProcessedName);
+
+public sealed record PackageChange(
+    IReadOnlyList<string> AddedPending,
+    int PendingCount,
+    int ClaimedCount,
+    bool FirstScan,
+    bool Changed);
+
+public enum ClaimStatus
+{
+    Ok,
+    NotFound,
+    ClaimedByOther,
+    Done,
+    Missing,
+}
+
+public sealed record ClaimOutcome(ClaimStatus Status, PackageView? Task, string? Message = null);
+
+public enum AckStatus
+{
+    Ok,
+    AlreadyDone,
+    NotFound,
+    FileBusy,
+    Error,
+}
+
+public sealed record AckOutcome(
+    AckStatus Status,
+    PackageView? Task,
+    string? ProcessedPath = null,
+    bool Deleted = false,
+    string? Message = null);
+
+public enum ResultStatus
+{
+    Ok,
+    NotFound,
+    Conflict,
+    Error,
+}
+
+public sealed record PackageDetails(
+    PackageView Task,
+    DateTimeOffset? ResultReceivedAt,
+    string? ResultPath,
+    string? ProcessedPath,
+    bool Deleted);
+
+public sealed record SavedResult(
+    string TaskId,
+    string Task,
+    string Name,
+    string FullPath,
+    long Size,
+    string Sha256,
+    DateTimeOffset SavedAt,
+    bool Duplicate = false);
+
+public sealed record ResultOutcome(ResultStatus Status, SavedResult? Saved, string? Message = null);
+
+public sealed class TaskStoreOptions
+{
+    public TimeSpan StableAge { get; init; } = TimeSpan.FromMilliseconds(1500);
+    public TimeSpan ClaimTtl { get; init; } = TimeSpan.FromMinutes(10);
+    public int MaxListed { get; init; } = 200;
+    public int HashCacheLimit { get; init; } = 2000;
+}

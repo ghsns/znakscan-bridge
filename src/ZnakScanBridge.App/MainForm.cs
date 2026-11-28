@@ -1,0 +1,979 @@
+using System.Drawing;
+using ZnakScanBridge.Core;
+
+namespace ZnakScanBridge.App;
+
+internal sealed class MainForm : Form
+{
+    private readonly AppBootstrap _app;
+    private readonly Label _statusLabel;
+    private readonly Panel _banner;
+    private readonly Label _bannerLabel;
+    private readonly Button _networkButton;
+    private readonly PictureBox _qr;
+    private readonly ComboBox _addresses;
+    private readonly TextBox _url;
+    private readonly TextBox _token;
+    private readonly CheckBox _showToken;
+    private readonly CheckBox _autostart;
+    private readonly CheckBox _deleteAfterProcess;
+    private readonly NumericUpDown _port;
+    private readonly TextBox _inPath;
+    private readonly TextBox _outPath;
+    private readonly TextBox _processedPath;
+    private readonly Label _paired;
+    private readonly Label _counts;
+    private readonly ListView _recent;
+    private readonly System.Windows.Forms.Timer _timer;
+    private readonly ToolTip _toolTip = new();
+
+    private QrForm? _qrWindow;
+    private string? _qrUrl;
+    private string _recentSignature = "";
+    private bool _updating;
+    private bool _allowClose;
+    private bool _networkBusy;
+
+    public MainForm(AppBootstrap app)
+    {
+        _app = app;
+        Text = "ZnakScan Bridge";
+        Icon = AppIcon.Load();
+        StartPosition = FormStartPosition.CenterScreen;
+        ClientSize = new Size(920, 800);
+        MinimumSize = new Size(860, 640);
+        BackColor = Color.FromArgb(245, 247, 251);
+        Font = new Font("Segoe UI", 9.5f);
+        AutoScroll = true;
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            Padding = new Padding(14, 10, 14, 10),
+            BackColor = Color.Transparent,
+        };
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 306));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 158));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 238));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+
+        // Header
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = new Padding(0) };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 360));
+
+        var titlePanel = new Panel { Dock = DockStyle.Fill };
+        titlePanel.Controls.Add(new Label
+        {
+            Text = "ZnakScan Bridge",
+            Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+            AutoSize = true,
+            Location = new Point(0, 0),
+        });
+        titlePanel.Controls.Add(new Label
+        {
+            Text = "Задания из 1С/Excel → телефон → результаты. Только локальная сеть.",
+            ForeColor = Color.FromArgb(100, 116, 139),
+            AutoSize = true,
+            Location = new Point(2, 29),
+        });
+        header.Controls.Add(titlePanel, 0, 0);
+
+        _statusLabel = new Label
+        {
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleRight,
+            Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+            ForeColor = Color.FromArgb(22, 101, 52),
+            Text = "● Запуск…",
+        };
+        header.Controls.Add(_statusLabel, 1, 0);
+        root.Controls.Add(header, 0, 0);
+
+        // Banner
+        _banner = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.FromArgb(254, 243, 199),
+            Margin = new Padding(0, 4, 0, 6),
+            Padding = new Padding(10, 6, 8, 6),
+            Visible = false,
+        };
+        var bannerLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            AutoSize = true,
+            Margin = new Padding(0),
+        };
+        bannerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bannerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _bannerLabel = new Label
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Color.FromArgb(120, 53, 15),
+            Text = "",
+        };
+        _networkButton = new Button
+        {
+            Text = "Разрешить сетевой доступ",
+            AutoSize = true,
+            Height = 30,
+            Margin = new Padding(8, 2, 0, 2),
+        };
+        _networkButton.Click += OnNetworkClick;
+        bannerLayout.Controls.Add(_bannerLabel, 0, 0);
+        bannerLayout.Controls.Add(_networkButton, 1, 0);
+        _banner.Controls.Add(bannerLayout);
+        root.Controls.Add(_banner, 0, 1);
+
+        // Pairing
+        var pairGroup = new GroupBox
+        {
+            Text = "  Сопряжение телефона  ",
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 2, 0, 8),
+            Padding = new Padding(10),
+        };
+        var pairLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0),
+        };
+        pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 286));
+        pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        _qr = new PictureBox
+        {
+            Size = new Size(262, 262),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Color.White,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(2, 10, 8, 2),
+        };
+        pairLayout.Controls.Add(_qr, 0, 0);
+
+        var pairRight = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            AutoSize = true,
+            Margin = new Padding(4, 8, 4, 4),
+        };
+        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        pairRight.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        pairRight.Controls.Add(new Label
+        {
+            Text = "1. Подключите телефон к той же Wi-Fi сети, что и компьютер.\n" +
+                   "2. Отсканируйте QR камерой. Ссылка запомнит токен — повторять не нужно.",
+            AutoSize = true,
+            MaximumSize = new Size(560, 0),
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 0, 0, 6),
+        }, 0, 0);
+
+        _addresses = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Dock = DockStyle.Top,
+            Height = 28,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        _addresses.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_updating)
+                UpdateQr(force: true);
+        };
+        pairRight.Controls.Add(_addresses, 0, 1);
+
+        _url = new TextBox
+        {
+            ReadOnly = true,
+            Dock = DockStyle.Top,
+            Font = new Font("Consolas", 8.8f),
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        pairRight.Controls.Add(_url, 0, 2);
+
+        var pairButtons = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        var copyUrl = new Button { Text = "Копировать ссылку", AutoSize = true, Height = 30 };
+        copyUrl.Click += (_, _) => CopyText(_url.Text);
+        var showQr = new Button { Text = "Показать QR крупно", AutoSize = true, Height = 30 };
+        showQr.Click += (_, _) => ShowQrWindow();
+        pairButtons.Controls.Add(copyUrl);
+        pairButtons.Controls.Add(showQr);
+        pairRight.Controls.Add(pairButtons, 0, 3);
+
+        _paired = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.FromArgb(22, 101, 52),
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        pairRight.Controls.Add(_paired, 0, 4);
+
+        var pairHint = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(560, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Text = "Токен нужен только для сопряжения. Дальше телефон работает по нему в заголовке запроса; " +
+                   "данные не покидают локальную сеть.",
+            Margin = new Padding(0, 2, 0, 0),
+        };
+        pairRight.Controls.Add(pairHint, 0, 5);
+
+        pairLayout.Controls.Add(pairRight, 1, 0);
+        pairGroup.Controls.Add(pairLayout);
+        root.Controls.Add(pairGroup, 0, 2);
+
+        // Folders
+        var folderGroup = new GroupBox
+        {
+            Text = "  Папки  ",
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var folderLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 4,
+            Margin = new Padding(0),
+        };
+        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
+        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
+        for (var i = 0; i < 3; i++)
+            folderLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        folderLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+
+        _inPath = AddFolderRow(folderLayout, 0, "In:", "Входящие задания", () => _app.Config.Current.InDir, "In");
+        _outPath = AddFolderRow(folderLayout, 1, "Out:", "Результаты", () => _app.Config.Current.OutDir, "Out");
+        _processedPath = AddFolderRow(folderLayout, 2, "Processed:", "Обработанные", () => _app.Config.Current.ProcessedDir, "Processed");
+
+        _deleteAfterProcess = new CheckBox
+        {
+            Text = "Удалять задание после обработки (вместо перемещения в Processed)",
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 4, 0, 0),
+        };
+        _deleteAfterProcess.CheckedChanged += OnDeleteAfterProcessChanged;
+        folderLayout.Controls.Add(_deleteAfterProcess, 0, 3);
+        folderLayout.SetColumnSpan(_deleteAfterProcess, 3);
+
+        folderGroup.Controls.Add(folderLayout);
+        root.Controls.Add(folderGroup, 0, 3);
+
+        // Settings
+        var settingsGroup = new GroupBox
+        {
+            Text = "  Сервер и токен  ",
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var settings = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            WrapContents = true,
+            Margin = new Padding(0),
+            Padding = new Padding(2),
+        };
+
+        settings.Controls.Add(new Label { Text = "Порт:", AutoSize = true, Margin = new Padding(2, 8, 4, 0) });
+        _port = new NumericUpDown
+        {
+            Minimum = 1024,
+            Maximum = 65535,
+            Width = 82,
+            Height = 28,
+            Margin = new Padding(0, 4, 4, 0),
+        };
+        settings.Controls.Add(_port);
+        var applyPort = new Button { Text = "Применить", AutoSize = true, Height = 30, Margin = new Padding(0, 3, 14, 0) };
+        applyPort.Click += OnApplyPort;
+        settings.Controls.Add(applyPort);
+
+        _autostart = new CheckBox
+        {
+            Text = "Автозапуск Windows",
+            AutoSize = true,
+            Margin = new Padding(0, 8, 18, 0),
+        };
+        _autostart.CheckedChanged += OnAutostartChanged;
+        settings.Controls.Add(_autostart);
+
+        settings.Controls.Add(new Label { Text = "Токен:", AutoSize = true, Margin = new Padding(0, 8, 4, 0) });
+        _token = new TextBox
+        {
+            UseSystemPasswordChar = true,
+            Width = 230,
+            Font = new Font("Consolas", 8.5f),
+            Margin = new Padding(0, 4, 4, 0),
+        };
+        settings.Controls.Add(_token);
+
+        _showToken = new CheckBox { Text = "Показать", AutoSize = true, Margin = new Padding(0, 8, 4, 0) };
+        _showToken.CheckedChanged += (_, _) => _token.UseSystemPasswordChar = !_showToken.Checked;
+        settings.Controls.Add(_showToken);
+
+        var copyToken = new Button { Text = "Копировать", AutoSize = true, Height = 28, Margin = new Padding(0, 3, 4, 0) };
+        copyToken.Click += (_, _) => CopyText(_token.Text);
+        settings.Controls.Add(copyToken);
+
+        var regen = new Button { Text = "Новый токен", AutoSize = true, Height = 28, Margin = new Padding(0, 3, 0, 0) };
+        regen.Click += OnRegenerateToken;
+        settings.Controls.Add(regen);
+
+        settingsGroup.Controls.Add(settings);
+        root.Controls.Add(settingsGroup, 0, 4);
+
+        // Status / recent operations
+        var statusGroup = new GroupBox
+        {
+            Text = "  Очередь и последние операции  ",
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var statusLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0),
+        };
+        statusLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        statusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+
+        _recent = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            GridLines = false,
+            HideSelection = true,
+            MultiSelect = false,
+            HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            Margin = new Padding(0),
+        };
+        _recent.Columns.Add("Время", 72);
+        _recent.Columns.Add("Событие", 150);
+        _recent.Columns.Add("Детали", 560);
+        statusLayout.Controls.Add(_recent, 0, 0);
+
+        var statusBottom = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0) };
+        _counts = new Label
+        {
+            Dock = DockStyle.Left,
+            AutoSize = false,
+            Width = 520,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Text = "Ожидают: 0 · в работе: 0",
+        };
+        statusBottom.Controls.Add(_counts);
+
+        var statusButtons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            AutoSize = true,
+        };
+        var openLog = new Button { Text = "Журнал", AutoSize = true, Height = 28 };
+        openLog.Click += (_, _) => OpenFolder(_app.Log.Directory);
+        var refresh = new Button { Text = "Обновить", AutoSize = true, Height = 28 };
+        refresh.Click += (_, _) => RefreshUi();
+        var processed = new Button { Text = "Открыть Processed", AutoSize = true, Height = 28 };
+        processed.Click += (_, _) => OpenFolder(_app.Config.Current.ProcessedDir);
+        statusButtons.Controls.Add(openLog);
+        statusButtons.Controls.Add(refresh);
+        statusButtons.Controls.Add(processed);
+        statusBottom.Controls.Add(statusButtons);
+        statusLayout.Controls.Add(statusBottom, 0, 1);
+
+        statusGroup.Controls.Add(statusLayout);
+        root.Controls.Add(statusGroup, 0, 5);
+
+        // Footer
+        var footer = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        var hide = new Button { Text = "Свернуть в трей", AutoSize = true, Height = 30 };
+        hide.Click += (_, _) => Hide();
+        footer.Controls.Add(hide);
+        var note = new Label
+        {
+            Text = "Работает без облака: входящих подключений из интернета нет.",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 8, 12, 0),
+        };
+        footer.Controls.Add(note);
+        root.Controls.Add(footer, 0, 6);
+
+        Controls.Add(root);
+
+        LoadAddresses();
+        ApplyConfig(_app.Config.Current);
+        RefreshUi();
+
+        _timer = new System.Windows.Forms.Timer { Interval = 2000 };
+        _timer.Tick += (_, _) => RefreshUi();
+        Shown += (_, _) =>
+        {
+            _timer.Start();
+            RefreshUi();
+        };
+
+        _app.Config.Changed += OnConfigChanged;
+        _app.Server.StateChanged += OnServerStateChanged;
+
+        FormClosing += (_, e) =>
+        {
+            if (_allowClose)
+                return;
+            e.Cancel = true;
+            Hide();
+        };
+    }
+
+    private TextBox AddFolderRow(TableLayoutPanel layout, int row, string label, string tooltip, Func<string> path, string which)
+    {
+        layout.Controls.Add(new Label
+        {
+            Text = label,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+        }, 0, row);
+
+        var box = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            ReadOnly = true,
+            Margin = new Padding(0, 3, 6, 3),
+            BackColor = Color.White,
+        };
+        _toolTip.SetToolTip(box, tooltip);
+        layout.Controls.Add(box, 1, row);
+
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        var open = new Button { Text = "Открыть", Width = 74, Height = 25, Margin = new Padding(0, 2, 2, 0) };
+        open.Click += (_, _) => OpenFolder(path());
+        var change = new Button { Text = "Сменить…", Width = 92, Height = 25, Margin = new Padding(0, 2, 0, 0) };
+        change.Click += (_, _) => ChangeFolder(which);
+        buttons.Controls.Add(open);
+        buttons.Controls.Add(change);
+        layout.Controls.Add(buttons, 2, row);
+        return box;
+    }
+
+    public void FocusNetworkButton()
+    {
+        if (_banner.Visible)
+        {
+            _networkButton.Focus();
+            _banner.BackColor = Color.FromArgb(253, 230, 138);
+        }
+    }
+
+    public void ShowQrWindow()
+    {
+        if (_qrWindow is { IsDisposed: false })
+        {
+            if (!_qrWindow.Visible)
+                _qrWindow.Show(this);
+            _qrWindow.Activate();
+            return;
+        }
+
+        _qrWindow = new QrForm(_app) { Owner = this };
+        _qrWindow.FormClosed += (_, _) => _qrWindow = null;
+        _qrWindow.Show(this);
+    }
+
+    public void CloseForExit()
+    {
+        _allowClose = true;
+        Close();
+    }
+
+    private void OnConfigChanged(AppConfig cfg)
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try
+        {
+            BeginInvoke(() => ApplyConfig(cfg));
+        }
+        catch { /* shutting down */ }
+    }
+
+    private void OnServerStateChanged()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try
+        {
+            BeginInvoke(RefreshUi);
+        }
+        catch { /* shutting down */ }
+    }
+
+    private void ApplyConfig(AppConfig cfg)
+    {
+        _updating = true;
+        try
+        {
+            if (_inPath.Text != cfg.InDir) _inPath.Text = cfg.InDir;
+            if (_outPath.Text != cfg.OutDir) _outPath.Text = cfg.OutDir;
+            if (_processedPath.Text != cfg.ProcessedDir) _processedPath.Text = cfg.ProcessedDir;
+            if (_autostart.Checked != cfg.Autostart) _autostart.Checked = cfg.Autostart;
+            if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess) _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
+            if (_port.Value != cfg.Port) _port.Value = Math.Clamp(cfg.Port, (int)_port.Minimum, (int)_port.Maximum);
+            if (_token.Text != cfg.Token) _token.Text = cfg.Token;
+        }
+        finally
+        {
+            _updating = false;
+        }
+
+        UpdateQr();
+    }
+
+    private void LoadAddresses()
+    {
+        var cfg = _app.Config.Current;
+        _updating = true;
+        try
+        {
+            _addresses.Items.Clear();
+            var lan = LanAddresses.GetLanAddresses();
+            if (lan.Count == 0)
+                _addresses.Items.Add(new AddressItem("127.0.0.1", "нет LAN-адреса"));
+            else
+                foreach (var a in lan)
+                    _addresses.Items.Add(new AddressItem(a.Address, a.InterfaceName));
+
+            var index = 0;
+            if (!string.IsNullOrWhiteSpace(cfg.LastAddress))
+            {
+                for (var i = 0; i < _addresses.Items.Count; i++)
+                {
+                    if (_addresses.Items[i] is AddressItem item &&
+                        string.Equals(item.Address, cfg.LastAddress, StringComparison.OrdinalIgnoreCase))
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+            _addresses.SelectedIndex = index;
+        }
+        finally
+        {
+            _updating = false;
+        }
+    }
+
+    private void UpdateQr(bool force = false)
+    {
+        var cfg = _app.Config.Current;
+        var host = (_addresses.SelectedItem as AddressItem)?.Address ?? LanAddresses.PrimaryHost();
+        var url = LanAddresses.BuildPairUrl(host, cfg.Port, cfg.Token);
+        if (!force && string.Equals(url, _qrUrl, StringComparison.Ordinal))
+            return;
+
+        _qrUrl = url;
+        _url.Text = url;
+        var old = _qr.Image;
+        try
+        {
+            _qr.Image = QrImage.Create(url, 7);
+        }
+        catch
+        {
+            _qr.Image = null;
+        }
+        old?.Dispose();
+    }
+
+    private void RefreshUi()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        try
+        {
+            var cfg = _app.Config.Current;
+            var running = _app.Server.IsRunning;
+            var lan = _app.Server.LanMode;
+            var primary = LanAddresses.GetLanAddresses().FirstOrDefault()?.Address;
+
+            if (!running)
+            {
+                _statusLabel.Text = "● Сервер не запущен";
+                _statusLabel.ForeColor = Color.FromArgb(185, 28, 28);
+            }
+            else if (lan)
+            {
+                _statusLabel.Text = $"● {primary ?? "LAN"}:{cfg.Port} · локальная сеть";
+                _statusLabel.ForeColor = Color.FromArgb(22, 101, 52);
+            }
+            else
+            {
+                _statusLabel.Text = $"● localhost:{cfg.Port} · только этот ПК";
+                _statusLabel.ForeColor = Color.FromArgb(180, 83, 9);
+            }
+
+            _banner.Visible = !running || !lan;
+            if (!running)
+            {
+                _bannerLabel.Text = "HTTP-сервер остановлен. " + (_app.Server.LastError ?? "Проверьте журнал.");
+                _networkButton.Text = "Запустить сервер";
+            }
+            else if (!lan)
+            {
+                _bannerLabel.Text = "Телефон не сможет подключиться: разрешите приём по локальной сети. " +
+                                    "Это одноразовое действие с правами администратора (URL ACL + правило брандмауэра).";
+                _networkButton.Text = "Разрешить сетевой доступ";
+            }
+            _networkButton.Enabled = !_networkBusy;
+
+            _token.UseSystemPasswordChar = !_showToken.Checked;
+            if (_port.Value != cfg.Port && !_port.Focused)
+                _port.Value = Math.Clamp(cfg.Port, (int)_port.Minimum, (int)_port.Maximum);
+
+            if (_autostart.Checked != cfg.Autostart)
+            {
+                _updating = true;
+                _autostart.Checked = cfg.Autostart;
+                _updating = false;
+            }
+
+            if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess)
+            {
+                _updating = true;
+                _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
+                _updating = false;
+            }
+
+            var tasks = _app.Tasks.GetTasks();
+            var pending = tasks.Count(t => t.Status == PackageStatus.Pending && !t.ResultReceived);
+            var claimed = tasks.Count(t => t.Status == PackageStatus.Claimed);
+            var done = _app.Tasks.CountDoneToday();
+            _counts.Text = $"Ожидают: {pending} · в работе: {claimed} · обработано сегодня: {done}";
+
+            if (cfg.PairedDevices.Count == 0)
+            {
+                _paired.Text = "Телефон ещё не сопряжён.";
+                _paired.ForeColor = Color.FromArgb(100, 116, 139);
+            }
+            else
+            {
+                var last = cfg.PairedDevices.OrderByDescending(d => d.PairedAt).First();
+                _paired.Text = $"Сопряжено: {cfg.PairedDevices.Count} · последнее: {last.Name} ({last.PairedAt.ToLocalTime():dd.MM HH:mm})";
+                _paired.ForeColor = Color.FromArgb(22, 101, 52);
+            }
+
+            UpdateRecentList();
+            UpdateQr();
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Error("Ошибка обновления окна", ex);
+        }
+    }
+
+    private void UpdateRecentList()
+    {
+        var snapshot = _app.Operations.Snapshot(40);
+        var signature = snapshot.Count == 0
+            ? "0"
+            : $"{snapshot.Count}:{snapshot[0].Time:O}:{snapshot[^1].Time:O}";
+        if (signature == _recentSignature)
+            return;
+
+        _recentSignature = signature;
+        _recent.BeginUpdate();
+        try
+        {
+            _recent.Items.Clear();
+            foreach (var op in snapshot)
+            {
+                var item = new ListViewItem(op.Time.ToLocalTime().ToString("HH:mm:ss"));
+                item.SubItems.Add(KindLabel(op.Kind));
+                var detail = op.Detail;
+                if (!string.IsNullOrWhiteSpace(op.Ip) && op.Ip != "?")
+                    detail += $" · {op.Ip}";
+                item.SubItems.Add(detail);
+                item.ForeColor = op.Ok ? Color.FromArgb(30, 41, 59) : Color.FromArgb(185, 28, 28);
+                _recent.Items.Add(item);
+            }
+        }
+        finally
+        {
+            _recent.EndUpdate();
+        }
+    }
+
+    private static string KindLabel(string kind) => kind switch
+    {
+        "pair" => "Сопряжение",
+        "task.claim" => "Взято в работу",
+        "task.ack" => "Обработано",
+        "result.save" => "Результат",
+        "task.download" => "Скачано",
+        "task.get" => "Выдано",
+        "auth" => "Доступ",
+        "deny" => "Отклонено",
+        "token" => "Токен",
+        "network" => "Сеть",
+        _ => kind,
+    };
+
+    private async void OnNetworkClick(object? sender, EventArgs e)
+    {
+        if (_networkBusy)
+            return;
+
+        if (!_app.Server.IsRunning)
+        {
+            _app.Server.Start();
+            _app.Operations.Add("network", "запуск сервера", ok: _app.Server.IsRunning);
+            RefreshUi();
+            return;
+        }
+
+        _networkBusy = true;
+        _networkButton.Enabled = false;
+        _networkButton.Text = "Ожидание подтверждения Windows…";
+        try
+        {
+            var port = _app.Config.Current.Port;
+            var result = await Task.Run(() => NetworkSetup.EnsureLanAccess(port));
+            if (result.Ok)
+            {
+                var restarted = _app.Server.Restart();
+                _app.Operations.Add("network", $"доступ по LAN на порту {port}", ok: restarted && _app.Server.LanMode);
+                _app.Log.Info($"Сетевой доступ разрешён (порт {port}); режим LAN={_app.Server.LanMode}.");
+                if (!restarted || !_app.Server.LanMode)
+                {
+                    MessageBox.Show(this,
+                        "Правила добавлены, но сервер не смог открыть порт для локальной сети. " +
+                        "Проверьте, не занят ли порт, и посмотрите журнал.",
+                        "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            else
+            {
+                _app.Operations.Add("network", "настройка отменена или не удалась", ok: false);
+                MessageBox.Show(this, result.Message, "Настройка сети",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        finally
+        {
+            _networkBusy = false;
+            RefreshUi();
+        }
+    }
+
+    private void OnApplyPort(object? sender, EventArgs e)
+    {
+        var port = (int)_port.Value;
+        if (port == _app.Config.Current.Port)
+            return;
+
+        _app.Config.Update(c => c.Port = port);
+        var ok = _app.Server.Restart();
+        _app.Operations.Add("network", $"порт изменён на {port}", ok: ok);
+        _app.Log.Info($"Порт изменён на {port}; сервер={(ok ? "запущен" : "не запущен")}, LAN={_app.Server.LanMode}.");
+        if (!ok)
+        {
+            MessageBox.Show(this,
+                "Не удалось открыть новый порт. Возможно, он занят. Подробности в журнале.",
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        else if (!_app.Server.LanMode)
+        {
+            MessageBox.Show(this,
+                "Порт изменён. Для нового порта нужно один раз заново разрешить сетевой доступ " +
+                "(кнопка в жёлтой плашке).",
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        RefreshUi();
+    }
+
+    private void OnAutostartChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+
+        try
+        {
+            Autostart.SetEnabled(_autostart.Checked);
+            _app.Config.Update(c => c.Autostart = _autostart.Checked);
+        }
+        catch (Exception ex)
+        {
+            _updating = true;
+            _autostart.Checked = !_autostart.Checked;
+            _updating = false;
+            MessageBox.Show(this, $"Не удалось изменить автозапуск: {ex.Message}",
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void OnDeleteAfterProcessChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+
+        if (_deleteAfterProcess.Checked)
+        {
+            var answer = MessageBox.Show(this,
+                "Обработанные задания будут удаляться из папки In без возможности восстановления. " +
+                "Продолжить?",
+                "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (answer != DialogResult.Yes)
+            {
+                _updating = true;
+                _deleteAfterProcess.Checked = false;
+                _updating = false;
+                return;
+            }
+        }
+
+        _app.Config.Update(c => c.DeleteAfterProcess = _deleteAfterProcess.Checked);
+    }
+
+    private void OnRegenerateToken(object? sender, EventArgs e)
+    {
+        var answer = MessageBox.Show(this,
+            "Сгенерировать новый токен? Старые QR-ссылки перестанут работать, а телефон нужно будет сопрячь заново.",
+            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (answer != DialogResult.Yes)
+            return;
+
+        _app.Config.RegenerateToken();
+        _app.Operations.Add("token", "токен перегенерирован");
+        _app.Log.Info("Токен перегенерирован, список сопряжённых устройств очищен.");
+        ApplyConfig(_app.Config.Current);
+        RefreshUi();
+    }
+
+    private void ChangeFolder(string which)
+    {
+        var cfg = _app.Config.Current;
+        var current = which switch
+        {
+            "Out" => cfg.OutDir,
+            "Processed" => cfg.ProcessedDir,
+            _ => cfg.InDir,
+        };
+
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = $"Выберите папку {which}",
+            SelectedPath = current,
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        var selected = dialog.SelectedPath;
+        _app.Config.Update(c =>
+        {
+            switch (which)
+            {
+                case "Out": c.OutDir = selected; break;
+                case "Processed": c.ProcessedDir = selected; break;
+                default: c.InDir = selected; break;
+            }
+        });
+        _app.Operations.Add("network", $"папка {which}: {selected}");
+        _app.Log.Info($"Папка {which} изменена на {selected}.");
+        ApplyConfig(_app.Config.Current);
+        RefreshUi();
+    }
+
+    private static void CopyText(string text)
+    {
+        try { Clipboard.SetText(text); } catch { /* clipboard busy */ }
+    }
+
+    private static void OpenFolder(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(path);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = path,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Не удалось открыть папку: {ex.Message}", "ZnakScan Bridge",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _timer?.Dispose();
+            _toolTip.Dispose();
+            _app.Config.Changed -= OnConfigChanged;
+            _app.Server.StateChanged -= OnServerStateChanged;
+        }
+        base.Dispose(disposing);
+    }
+
+    private sealed record AddressItem(string Address, string InterfaceName)
+    {
+        public override string ToString() => string.IsNullOrWhiteSpace(InterfaceName)
+            ? Address
+            : $"{Address} · {InterfaceName}";
+    }
+}

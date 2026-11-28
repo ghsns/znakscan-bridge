@@ -2,7 +2,9 @@
 
 Локальный «мост» между **1С/Excel** и **телефоном** для обмена заданиями и результатами
 сканирования. Работает в локальной сети, без облака, мессенджеров, файловых диалогов и
-эмуляции клавиатуры. Windows 10/11 x64, .NET устанавливать не нужно (self-contained exe).
+эмуляции клавиатуры. Windows 10/11 x64. В релизе две сборки: `ZnakScanBridge.exe`
+(self-contained, 66 МБ, ставить ничего не нужно) и `ZnakScanBridge-lite.exe`
+(0,6 МБ, требует установленный .NET 8 Desktop Runtime).
 
 ```
  1С / Excel                ZnakScan Bridge (ПК)                     Телефон
@@ -39,9 +41,25 @@
   (URL ACL для HTTP.sys + правило брандмауэра). Само приложение всегда работает без прав
   администратора.
 
+### Какую сборку выбрать
+
+| Файл | Размер | Условие |
+|---|---|---|
+| `ZnakScanBridge.exe` | ~66 МБ | ничего устанавливать не нужно — **выбирайте этот, если не уверены** |
+| `ZnakScanBridge-lite.exe` | ~0,6 МБ | нужен .NET 8 Desktop Runtime |
+
+Обе сборки — один и тот же код, одинаковые API и поведение. Lite не содержит рантайм
+внутри и берёт его из системы. Если рантайма нет, Windows покажет запрос на установку
+со ссылкой на https://dotnet.microsoft.com/download/dotnet/8.0 (нужен **Desktop Runtime**, x64).
+
+Проверить наличие: `dotnet --list-runtimes` — должна быть строка
+`Microsoft.WindowsDesktop.App 8.x`.
+
 ## Установка
 
 1. Скачайте `ZnakScanBridge.exe` из GitHub Releases (рядом лежит `SHA256SUMS.txt`).
+   Если на компьютере уже установлен .NET 8 Desktop Runtime, можно взять
+   `ZnakScanBridge-lite.exe` — он в 100 раз меньше.
 2. Положите exe в постоянную папку, например `C:\Tools\ZnakScanBridge\`.
 3. Запустите. Появится окно и иконка в трее.
 4. В жёлтой плашке нажмите **«Разрешить сетевой доступ»** и подтвердите UAC.
@@ -159,7 +177,7 @@ Authorization: Bearer <token>
 ### GET /health
 
 ```json
-{"ok":true,"name":"ZnakScan Bridge","version":"1.0.0","api":1,"time":"2026-11-28T10:00:00Z"}
+{"ok":true,"name":"ZnakScan Bridge","version":"1.0.1","api":1,"time":"2026-11-28T10:00:00Z"}
 ```
 
 ### POST /pair
@@ -172,7 +190,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 
 ```json
 {"ok":true,"device":{"name":"Pixel 7","ip":"192.168.1.50","platform":"android","paired_at":"..."},
- "server":{"name":"ZnakScan Bridge","version":"1.0.0","port":8737,"api":1}}
+ "server":{"name":"ZnakScan Bridge","version":"1.0.1","port":8737,"api":1}}
 ```
 
 ### GET /tasks?wait=25

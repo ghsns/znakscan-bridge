@@ -47,6 +47,7 @@ jobs:
           name: ZnakScanBridge-win-x64
           path: |
             dist/ZnakScanBridge.exe
+            dist/ZnakScanBridge-lite.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -56,6 +57,7 @@ jobs:
         with:
           files: |
             dist/ZnakScanBridge.exe
+            dist/ZnakScanBridge-lite.exe
             dist/SHA256SUMS.txt
             README.md
             LICENSE

@@ -71,17 +71,43 @@ try {
 
     if (-not (Test-Path -LiteralPath $exe)) { throw "Не найден $exe" }
 
+    # Lite build: framework-dependent, ~0.6 MB. Needs .NET 8 Desktop Runtime on the
+    # target machine, so it ships next to the self-contained exe, never instead of it.
+    Write-Host "`n== Публикация lite (framework-dependent) ==" -ForegroundColor Cyan
+    $liteDir = Join-Path $dist '.lite'
+    & $dotnet publish $app -c Release -r win-x64 --self-contained false `
+        -p:PublishSingleFile=true `
+        -p:DebugType=none `
+        -p:DebugSymbols=false `
+        -p:PublishTrimmed=false `
+        -o $liteDir --nologo -v:m
+    if ($LASTEXITCODE -ne 0) { throw "Публикация lite не удалась (exit $LASTEXITCODE)." }
+    $liteBuilt = Join-Path $liteDir 'ZnakScanBridge.exe'
+    if (-not (Test-Path -LiteralPath $liteBuilt)) { throw "Не найден $liteBuilt" }
+    $lite = Join-Path $dist 'ZnakScanBridge-lite.exe'
+    Move-Item -LiteralPath $liteBuilt -Destination $lite -Force
+    Remove-Item -LiteralPath $liteDir -Recurse -Force
+
     $file = Get-Item -LiteralPath $exe
     $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     $sizeMb = [math]::Round($file.Length / 1MB, 1)
+    $liteFile = Get-Item -LiteralPath $lite
+    $liteHash = (Get-FileHash -LiteralPath $lite -Algorithm SHA256).Hash.ToLowerInvariant()
+    $liteKb = [math]::Round($liteFile.Length / 1KB)
     $sumFile = Join-Path $dist 'SHA256SUMS.txt'
-    "$hash  ZnakScanBridge.exe" | Set-Content -LiteralPath $sumFile -Encoding ASCII
+    @(
+        "$hash  ZnakScanBridge.exe"
+        "$liteHash  ZnakScanBridge-lite.exe"
+    ) | Set-Content -LiteralPath $sumFile -Encoding ASCII
 
     Write-Host "`nГотово." -ForegroundColor Green
     Write-Host ("  {0}" -f $exe)
     Write-Host ("  размер: {0} МБ ({1:N0} байт)" -f $sizeMb, $file.Length)
     Write-Host ("  SHA-256: {0}" -f $hash)
-    Write-Host ("  контрольная сумма: {0}" -f $sumFile)
+    Write-Host ("  {0}" -f $lite)
+    Write-Host ("  размер: {0} КБ ({1:N0} байт)" -f $liteKb, $liteFile.Length)
+    Write-Host ("  SHA-256: {0}" -f $liteHash)
+    Write-Host ("  контрольные суммы: {0}" -f $sumFile)
 }
 finally {
     Pop-Location

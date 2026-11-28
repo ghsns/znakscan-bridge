@@ -6,7 +6,7 @@ public static class BridgeInfo
 {
     public const string ProductName = "ZnakScan Bridge";
     public const string ApiName = "znakscan-bridge";
-    public const string DefaultVersion = "1.0.0";
+    public const string DefaultVersion = "1.0.1";
 
     public static string Version
     {

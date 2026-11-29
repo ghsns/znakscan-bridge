@@ -19,6 +19,7 @@ public sealed class RelayService : IDisposable
     private readonly BridgeLog _log;
     private readonly OperationLog _ops;
     private readonly RelayStateStore _state;
+    private readonly TransferActivity _activity;
     private readonly Func<AppConfig, IRelayClient> _clientFactory;
     private readonly RelayClientFactory? _ownedFactory;
     private readonly TimeProvider _time;
@@ -41,7 +42,8 @@ public sealed class RelayService : IDisposable
         OperationLog ops,
         string statePath,
         Func<AppConfig, IRelayClient>? clientFactory = null,
-        TimeProvider? time = null)
+        TimeProvider? time = null,
+        TransferActivity? activity = null)
     {
         _config = config;
         _tasks = tasks;
@@ -49,6 +51,7 @@ public sealed class RelayService : IDisposable
         _ops = ops;
         _state = new RelayStateStore(statePath);
         _time = time ?? TimeProvider.System;
+        _activity = activity ?? TransferActivity.Shared;
 
         if (clientFactory is null)
         {
@@ -373,6 +376,7 @@ public sealed class RelayService : IDisposable
         await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            using var transfer = _activity.Track("relay-send");
             var cfg = _config.Current;
             if (!cfg.RelayEnabled || !IsUsable(cfg.RelaySession, out var session))
                 return false;
@@ -488,6 +492,7 @@ public sealed class RelayService : IDisposable
 
     private bool HandleResultMessage(RelaySession session, RelayMessage message)
     {
+        using var transfer = _activity.Track("relay-receive");
         var state = _state.Current;
         if (!RelayCrypto.TryDecodePublicKey(state.PhonePublicKey, out _))
             return false;

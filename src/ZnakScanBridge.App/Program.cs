@@ -107,6 +107,10 @@ internal static class Program
             using var tray = new TrayAppContext(app, cli, showEvent);
             Application.Run(tray);
             LogLifecycle("Application.Run returned normally");
+
+            if (tray.RestartRequested)
+                RestartAfterUpdate(mutex);
+
             return 0;
         }
         catch (Exception ex)
@@ -117,6 +121,61 @@ internal static class Program
                 "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
+    }
+
+    /// <summary>
+    /// The exe was replaced on exit: release the single-instance mutex and start the
+    /// new build. Failures are only logged — the user can start the app manually.
+    /// </summary>
+    private static void RestartAfterUpdate(Mutex mutex)
+    {
+        try
+        {
+            try { mutex.ReleaseMutex(); } catch { /* not owned */ }
+        }
+        catch { /* ignore */ }
+
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exe))
+            return;
+
+        try
+        {
+            var info = new ProcessStartInfo
+            {
+                FileName = exe,
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory,
+            };
+            // Keep --config/--in/--port so the restarted build reads the same data.
+            var args = RestartArguments();
+            if (args.Length > 0)
+                info.Arguments = string.Join(' ', args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+
+            Process.Start(info);
+            LogLifecycle("Обновление применено: запущена новая версия.");
+        }
+        catch (Exception ex)
+        {
+            LogLifecycle("Не удалось перезапустить Bridge после обновления", ex);
+        }
+    }
+
+    /// <summary>Command line for the restarted instance, minus one-shot flags.</summary>
+    private static string[] RestartArguments()
+    {
+        var all = Environment.GetCommandLineArgs();
+        if (all.Length <= 1)
+            return Array.Empty<string>();
+
+        var result = new List<string>(all.Length - 1);
+        for (var i = 1; i < all.Length; i++)
+        {
+            if (string.Equals(all[i], "--reset-token", StringComparison.OrdinalIgnoreCase))
+                continue;
+            result.Add(all[i]);
+        }
+        return result.ToArray();
     }
 
     private static readonly object LifecycleGate = new();

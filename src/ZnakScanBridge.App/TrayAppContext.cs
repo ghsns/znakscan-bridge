@@ -15,11 +15,16 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly EventWaitHandle _showEvent;
     private readonly ManualResetEvent _stopEvent = new(false);
     private Thread? _showThread;
+    private System.Windows.Forms.Timer? _autoExitTimer;
 
     private MainForm? _main;
     private JournalForm? _journal;
     private bool _exiting;
     private bool _trayNoticeShown;
+    private string? _announcedUpdateVersion;
+
+    /// <summary>Set when the exe was replaced on exit; Program starts the new build afterwards.</summary>
+    public bool RestartRequested { get; private set; }
 
     public TrayAppContext(AppBootstrap app, CliOptions cli, EventWaitHandle showEvent)
     {
@@ -46,6 +51,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _app.Operations.Added += OnOperationAdded;
         _app.Server.StateChanged += OnServerStateChanged;
         _app.Relay.StatusChanged += OnRelayStatusChanged;
+        _app.UpdateStateChanged += OnUpdateStateChanged;
 
         try
         {
@@ -69,6 +75,27 @@ internal sealed class TrayAppContext : ApplicationContext
             ShowMain();
 
         ShowStartupNotifications();
+        AnnounceUpdateIfReady();
+        StartAutoExitTimer();
+    }
+
+    /// <summary>--run-seconds in GUI mode: exit through the normal path (applies a pending update).</summary>
+    private void StartAutoExitTimer()
+    {
+        if (_cli.RunSeconds is not { } seconds)
+            return;
+
+        var timer = new System.Windows.Forms.Timer { Interval = Math.Max(1, seconds) * 1000 };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            timer.Dispose();
+            _autoExitTimer = null;
+            _app.Log.Info($"Автовыход через {seconds} с (--run-seconds).");
+            ExitApp();
+        };
+        _autoExitTimer = timer;
+        timer.Start();
     }
 
     private void StartShowListener()
@@ -123,6 +150,82 @@ internal sealed class TrayAppContext : ApplicationContext
                 $"Ожидают обработки: {pending.Count}. Откройте окно Bridge, чтобы увидеть список.",
                 ToolTipIcon.Info);
         }
+    }
+
+    private void OnUpdateStateChanged()
+    {
+        if (_exiting)
+            return;
+        try { _invoker.BeginInvoke(() => { UpdateTray(); AnnounceUpdateIfReady(); }); } catch { /* shutting down */ }
+    }
+
+    private void AnnounceUpdateIfReady()
+    {
+        if (_exiting)
+            return;
+
+        var state = _app.Updates.State;
+        if (state.Status != UpdateStatus.Ready || string.IsNullOrWhiteSpace(state.Version))
+            return;
+        if (string.Equals(_announcedUpdateVersion, state.Version, StringComparison.Ordinal))
+            return;
+
+        _announcedUpdateVersion = state.Version;
+        ShowBalloon($"Доступно обновление {state.Version}",
+            "Установится при закрытии ZnakScan Bridge.", ToolTipIcon.Info);
+    }
+
+    private void CheckUpdates()
+    {
+        if (_exiting)
+            return;
+
+        var pending = _app.Updates.State;
+        if (pending.Status == UpdateStatus.Ready)
+        {
+            ShowBalloon($"Доступно обновление {pending.Version}",
+                "Уже скачано, установится при закрытии ZnakScan Bridge.", ToolTipIcon.Info);
+            return;
+        }
+
+        ShowBalloon("Обновления", "Проверяю новую версию…", ToolTipIcon.Info);
+        _ = Task.Run(async () =>
+        {
+            UpdateState state;
+            try
+            {
+                state = await _app.Updates.CheckNowAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (_exiting)
+                return;
+            try
+            {
+                _invoker.BeginInvoke(() =>
+                {
+                    UpdateTray();
+                    switch (state.Status)
+                    {
+                        case UpdateStatus.Ready:
+                            AnnounceUpdateIfReady();
+                            break;
+                        case UpdateStatus.Idle:
+                            ShowBalloon("Обновления",
+                                $"Установлена последняя версия {state.Version ?? AppInfo.Version}.", ToolTipIcon.Info);
+                            break;
+                        case UpdateStatus.Failed:
+                            ShowBalloon("Обновления", "Не удалось проверить обновления. Подробности в журнале.",
+                                ToolTipIcon.Warning);
+                            break;
+                    }
+                });
+            }
+            catch { /* shutting down */ }
+        });
     }
 
     private void OnPackagesChanged(PackageChange change)
@@ -247,17 +350,21 @@ internal sealed class TrayAppContext : ApplicationContext
                 RelayState.Error => " · relay!",
                 _ => "",
             };
+            var update = _app.Updates.State;
+            var updateSuffix = update.Status is UpdateStatus.Ready or UpdateStatus.Available or UpdateStatus.Downloading
+                ? " · обновление"
+                : "";
 
             string text;
             if (!_app.Server.IsRunning)
-                text = $"ZnakScan Bridge · порт {cfg.Port} · остановлен{relaySuffix}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · остановлен{relaySuffix}{updateSuffix}";
             else if (_app.Server.LanMode)
-                text = $"ZnakScan Bridge · порт {cfg.Port} · {primary ?? "LAN"} · ожидают {pendingCount}{relaySuffix}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · {primary ?? "LAN"} · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
             else
-                text = $"ZnakScan Bridge · порт {cfg.Port} · localhost · ожидают {pendingCount}{relaySuffix}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · localhost · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
 
             if (text.Length > 63)
-                text = $"порт {cfg.Port} · {primary ?? "localhost"} · ожидают {pendingCount}{relaySuffix}";
+                text = $"порт {cfg.Port} · {primary ?? "localhost"} · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
             if (text.Length > 63)
                 text = text[..63];
             _tray.Text = text;
@@ -316,6 +423,19 @@ internal sealed class TrayAppContext : ApplicationContext
                 Enabled = false,
             });
         }
+
+        var update = _app.Updates.State;
+        if (update.Status is UpdateStatus.Ready or UpdateStatus.Available or UpdateStatus.Downloading)
+        {
+            _menu.Items.Add(new ToolStripMenuItem
+            {
+                Text = update.Status == UpdateStatus.Ready
+                    ? $"Доступно обновление {update.Version} — установится при закрытии"
+                    : $"Обновление {update.Version}: идёт загрузка…",
+                Enabled = false,
+            });
+        }
+        _menu.Items.Add(new ToolStripMenuItem("Проверить обновления", null, (_, _) => CheckUpdates()));
 
         var claimedTasks = tasks
             .Where(t => t.Status == PackageStatus.Claimed && !t.ResultReceived)
@@ -562,10 +682,54 @@ internal sealed class TrayAppContext : ApplicationContext
         try { _stopEvent.Set(); } catch { /* ignore */ }
         try { if (_journal is { IsDisposed: false }) _journal.Close(); } catch { /* ignore */ }
         try { _main?.CloseForExit(); } catch { /* ignore */ }
+
+        ApplyPendingUpdateOnExit();
+
         _tray.Visible = false;
         _tray.Dispose();
         _app.Dispose();
         ExitThread();
+    }
+
+    /// <summary>
+    /// Replaces the exe only after the last transfer has finished. Postponed (never
+    /// forced) when data is still moving or the file is locked.
+    /// </summary>
+    private void ApplyPendingUpdateOnExit()
+    {
+        UpdateApplyResult result;
+        try
+        {
+            result = _app.Updates.TryApplyOnExit();
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Error("Обновления: ошибка применения при выходе", ex);
+            return;
+        }
+
+        switch (result.Status)
+        {
+            case UpdateApplyStatus.Ok:
+                RestartRequested = true;
+                _app.Log.Info($"Обновление {result.Version} установлено; запускаю новую версию.");
+                break;
+
+            case UpdateApplyStatus.Deferred:
+                _app.Log.Info($"Обновление {result.Version ?? ""}: {result.Message}");
+                break;
+
+            case UpdateApplyStatus.Failed:
+                try
+                {
+                    MessageBox.Show(
+                        $"Не удалось установить обновление {result.Version}:\n\n{result.Message}\n\n" +
+                        "Обновление останется до следующего раза: закройте Bridge и запустите снова.",
+                        "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                catch { /* exiting anyway */ }
+                break;
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -574,10 +738,12 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _exiting = true;
             try { _stopEvent.Set(); } catch { /* ignore */ }
+            try { _autoExitTimer?.Dispose(); } catch { /* ignore */ }
             _app.PackagesChanged -= OnPackagesChanged;
             _app.Operations.Added -= OnOperationAdded;
             _app.Server.StateChanged -= OnServerStateChanged;
             _app.Relay.StatusChanged -= OnRelayStatusChanged;
+            _app.UpdateStateChanged -= OnUpdateStateChanged;
             _tray.Dispose();
             _invoker.Dispose();
             _stopEvent.Dispose();

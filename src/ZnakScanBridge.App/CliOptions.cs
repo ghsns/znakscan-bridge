@@ -109,7 +109,7 @@ internal sealed class CliOptions
           --keep-processed       перемещать задание в Processed (по умолчанию)
           --headless             запуск без окна и трея (для тестов/сервиса)
           --minimized            запуск свёрнутым в трей
-          --run-seconds <число>  выйти автоматически (headless)
+          --run-seconds <число>  выйти автоматически через N секунд (headless и GUI)
           --reset-token          сгенерировать новый токен при запуске
           --help                 эта справка
         """;

@@ -9,6 +9,8 @@ internal sealed class MainForm : DpiForm
     private readonly Label _statusLabel;
     private readonly Panel _banner;
     private readonly Label _bannerLabel;
+    private readonly Panel _updateBanner;
+    private readonly Label _updateLabel;
     private readonly Button _networkButton;
     private readonly PictureBox _qr;
     private readonly ComboBox _addresses;
@@ -74,6 +76,7 @@ internal sealed class MainForm : DpiForm
         };
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
@@ -127,6 +130,29 @@ internal sealed class MainForm : DpiForm
         header.Controls.Add(_statusLabel, 1, 0);
         root.Controls.Add(header, 0, 0);
 
+        // Update banner: "Доступно обновление 1.2.2 — установится при закрытии".
+        _updateBanner = new Panel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.FromArgb(219, 234, 254),
+            Margin = new Padding(0, 4, 0, 4),
+            Padding = new Padding(10, 6, 8, 6),
+            Visible = false,
+        };
+        _updateLabel = new Label
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            MaximumSize = new Size(900, 0),
+            ForeColor = Color.FromArgb(30, 64, 175),
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 9f, FontStyle.Bold),
+            Text = "",
+        };
+        _updateBanner.Controls.Add(_updateLabel);
+        root.Controls.Add(_updateBanner, 0, 1);
+
         // Banner
         _banner = new Panel
         {
@@ -166,7 +192,7 @@ internal sealed class MainForm : DpiForm
         bannerLayout.Controls.Add(_bannerLabel, 0, 0);
         bannerLayout.Controls.Add(_networkButton, 1, 0);
         _banner.Controls.Add(bannerLayout);
-        root.Controls.Add(_banner, 0, 1);
+        root.Controls.Add(_banner, 0, 2);
 
         var mainTabs = new TabControl { Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 4) };
         var connectionPage = new TabPage("Подключение") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
@@ -179,7 +205,7 @@ internal sealed class MainForm : DpiForm
         mainTabs.TabPages.Add(queuePage);
         mainTabs.TabPages.Add(operationsPage);
         mainTabs.TabPages.Add(settingsPage);
-        root.Controls.Add(mainTabs, 0, 2);
+        root.Controls.Add(mainTabs, 0, 3);
 
         // Pairing
         var pairGroup = new GroupBox
@@ -947,7 +973,7 @@ internal sealed class MainForm : DpiForm
             Margin = new Padding(0, 8, 12, 0),
         };
         footer.Controls.Add(note);
-        root.Controls.Add(footer, 0, 3);
+        root.Controls.Add(footer, 0, 4);
 
         Controls.Add(root);
 
@@ -970,6 +996,7 @@ internal sealed class MainForm : DpiForm
         _app.Config.Changed += OnConfigChanged;
         _app.Server.StateChanged += OnServerStateChanged;
         _app.Relay.StatusChanged += OnRelayStatusChanged;
+        _app.UpdateStateChanged += OnServerStateChanged;
 
         FormClosing += (_, e) =>
         {
@@ -1246,6 +1273,18 @@ internal sealed class MainForm : DpiForm
                 _networkButton.Text = "Разрешить сетевой доступ";
             }
             _networkButton.Enabled = !_networkBusy;
+
+            var update = _app.Updates.State;
+            _updateBanner.Visible = update.Status is UpdateStatus.Ready or UpdateStatus.Available or UpdateStatus.Downloading;
+            if (_updateBanner.Visible)
+            {
+                _updateLabel.Text = update.Status switch
+                {
+                    UpdateStatus.Ready => $"Доступно обновление {update.Version} — установится при закрытии",
+                    UpdateStatus.Downloading => $"Загружается обновление {update.Version}…",
+                    _ => $"Доступно обновление {update.Version} — скачивание начнётся автоматически",
+                };
+            }
 
             _token.UseSystemPasswordChar = !_showToken.Checked;
             if (_port.Value != cfg.Port && !_port.Focused)
@@ -1855,6 +1894,7 @@ internal sealed class MainForm : DpiForm
             _app.Config.Changed -= OnConfigChanged;
             _app.Server.StateChanged -= OnServerStateChanged;
             _app.Relay.StatusChanged -= OnRelayStatusChanged;
+            _app.UpdateStateChanged -= OnServerStateChanged;
         }
         base.Dispose(disposing);
     }

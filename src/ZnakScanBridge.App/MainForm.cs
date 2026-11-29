@@ -12,7 +12,7 @@ internal sealed class MainForm : DpiForm
     private readonly Button _networkButton;
     private readonly PictureBox _qr;
     private readonly ComboBox _addresses;
-    private readonly TextBox _url;
+    private readonly Label _url;
     private readonly TextBox _token;
     private readonly CheckBox _showToken;
     private readonly CheckBox _autostart;
@@ -199,18 +199,16 @@ internal sealed class MainForm : DpiForm
         };
         pairLayout.Controls.Add(_qr, 0, 0);
 
-        var pairRight = new FlowLayoutPanel
+        var pairRight = new Panel
         {
             Dock = DockStyle.Top,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            AutoSize = false,
+            Height = 280,
             MinimumSize = new Size(600, 0),
             Margin = new Padding(4, 8, 4, 4),
         };
 
-        pairRight.Controls.Add(new Label
+        var pairInstructions = new Label
         {
             Text = "1. Подключите телефон к той же Wi-Fi сети, что и компьютер.\n" +
                    "2. Отсканируйте QR камерой. Ссылка запомнит токен — повторять не нужно.",
@@ -218,12 +216,13 @@ internal sealed class MainForm : DpiForm
             MaximumSize = new Size(620, 0),
             ForeColor = Color.FromArgb(51, 65, 85),
             Margin = new Padding(0, 0, 0, 6),
-        });
+        };
+        pairRight.Controls.Add(pairInstructions);
 
         _addresses = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 600,
+            Width = 620,
             Height = 28,
             MinimumSize = new Size(300, 28),
             Margin = new Padding(0, 0, 0, 6),
@@ -235,14 +234,17 @@ internal sealed class MainForm : DpiForm
         };
         pairRight.Controls.Add(_addresses);
 
-        _url = new TextBox
+        _url = new Label
         {
-            ReadOnly = true,
+            AutoSize = false,
             Width = 620,
-            Height = 30,
-            MinimumSize = new Size(300, 30),
+            Height = 40,
+            MinimumSize = new Size(300, 40),
             BackColor = Color.White,
             ForeColor = Color.Black,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(4, 0, 4, 0),
             Font = new Font(FontFamily.GenericMonospace, 9f),
             Margin = new Padding(0, 0, 0, 6),
         };
@@ -281,6 +283,37 @@ internal sealed class MainForm : DpiForm
             Margin = new Padding(0, 2, 0, 0),
         };
         pairRight.Controls.Add(pairHint);
+
+        var pairChildOrder = new Control[] { pairInstructions, _addresses, _url, pairButtons, _paired, pairHint };
+        var layingOutPair = false;
+        void LayoutPairRight()
+        {
+            if (layingOutPair || pairRight.ClientSize.Width <= 0)
+                return;
+            layingOutPair = true;
+            try
+            {
+                var width = Math.Max(320, pairRight.ClientSize.Width - 8);
+                var y = 0;
+                foreach (var child in pairChildOrder)
+                {
+                    child.Left = 0;
+                    child.Top = y;
+                    if (child == _addresses || child == _url)
+                        child.Width = width;
+                    y += child.Height + 8;
+                }
+                pairRight.Height = y + 6;
+            }
+            finally
+            {
+                layingOutPair = false;
+            }
+        }
+        pairRight.SizeChanged += (_, _) => LayoutPairRight();
+        foreach (var child in pairChildOrder)
+            child.SizeChanged += (_, _) => LayoutPairRight();
+        Shown += (_, _) => LayoutPairRight();
 
         pairLayout.Controls.Add(pairRight, 1, 0);
         pairGroup.Controls.Add(pairLayout);
@@ -777,8 +810,6 @@ internal sealed class MainForm : DpiForm
         _qrUrl = url;
         _url.Text = url;
         _toolTip.SetToolTip(_url, url);
-        _app.Log.Info($"URL UI: len={_url.TextLength} size={_url.Width}x{_url.Height} " +
-                      $"font={_url.Font.SizeInPoints:0.#} visible={_url.Visible} front={_url.ForeColor}");
         var old = _qr.Image;
         try
         {

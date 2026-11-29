@@ -160,9 +160,9 @@ Write-Host "  exe: $Exe"
 try {
     # Main pages at the current DPI.
     foreach ($page in @(
-            @{ Tab = ''; Name = 'main-1.2.4-connection.png' },
-            @{ Tab = 'relay'; Name = 'main-1.2.4-relay.png' },
-            @{ Tab = 'settings'; Name = 'main-1.2.4-settings.png' })) {
+            @{ Tab = ''; Name = 'main-1.2.5-connection.png' },
+            @{ Tab = 'relay'; Name = 'main-1.2.5-relay.png' },
+            @{ Tab = 'settings'; Name = 'main-1.2.5-settings.png' })) {
         $root = New-Root
         $p = Start-Bridge -Root $root -Tab $page.Tab
         try {
@@ -182,8 +182,8 @@ try {
             Start-Sleep -Milliseconds 150
         }
         if (-not (Test-Path -LiteralPath $menuPath)) { throw 'Tray menu screenshot was not produced' }
-        Copy-Item -LiteralPath $menuPath -Destination (Join-Path $OutDir 'tray-1.2.4.png') -Force
-        Write-Host "  tray-1.2.4.png" -ForegroundColor DarkGray
+        Copy-Item -LiteralPath $menuPath -Destination (Join-Path $OutDir 'tray-1.2.5.png') -Force
+        Write-Host "  tray-1.2.5.png" -ForegroundColor DarkGray
     } finally {
         Stop-Bridge $p
     }
@@ -205,7 +205,7 @@ try {
             }
         }
         if ($dialogHandle -eq [IntPtr]::Zero) { throw 'Close confirmation did not appear' }
-        Save-Window $dialogHandle (Join-Path $OutDir 'close-1.2.4.png')
+        Save-Window $dialogHandle (Join-Path $OutDir 'close-1.2.5.png')
 
         $dialogElement = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
         $cancel = Find-Button $dialogElement 'Отмена'
@@ -222,7 +222,7 @@ try {
         $p = Start-Bridge -Root $root -Scale $scale
         try {
             $suffix = if ($scale -eq '1.5') { '150' } else { '200' }
-            Save-Window $p.MainWindowHandle (Join-Path $OutDir "main-1.2.4-connection-$suffix.png")
+            Save-Window $p.MainWindowHandle (Join-Path $OutDir "main-1.2.5-connection-$suffix.png")
         } finally {
             Stop-Bridge $p
         }
@@ -234,4 +234,5 @@ finally {
 }
 
 Write-Host 'Done.' -ForegroundColor Green
+
 

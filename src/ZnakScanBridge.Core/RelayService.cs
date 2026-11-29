@@ -668,6 +668,7 @@ public sealed class RelayService : IDisposable
             safeName = "result.json";
 
         string savedName;
+        string? savedPath;
         if (!string.IsNullOrWhiteSpace(payload.TaskId) || !string.IsNullOrWhiteSpace(payload.TaskName))
         {
             var outcome = _tasks.SaveResult(
@@ -681,6 +682,7 @@ public sealed class RelayService : IDisposable
             if (outcome.Status == ResultStatus.Ok && outcome.Saved is { } saved)
             {
                 savedName = saved.Name;
+                savedPath = saved.FullPath;
                 // The relay result is final: finish the local package too (move
                 // to Processed or delete, according to the user's setting).
                 var ack = _tasks.Ack(saved.TaskId);
@@ -692,12 +694,14 @@ public sealed class RelayService : IDisposable
                 // Unknown task or already done: never lose the file, keep it in Out.
                 var upload = _tasks.SaveUpload(safeName, data);
                 savedName = upload.Name;
+                savedPath = upload.FullPath;
             }
         }
         else
         {
             var upload = _tasks.SaveUpload(safeName, data);
             savedName = upload.Name;
+            savedPath = upload.FullPath;
         }
 
         _state.Update(st =>
@@ -706,7 +710,7 @@ public sealed class RelayService : IDisposable
             st.LastTransferName = savedName;
             st.LastTransferDirection = "receive";
         });
-        _ops.Add("relay.result", $"Получено из интернета: {savedName}", ok: true);
+        _ops.Add("relay.result", $"Получено из интернета: {savedName}", ok: true, path: savedPath);
         _log.Info($"Relay: получен результат {savedName} ({data.Length} Б).");
         SetStatus(RelayState.Connected, "Подключено");
         return true;

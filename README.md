@@ -15,6 +15,13 @@
                             └──────────────────────┘  POST /ack     └──────────┘
 ```
 
+## Что нового в 1.1.3
+
+- Исправлено пустое URL-поле во вкладке «Подключение» при 200 %: поле переведено на
+  фиксированную высоту + ручную раскладку правой панели (без FlowLayout-перекрытия),
+  пересчёт при resize/смене DPI; текст виден на 100/150/200 %.
+- Заодно проверены порт, токен, папки, QR-окно и «Журнал» на 200 % — без обрезки.
+
 ## Что нового в 1.1.2
 
 - `POST /upload?name=…` — приём произвольного файла с телефона (CSV-сессия, PNG-паспорт
@@ -189,12 +196,11 @@ QR содержит только адрес и токен. Данные скан
 QR-окно и «Журнал» также масштабируются.
 
 Проверено на 4K (3840×2160): 100 %, 150 %, 200 % и фактический системный масштаб 175 %.
-Известный незакрытый визуальный дефект: на 200 % URL-поле во вкладке «Подключение»
-может отображаться пустым (значение в контроле есть, кнопка «Копировать ссылку» работает) —
-отмечен в `docs/DEVLOG.md`. Остальные поля/кнопки не обрезаются.
+Исправлено в 1.1.3: URL-поле на 200 % больше не рисуется пустым.
 Скриншоты: [100 %](docs/screenshots/main-1.0-connection.png),
 [150 %](docs/screenshots/main-1.5-settings.png),
-[200 %](docs/screenshots/main-2.0-settings.png),
+[200 %](docs/screenshots/main-2.0-connection.png),
+[200 % настройки](docs/screenshots/main-2.0-settings.png),
 [QR 150 %](docs/screenshots/qr-1.5.png),
 [Журнал 150 %](docs/screenshots/journal-1.5.png).
 
@@ -229,7 +235,7 @@ Authorization: Bearer <token>
 ### GET /health
 
 ```json
-{"ok":true,"name":"ZnakScan Bridge","version":"1.1.2","api":1,"time":"2026-11-28T10:00:00Z"}
+{"ok":true,"name":"ZnakScan Bridge","version":"1.1.3","api":1,"time":"2026-11-28T10:00:00Z"}
 ```
 
 ### POST /pair
@@ -242,7 +248,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 
 ```json
 {"ok":true,"device":{"name":"Pixel 7","ip":"192.168.1.50","platform":"android","paired_at":"..."},
- "server":{"name":"ZnakScan Bridge","version":"1.1.2","port":8737,"api":1}}
+ "server":{"name":"ZnakScan Bridge","version":"1.1.3","port":8737,"api":1}}
 ```
 
 ### GET /tasks?wait=25
@@ -528,19 +534,19 @@ Get-FileHash .\ZnakScanBridge-lite.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-Ожидаемые SHA-256 для **1.1.2** (файл `SHA256SUMS.txt` лежит рядом с exe):
+Ожидаемые SHA-256 для **1.1.3** (файл `SHA256SUMS.txt` лежит рядом с exe):
 
 ```
-39b1c4d4d54a6e071fdcd1362e8537b2a4fac4680820d00df453507b4be856d9  ZnakScanBridge.exe
-59e3a5f87cbde602ae3a40bf873afcd918b3ca0b67f1a74cfd40f904e8beb321  ZnakScanBridge-lite.exe
+a7da83a8794391d1e8212c75a12da170bff2bf5facdfa8636111dcebb3f910f6  ZnakScanBridge.exe
+822bb32ce118baf98dfbede2f4789ad8726d466439437ea9e3857ed15682cebb  ZnakScanBridge-lite.exe
 ```
 
 Сравнивайте хэш **до** запуска.
 
 - VirusTotal (full):
-  `https://www.virustotal.com/gui/file/39b1c4d4d54a6e071fdcd1362e8537b2a4fac4680820d00df453507b4be856d9`
+  `https://www.virustotal.com/gui/file/a7da83a8794391d1e8212c75a12da170bff2bf5facdfa8636111dcebb3f910f6`
 - VirusTotal (lite):
-  `https://www.virustotal.com/gui/file/59e3a5f87cbde602ae3a40bf873afcd918b3ca0b67f1a74cfd40f904e8beb321`
+  `https://www.virustotal.com/gui/file/822bb32ce118baf98dfbede2f4789ad8726d466439437ea9e3857ed15682cebb`
   (отчёт создаётся после загрузки exe; ссылка становится активной после анализа).
 - Приложение **не отправляет данные в интернет**. Это можно проверить брандмауэром
   (исходящие правила для `ZnakScanBridge.exe` → Block) или монитором ресурсов: исходящих

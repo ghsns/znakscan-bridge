@@ -165,7 +165,7 @@ public sealed class TaskStore
         return Filter(views, statusFilter);
     }
 
-    public ClaimOutcome Claim(string id, string device)
+    public ClaimOutcome Claim(string id, string device, string? deviceName = null)
     {
         ClaimOutcome outcome;
         PackageChange change;
@@ -175,6 +175,7 @@ public sealed class TaskStore
             ScanLocked(now);
 
             var state = _states.Get(id);
+            var sameDevice = state is not null && SameDevice(state.ClaimedBy, device);
             if (state is null)
             {
                 outcome = new ClaimOutcome(ClaimStatus.NotFound, null, "task not found");
@@ -188,7 +189,7 @@ public sealed class TaskStore
                 outcome = new ClaimOutcome(ClaimStatus.Missing, ToView(state), "task file is missing");
             }
             else if (state.Status == PackageStatus.Claimed &&
-                     !SameDevice(state.ClaimedBy, device) &&
+                     !sameDevice &&
                      (state.ClaimExpiresAt is null || state.ClaimExpiresAt > now))
             {
                 outcome = new ClaimOutcome(ClaimStatus.ClaimedByOther, ToView(state), "task is claimed by another device");
@@ -197,12 +198,78 @@ public sealed class TaskStore
             {
                 state.Status = PackageStatus.Claimed;
                 state.ClaimedBy = string.IsNullOrWhiteSpace(device) ? "unknown" : device;
+                if (!string.IsNullOrWhiteSpace(deviceName))
+                    state.ClaimedByName = deviceName.Trim();
+                else if (!sameDevice)
+                    state.ClaimedByName = null;
                 state.ClaimedAt = now;
                 state.ClaimExpiresAt = state.ResultReceivedAt is null ? now + _options.ClaimTtl : null;
                 _states.Put(state);
                 _states.SaveIfDirty();
                 outcome = new ClaimOutcome(ClaimStatus.Ok, ToView(state));
-                _log?.Info($"Задание {state.FileName} взято в работу ({state.ClaimedBy}).");
+                var who = state.ClaimedByName is { Length: > 0 } ? $"{state.ClaimedByName} / {state.ClaimedBy}" : state.ClaimedBy;
+                _log?.Info($"Задание {state.FileName} взято в работу ({who}).");
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: true);
+            Interlocked.Increment(ref _version);
+            _signal.Pulse();
+        }
+
+        RaiseChanged(change);
+        return outcome;
+    }
+
+    /// <summary>
+    /// Manual release: clears the claim regardless of TTL. Idempotent for an already
+    /// pending package. Does not reopen a package whose result was already received
+    /// (that one must be acked) or a done package.
+    /// </summary>
+    public ReleaseOutcome Release(string id)
+    {
+        ReleaseOutcome outcome;
+        PackageChange change;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+
+            var state = _states.Get(id);
+            if (state is null)
+            {
+                outcome = new ReleaseOutcome(ReleaseStatus.NotFound, null, Message: "task not found");
+            }
+            else if (state.Status == PackageStatus.Done)
+            {
+                outcome = new ReleaseOutcome(ReleaseStatus.Done, ToView(state), Message: "task already done");
+            }
+            else if (state.Status == PackageStatus.Missing)
+            {
+                outcome = new ReleaseOutcome(ReleaseStatus.Missing, ToView(state), Message: "task file is missing");
+            }
+            else if (state.ResultReceivedAt is not null)
+            {
+                outcome = new ReleaseOutcome(ReleaseStatus.ResultReceived, ToView(state), Message: "result already received; use ack");
+            }
+            else if (state.Status == PackageStatus.Pending)
+            {
+                outcome = new ReleaseOutcome(ReleaseStatus.AlreadyPending, ToView(state));
+            }
+            else
+            {
+                var previous = state.ClaimedByName is { Length: > 0 }
+                    ? $"{state.ClaimedByName} / {state.ClaimedBy}"
+                    : state.ClaimedBy;
+                state.Status = PackageStatus.Pending;
+                state.ClaimedBy = null;
+                state.ClaimedByName = null;
+                state.ClaimedAt = null;
+                state.ClaimExpiresAt = null;
+                _states.Put(state);
+                _states.SaveIfDirty();
+                outcome = new ReleaseOutcome(ReleaseStatus.Ok, ToView(state), previous);
+                _log?.Info($"Задание {state.FileName} освобождено вручную (было: {previous ?? "—"}).");
             }
 
             var views = BuildWaitingViewsLocked();
@@ -292,7 +359,8 @@ public sealed class TaskStore
         byte[] data,
         string? uploadFileName,
         string? contentType,
-        string device)
+        string device,
+        string? deviceName = null)
     {
         ResultOutcome outcome;
         PackageChange change;
@@ -377,7 +445,12 @@ public sealed class TaskStore
                 {
                     state.Status = PackageStatus.Claimed;
                     state.ClaimedBy = string.IsNullOrWhiteSpace(device) ? "result" : device;
+                    state.ClaimedByName = string.IsNullOrWhiteSpace(deviceName) ? null : deviceName.Trim();
                     state.ClaimedAt = now;
+                }
+                else if (string.IsNullOrWhiteSpace(state.ClaimedByName) && !string.IsNullOrWhiteSpace(deviceName))
+                {
+                    state.ClaimedByName = deviceName.Trim();
                 }
                 state.ClaimExpiresAt = null;
 
@@ -491,6 +564,7 @@ public sealed class TaskStore
                         state.Status = state.ResultReceivedAt is null ? PackageStatus.Pending : PackageStatus.Claimed;
                         state.ClaimedAt = null;
                         state.ClaimExpiresAt = null;
+                        state.ClaimedByName = null;
                         dirty = true;
                     }
 
@@ -521,6 +595,7 @@ public sealed class TaskStore
                 {
                     state.Status = PackageStatus.Pending;
                     state.ClaimedBy = null;
+                    state.ClaimedByName = null;
                     state.ClaimedAt = null;
                     state.ClaimExpiresAt = null;
                     _states.Put(state);
@@ -543,6 +618,7 @@ public sealed class TaskStore
                 {
                     state.Status = PackageStatus.Missing;
                     state.ClaimedBy = null;
+                    state.ClaimedByName = null;
                     state.ClaimedAt = null;
                     state.ClaimExpiresAt = null;
                     _states.Put(state);
@@ -695,6 +771,7 @@ public sealed class TaskStore
         s.Sha256,
         s.Status,
         s.ClaimedBy,
+        s.ClaimedByName,
         s.ClaimedAt,
         s.ClaimExpiresAt,
         s.ResultReceivedAt is not null,

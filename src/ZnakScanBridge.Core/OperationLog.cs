@@ -5,7 +5,8 @@ public sealed record OperationEntry(
     string Kind,
     string Detail,
     string? Ip,
-    bool Ok);
+    bool Ok,
+    string? Device = null);
 
 /// <summary>In-memory ring of recent operations, shown in /status and the tray window.</summary>
 public sealed class OperationLog
@@ -21,15 +22,20 @@ public sealed class OperationLog
         _time = time ?? TimeProvider.System;
     }
 
-    public void Add(string kind, string detail, string? ip = null, bool ok = true)
+    /// <summary>Raised for each new entry, after it is stored. UI subscribers marshal to their thread.</summary>
+    public event Action<OperationEntry>? Added;
+
+    public void Add(string kind, string detail, string? ip = null, bool ok = true, string? device = null)
     {
-        var entry = new OperationEntry(_time.GetUtcNow(), kind, detail, ip, ok);
+        var entry = new OperationEntry(_time.GetUtcNow(), kind, detail, ip, ok, device);
         lock (_gate)
         {
             _items.Enqueue(entry);
             while (_items.Count > _limit)
                 _items.Dequeue();
         }
+
+        try { Added?.Invoke(entry); } catch { /* subscriber must not break logging */ }
     }
 
     public IReadOnlyList<OperationEntry> Snapshot(int count = 30)

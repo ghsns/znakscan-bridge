@@ -4,7 +4,7 @@ using ZnakScanBridge.Core;
 namespace ZnakScanBridge.App;
 
 /// <summary>Large QR code for pairing a phone, with the plain URL as a fallback.</summary>
-internal sealed class QrForm : Form
+internal sealed class QrForm : DpiForm
 {
     private readonly AppBootstrap _app;
     private readonly PictureBox _qr;
@@ -26,9 +26,10 @@ internal sealed class QrForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         BackColor = Color.FromArgb(245, 247, 251);
-        ClientSize = new Size(540, 700);
+        ClientSize = new Size(620, 820);
+        MinimumSize = new Size(520, 640);
         AutoScroll = true;
-        Font = new Font("Segoe UI", 9.5f);
+        Font = SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont;
 
         var root = new TableLayoutPanel
         {
@@ -46,9 +47,10 @@ internal sealed class QrForm : Form
 
         var title = new Label
         {
-            Text = "Наведите камеру телефона на QR-код",
-            Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+            Text = "Наведите камеру на QR-код",
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 13f, FontStyle.Bold),
             AutoSize = true,
+            MaximumSize = new Size(580, 0),
             Margin = new Padding(0, 0, 0, 4),
         };
         var subtitle = new Label
@@ -56,13 +58,13 @@ internal sealed class QrForm : Form
             Text = "Телефон должен быть в той же Wi-Fi сети. Сопряжение выполняется один раз.",
             ForeColor = Color.FromArgb(71, 85, 105),
             AutoSize = true,
-            MaximumSize = new Size(500, 0),
+            MaximumSize = new Size(580, 0),
             Margin = new Padding(0, 0, 0, 10),
         };
 
         _qr = new PictureBox
         {
-            Size = new Size(404, 404),
+            Size = new Size(360, 360),
             SizeMode = PictureBoxSizeMode.Zoom,
             BackColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle,
@@ -73,7 +75,8 @@ internal sealed class QrForm : Form
         _addresses = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 420,
+            Dock = DockStyle.Top,
+            Height = 28,
             Margin = new Padding(0, 0, 0, 6),
         };
         _addresses.SelectedIndexChanged += (_, _) =>
@@ -85,8 +88,8 @@ internal sealed class QrForm : Form
         _url = new TextBox
         {
             ReadOnly = true,
-            Width = 420,
-            Font = new Font("Consolas", 9f),
+            Dock = DockStyle.Top,
+            Font = new Font(FontFamily.GenericMonospace, 9f),
             Margin = new Padding(0, 0, 0, 8),
         };
 

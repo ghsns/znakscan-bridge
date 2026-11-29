@@ -8,6 +8,7 @@ public sealed record PackageView(
     string Sha256,
     string Status,
     string? ClaimedBy,
+    string? ClaimedByName,
     DateTimeOffset? ClaimedAt,
     DateTimeOffset? ClaimExpiresAt,
     bool ResultReceived,
@@ -32,6 +33,22 @@ public enum ClaimStatus
 }
 
 public sealed record ClaimOutcome(ClaimStatus Status, PackageView? Task, string? Message = null);
+
+public enum ReleaseStatus
+{
+    Ok,
+    AlreadyPending,
+    NotFound,
+    Done,
+    Missing,
+    ResultReceived,
+}
+
+public sealed record ReleaseOutcome(
+    ReleaseStatus Status,
+    PackageView? Task,
+    string? PreviousClaim = null,
+    string? Message = null);
 
 public enum AckStatus
 {

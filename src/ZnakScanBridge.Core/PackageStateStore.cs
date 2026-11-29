@@ -18,6 +18,7 @@ public sealed class PackageState
     public DateTimeOffset FirstSeenAt { get; set; }
     public string Status { get; set; } = PackageStatus.Pending;
     public string? ClaimedBy { get; set; }
+    public string? ClaimedByName { get; set; }
     public DateTimeOffset? ClaimedAt { get; set; }
     public DateTimeOffset? ClaimExpiresAt { get; set; }
     public DateTimeOffset? ResultReceivedAt { get; set; }

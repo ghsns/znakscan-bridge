@@ -483,6 +483,46 @@ public sealed class TaskStore
         return outcome;
     }
 
+    public UploadedFile SaveUpload(string requestedName, byte[] data)
+    {
+        lock (_gate)
+        {
+            var safe = FileNames.SanitizeUploadName(requestedName);
+            if (safe.Length == 0)
+                safe = "file";
+
+            var now = _time.GetUtcNow();
+            var baseName = $"upload_{now.ToLocalTime():yyyyMMdd_HHmmss}_{safe}";
+            Directory.CreateDirectory(_outDir);
+            var finalPath = FileNames.UniquePath(_outDir, baseName);
+            var tempPath = Path.Combine(_outDir, $".tmp-{Guid.NewGuid():N}");
+
+            try
+            {
+                File.WriteAllBytes(tempPath, data);
+                File.Move(tempPath, finalPath);
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* ignore */ }
+                throw;
+            }
+
+            var sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+            var display = new string(requestedName.Where(c => !char.IsControl(c)).ToArray()).Trim();
+            if (display.Length > 80)
+                display = display[..80];
+            _log?.Info($"Файл с телефона: {display} → Out/{Path.GetFileName(finalPath)}");
+
+            return new UploadedFile(
+                requestedName,
+                Path.GetFileName(finalPath),
+                finalPath,
+                data.LongLength,
+                sha);
+        }
+    }
+
     public IReadOnlyList<ResultFileInfo> ListResults(int max = 100)
     {
         lock (_gate)

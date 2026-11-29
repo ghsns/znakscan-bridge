@@ -80,6 +80,56 @@ public static class FileNames
     }
 
     /// <summary>
+    /// Sanitizes a user-supplied upload name: no paths, only letters/digits/._-,
+    /// length up to 80 characters (extension preserved when truncating).
+    /// </summary>
+    public static string SanitizeUploadName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        var name = raw.Trim().Replace('\\', '/');
+        var slash = name.LastIndexOf('/');
+        if (slash >= 0)
+            name = name[(slash + 1)..];
+
+        var sb = new StringBuilder(name.Length);
+        foreach (var ch in name.Normalize(NormalizationForm.FormC))
+        {
+            if (char.IsLetterOrDigit(ch) || ch is '.' or '_' or '-')
+                sb.Append(ch);
+            else
+                sb.Append('_');
+        }
+
+        var s = sb.ToString();
+        while (s.Contains("__", StringComparison.Ordinal))
+            s = s.Replace("__", "_", StringComparison.Ordinal);
+        s = s.Trim(' ', '.', '_', '-');
+        if (s.Length == 0)
+            return "";
+
+        if (s.Length > 80)
+        {
+            var ext = Path.GetExtension(s);
+            if (ext.Length is > 1 and <= 10 && ext.Length < s.Length)
+            {
+                var stem = s[..^ext.Length];
+                var maxStem = 80 - ext.Length;
+                s = stem[..Math.Min(stem.Length, maxStem)] + ext;
+            }
+            else
+            {
+                s = s[..80];
+            }
+
+            s = s.TrimEnd(' ', '.', '_', '-');
+        }
+
+        return s;
+    }
+
+    /// <summary>
     /// Parses the task stem out of a legacy result file name (result_&lt;stem&gt;_&lt;yyyyMMdd-HHmmss&gt;[-n].csv).
     /// </summary>
     public static bool TryParseResultName(string fileName, out string stem)

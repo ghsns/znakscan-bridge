@@ -278,7 +278,7 @@ public sealed class BridgeServer : IDisposable
             }
 
             if (path == "/task" || path == "/task/file" || path == "/result" || path == "/status" ||
-                path == "/tasks" || path.StartsWith("/tasks/", StringComparison.Ordinal))
+                path == "/upload" || path == "/tasks" || path.StartsWith("/tasks/", StringComparison.Ordinal))
             {
                 if (!await AuthorizeAsync(context, ip).ConfigureAwait(false))
                     return;
@@ -302,6 +302,13 @@ public sealed class BridgeServer : IDisposable
             {
                 if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
                 await HandleResultAsync(context, ip).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/upload")
+            {
+                if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                await HandleUploadAsync(context, ip).ConfigureAwait(false);
                 return;
             }
 
@@ -981,6 +988,100 @@ public sealed class BridgeServer : IDisposable
             default:
                 await WriteJsonAsync(context, 500, new { ok = false, error = "save_failed", detail = outcome.Message }).ConfigureAwait(false);
                 return;
+        }
+    }
+
+    private async Task HandleUploadAsync(HttpListenerContext context, string ip)
+    {
+        var maxBody = _options.MaxUploadBytes + 256 * 1024;
+        var contentLength = context.Request.ContentLength64;
+        if (contentLength > maxBody)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = _options.MaxUploadBytes,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        var body = await MultipartFormParser.ReadBodyAsync(
+            context.Request.InputStream, contentLength, maxBody).ConfigureAwait(false);
+
+        var name = context.Request.QueryString["name"];
+        byte[] data = body;
+
+        if ((context.Request.ContentType ?? "").StartsWith("multipart/form-data", StringComparison.OrdinalIgnoreCase))
+        {
+            var boundary = MultipartFormParser.GetBoundary(context.Request.ContentType);
+            var form = MultipartFormParser.Parse(body, boundary, _options.MaxUploadBytes);
+            var upload = form.Files.FirstOrDefault(f => f.FileName is not null) ?? form.Files.FirstOrDefault();
+            if (upload is null)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "file_required" }).ConfigureAwait(false);
+                return;
+            }
+
+            data = upload.Data;
+            if (string.IsNullOrWhiteSpace(name) && form.Fields.TryGetValue("name", out var formName))
+                name = formName;
+            if (string.IsNullOrWhiteSpace(name))
+                name = upload.FileName;
+        }
+        else if (data.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "file_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "name_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (data.Length > _options.MaxUploadBytes)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = _options.MaxUploadBytes,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        var safeName = FileNames.SanitizeUploadName(name);
+        if (safeName.Length == 0)
+            safeName = "file";
+
+        var device = DecodeHeaderValue(context.Request.Headers["X-Device-Name"]);
+        if (string.IsNullOrWhiteSpace(device))
+            device = context.Request.Headers["X-Device-Id"];
+        if (string.IsNullOrWhiteSpace(device))
+            device = ip;
+        device = CleanDeviceName(device);
+
+        try
+        {
+            var saved = _tasks.SaveUpload(name, data);
+            var detail = $"Файл с телефона: {safeName} → Out/{saved.Name}";
+            _ops.Add("upload", detail, ip, true, device);
+            _log.Info(detail);
+            await WriteJsonAsync(context, 200, new
+            {
+                ok = true,
+                saved = saved.Name,
+                path = saved.FullPath,
+                size = saved.Size,
+                sha256 = saved.Sha256,
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Error("Не удалось сохранить файл с телефона", ex);
+            await WriteJsonAsync(context, 500, new { ok = false, error = "save_failed", detail = ex.Message }).ConfigureAwait(false);
         }
     }
 

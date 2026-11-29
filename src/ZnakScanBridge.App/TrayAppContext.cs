@@ -45,6 +45,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _app.PackagesChanged += OnPackagesChanged;
         _app.Operations.Added += OnOperationAdded;
         _app.Server.StateChanged += OnServerStateChanged;
+        _app.Relay.StatusChanged += OnRelayStatusChanged;
 
         try
         {
@@ -165,6 +166,14 @@ internal sealed class TrayAppContext : ApplicationContext
                         ShowBalloon("Файл с телефона", entry.Detail, ToolTipIcon.Info);
                         break;
 
+                    case "relay.result":
+                        ShowBalloon("Результат из интернета", entry.Detail, ToolTipIcon.Info);
+                        break;
+
+                    case "relay.error":
+                        ShowBalloon("Интернет-режим", entry.Detail, ToolTipIcon.Warning);
+                        break;
+
                     case "task.release":
                         ShowBalloon("Задание освобождено",
                             string.IsNullOrWhiteSpace(entry.Device)
@@ -179,6 +188,13 @@ internal sealed class TrayAppContext : ApplicationContext
     }
 
     private void OnServerStateChanged()
+    {
+        if (_exiting)
+            return;
+        try { _invoker.BeginInvoke(UpdateTray); } catch { /* shutting down */ }
+    }
+
+    private void OnRelayStatusChanged()
     {
         if (_exiting)
             return;
@@ -223,17 +239,25 @@ internal sealed class TrayAppContext : ApplicationContext
             var pendingCount = tasks.Count(t => t.Status == PackageStatus.Pending && !t.ResultReceived);
             var claimedCount = tasks.Count(t => t.Status == PackageStatus.Claimed);
             var primary = LanAddresses.GetLanAddresses().FirstOrDefault()?.Address;
+            var relay = _app.Relay.Status;
+            var relaySuffix = relay.State switch
+            {
+                RelayState.Connected => " · relay",
+                RelayState.WaitingPhone or RelayState.Starting => " · relay…",
+                RelayState.Error => " · relay!",
+                _ => "",
+            };
 
             string text;
             if (!_app.Server.IsRunning)
-                text = $"ZnakScan Bridge · порт {cfg.Port} · остановлен";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · остановлен{relaySuffix}";
             else if (_app.Server.LanMode)
-                text = $"ZnakScan Bridge · порт {cfg.Port} · {primary ?? "LAN"} · ожидают {pendingCount}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · {primary ?? "LAN"} · ожидают {pendingCount}{relaySuffix}";
             else
-                text = $"ZnakScan Bridge · порт {cfg.Port} · localhost · ожидают {pendingCount}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · localhost · ожидают {pendingCount}{relaySuffix}";
 
             if (text.Length > 63)
-                text = $"порт {cfg.Port} · {primary ?? "localhost"} · ожидают {pendingCount}";
+                text = $"порт {cfg.Port} · {primary ?? "localhost"} · ожидают {pendingCount}{relaySuffix}";
             if (text.Length > 63)
                 text = text[..63];
             _tray.Text = text;
@@ -271,6 +295,27 @@ internal sealed class TrayAppContext : ApplicationContext
             Enabled = false,
         };
         _menu.Items.Add(queue);
+
+        var relay = _app.Relay.Status;
+        var relayText = relay.State switch
+        {
+            RelayState.Disabled => "Интернет-режим: выключен",
+            RelayState.Starting => "Интернет-режим: подключение…",
+            RelayState.WaitingPhone => "Интернет-режим: подключён, ждёт телефон",
+            RelayState.Connected => "Интернет-режим: подключён",
+            RelayState.Expired => "Интернет-режим: сессия истекла",
+            _ => "Интернет-режим: нет связи",
+        };
+        _menu.Items.Add(new ToolStripMenuItem { Text = relayText, Enabled = false });
+        if (relay.LastTransferAt is { } at)
+        {
+            var direction = relay.LastTransferDirection == "receive" ? "получено" : "отправлено";
+            _menu.Items.Add(new ToolStripMenuItem
+            {
+                Text = $"Последняя передача: {direction} · {relay.LastTransferName} · {at.ToLocalTime():dd.MM HH:mm}",
+                Enabled = false,
+            });
+        }
 
         var claimedTasks = tasks
             .Where(t => t.Status == PackageStatus.Claimed && !t.ResultReceived)
@@ -532,6 +577,7 @@ internal sealed class TrayAppContext : ApplicationContext
             _app.PackagesChanged -= OnPackagesChanged;
             _app.Operations.Added -= OnOperationAdded;
             _app.Server.StateChanged -= OnServerStateChanged;
+            _app.Relay.StatusChanged -= OnRelayStatusChanged;
             _tray.Dispose();
             _invoker.Dispose();
             _stopEvent.Dispose();

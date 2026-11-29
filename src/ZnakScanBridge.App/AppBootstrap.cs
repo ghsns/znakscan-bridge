@@ -59,11 +59,13 @@ internal sealed class AppBootstrap : IDisposable
             Log,
             Operations,
             new BridgeServerOptions { Version = AppInfo.Version });
+        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath);
         _watcher = new InboxWatcher(cfg.InDir);
 
         Config.Changed += OnConfigChanged;
         Server.StateChanged += () => ServerStateChanged?.Invoke();
         Tasks.Changed += change => PackagesChanged?.Invoke(change);
+        Relay.StatusChanged += () => RelayStatusChanged?.Invoke();
         _lastFolders = (cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
     }
 
@@ -72,11 +74,13 @@ internal sealed class AppBootstrap : IDisposable
     public OperationLog Operations { get; }
     public TaskStore Tasks { get; }
     public BridgeServer Server { get; }
+    public RelayService Relay { get; }
     public bool FirstRun => Config.CreatedNew;
 
     public event Action<PackageChange>? PackagesChanged;
     public event Action? ConfigChanged;
     public event Action? ServerStateChanged;
+    public event Action? RelayStatusChanged;
 
     public void Start()
     {
@@ -91,6 +95,7 @@ internal sealed class AppBootstrap : IDisposable
         _watcher.Start();
 
         Server.Start();
+        Relay.Start();
         _rescanTimer = new System.Threading.Timer(_ => SafeRefresh(), null, 1200, 1200);
 
         Log.Info(Server.IsRunning
@@ -214,6 +219,7 @@ internal sealed class AppBootstrap : IDisposable
         _rescanTimer?.Dispose();
         _rescanTimer = null;
         try { _watcher.Dispose(); } catch { /* ignore */ }
+        try { Relay.Dispose(); } catch { /* ignore */ }
         try { Server.Dispose(); } catch { /* ignore */ }
         Log.Info("ZnakScan Bridge остановлен.");
         Log.Dispose();

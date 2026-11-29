@@ -2,7 +2,7 @@ namespace ZnakScanBridge.Core;
 
 public sealed class AppConfig
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
     public string InDir { get; set; } = "";
     public string OutDir { get; set; } = "";
     public string ProcessedDir { get; set; } = "";
@@ -15,6 +15,14 @@ public sealed class AppConfig
     public List<PairedDevice> PairedDevices { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public string? LastAddress { get; set; }
+
+    // Internet mode (relay v2). Old configs get these defaults during Normalize().
+    public string RelayUrl { get; set; } = RelayDefaults.Url;
+    public bool RelayEnabled { get; set; }
+    public string RelayBridgeKey { get; set; } = "";
+    /// <summary>Local random secret used only to derive the relay pseudonym (never sent).</summary>
+    public string RelayDeviceSecret { get; set; } = "";
+    public RelaySession? RelaySession { get; set; }
 
     public static string DefaultRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) is { Length: > 0 } docs
@@ -44,8 +52,45 @@ public sealed class AppConfig
             .Where(d => d is not null)
             .Select(d => d.Clone())
             .ToList() ?? new List<PairedDevice>();
+        clone.RelaySession = RelaySession?.Clone();
         return clone;
     }
+}
+
+public static class RelayDefaults
+{
+    public const string Url = "https://relay.znakscan.vip";
+    public const string ProductLabel = "ZnakScan Bridge";
+    public const string UserAgent = "ZnakScanBridge/1.2";
+}
+
+/// <summary>State of the one relay v2 session created by this Bridge installation.</summary>
+public sealed class RelaySession
+{
+    public string Sid { get; set; } = "";
+    public string Token { get; set; } = "";
+    public string ShortCode { get; set; } = "";
+    public string Fingerprint { get; set; } = "";
+    public string Sas { get; set; } = "";
+    public string PublicKey { get; set; } = "";
+    public string PrivateKey { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public string Label { get; set; } = RelayDefaults.ProductLabel;
+
+    public RelaySession Clone() => new()
+    {
+        Sid = Sid,
+        Token = Token,
+        ShortCode = ShortCode,
+        Fingerprint = Fingerprint,
+        Sas = Sas,
+        PublicKey = PublicKey,
+        PrivateKey = PrivateKey,
+        CreatedAt = CreatedAt,
+        ExpiresAt = ExpiresAt,
+        Label = Label,
+    };
 }
 
 public sealed class PairedDevice

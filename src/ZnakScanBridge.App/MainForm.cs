@@ -27,17 +27,28 @@ internal sealed class MainForm : DpiForm
     private readonly ListView _queue;
     private readonly ListView _recent;
     private readonly Button _releaseButton;
+    private readonly CheckBox _relayEnabled;
+    private readonly TextBox _relayUrl;
+    private readonly TextBox _relayBridgeKey;
+    private readonly Label _relayStatus;
+    private readonly Label _relayCode;
+    private readonly PictureBox _relayQr;
+    private readonly Label _relayLast;
+    private readonly Button _relayApply;
+    private readonly Button _relayNewCode;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly ToolTip _toolTip = new();
 
     private QrForm? _qrWindow;
     private JournalForm? _journalWindow;
     private string? _qrUrl;
+    private string? _relayQrPayload;
     private string _recentSignature = "";
     private string _queueSignature = "";
     private bool _updating;
     private bool _allowClose;
     private bool _networkBusy;
+    private bool _relayBusy;
 
     public event Action? HiddenToTray;
 
@@ -96,7 +107,7 @@ internal sealed class MainForm : DpiForm
         });
         titlePanel.Controls.Add(new Label
         {
-            Text = "Задания из 1С/Excel → телефон → результаты. Только локальная сеть.",
+            Text = "Задания из 1С/Excel → телефон → результаты. Локальная сеть или интернет-режим.",
             ForeColor = Color.FromArgb(100, 116, 139),
             AutoSize = true,
             Margin = new Padding(2, 0, 0, 0),
@@ -158,10 +169,12 @@ internal sealed class MainForm : DpiForm
 
         var mainTabs = new TabControl { Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 4) };
         var connectionPage = new TabPage("Подключение") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
+        var relayPage = new TabPage("Интернет-режим") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
         var queuePage = new TabPage("Очередь") { Padding = new Padding(8), BackColor = Color.White };
         var operationsPage = new TabPage("Операции") { Padding = new Padding(8), BackColor = Color.White };
         var settingsPage = new TabPage("Настройки") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
         mainTabs.TabPages.Add(connectionPage);
+        mainTabs.TabPages.Add(relayPage);
         mainTabs.TabPages.Add(queuePage);
         mainTabs.TabPages.Add(operationsPage);
         mainTabs.TabPages.Add(settingsPage);
@@ -318,6 +331,216 @@ internal sealed class MainForm : DpiForm
         pairLayout.Controls.Add(pairRight, 1, 0);
         pairGroup.Controls.Add(pairLayout);
         connectionPage.Controls.Add(pairGroup);
+
+        // Internet mode (relay)
+        var relayGroup = new GroupBox
+        {
+            Text = "  Интернет-режим (relay)  ",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 2, 0, 8),
+            Padding = new Padding(10),
+        };
+        var relayLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0),
+        };
+        relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 258));
+        relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        _relayQr = new PictureBox
+        {
+            Size = new Size(240, 240),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Color.White,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(2, 10, 8, 2),
+        };
+        relayLayout.Controls.Add(_relayQr, 0, 0);
+
+        var relayRight = new Panel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = false,
+            Height = 430,
+            Margin = new Padding(4, 8, 4, 4),
+        };
+
+        _relayEnabled = new CheckBox
+        {
+            Text = "Включить интернет-режим",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        _relayEnabled.CheckedChanged += OnRelayEnabledChanged;
+        relayRight.Controls.Add(_relayEnabled);
+
+        var relayUrlLabel = new Label
+        {
+            Text = "Адрес relay:",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 0, 0, 2),
+        };
+        relayRight.Controls.Add(relayUrlLabel);
+
+        _relayUrl = new TextBox
+        {
+            Width = 560,
+            Height = 28,
+            MinimumSize = new Size(300, 28),
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        relayRight.Controls.Add(_relayUrl);
+
+        var relayKeyLabel = new Label
+        {
+            Text = "Ключ установки relay (X-Bridge-Key, если задан на сервере):",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            MaximumSize = new Size(640, 0),
+            Margin = new Padding(0, 0, 0, 2),
+        };
+        relayRight.Controls.Add(relayKeyLabel);
+
+        _relayBridgeKey = new TextBox
+        {
+            UseSystemPasswordChar = true,
+            Width = 560,
+            Height = 28,
+            MinimumSize = new Size(300, 28),
+            Font = new Font(FontFamily.GenericMonospace, 9f),
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        relayRight.Controls.Add(_relayBridgeKey);
+
+        _relayApply = new Button
+        {
+            Text = "Применить адрес",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 8),
+        };
+        _relayApply.Click += OnRelayApply;
+        relayRight.Controls.Add(_relayApply);
+
+        _relayStatus = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 0, 0, 4),
+            Text = "Интернет-режим выключен.",
+        };
+        relayRight.Controls.Add(_relayStatus);
+
+        _relayCode = new Label
+        {
+            AutoSize = false,
+            Width = 260,
+            Height = 44,
+            BackColor = Color.White,
+            ForeColor = Color.Black,
+            BorderStyle = BorderStyle.FixedSingle,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Font = new Font(FontFamily.GenericMonospace, 18f, FontStyle.Bold),
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        relayRight.Controls.Add(_relayCode);
+
+        var relayButtons = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        var relayCopyCode = new Button { Text = "Скопировать код", AutoSize = true };
+        relayCopyCode.Click += (_, _) => CopyText((_app.Relay.Status.ShortCode ?? "").Replace("-", ""));
+        var relayCopyQr = new Button { Text = "Копировать QR", AutoSize = true };
+        relayCopyQr.Click += (_, _) => CopyText(_relayQrPayload ?? "");
+        relayButtons.Controls.Add(relayCopyCode);
+        relayButtons.Controls.Add(relayCopyQr);
+        relayRight.Controls.Add(relayButtons);
+
+        var relayNewRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        _relayNewCode = new Button { Text = "Новый код", AutoSize = true };
+        _relayNewCode.Click += OnRelayNewCode;
+        relayNewRow.Controls.Add(_relayNewCode);
+        relayRight.Controls.Add(relayNewRow);
+
+        _relayLast = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 0, 0, 4),
+            Text = "Передач ещё не было.",
+        };
+        relayRight.Controls.Add(_relayLast);
+
+        var relayHint = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(640, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Text = "Файлы из In уходят на телефон автоматически, результаты сохраняются в Out. " +
+                   "QR и код нужны только для сопряжения. Содержимое файлов не пишется в журнал.",
+            Margin = new Padding(0, 2, 0, 0),
+        };
+        relayRight.Controls.Add(relayHint);
+
+        var relayChildOrder = new Control[]
+        {
+            _relayEnabled, relayUrlLabel, _relayUrl, relayKeyLabel, _relayBridgeKey,
+            _relayApply, _relayStatus, _relayCode, relayButtons, relayNewRow, _relayLast, relayHint,
+        };
+        var layingOutRelay = false;
+        void LayoutRelayRight()
+        {
+            if (layingOutRelay || relayRight.ClientSize.Width <= 0)
+                return;
+            layingOutRelay = true;
+            try
+            {
+                var width = Math.Max(360, relayRight.ClientSize.Width - 8);
+                var y = 0;
+                foreach (var child in relayChildOrder)
+                {
+                    child.Left = 0;
+                    child.Top = y;
+                    if (child == _relayUrl || child == _relayBridgeKey)
+                        child.Width = width;
+                    else if (child is Label { AutoSize: true } label)
+                        label.MaximumSize = new Size(width, 0);
+                    y += child.Height + 6;
+                }
+                relayRight.Height = y + 8;
+            }
+            finally
+            {
+                layingOutRelay = false;
+            }
+        }
+        relayRight.SizeChanged += (_, _) => LayoutRelayRight();
+        foreach (var child in relayChildOrder)
+            child.SizeChanged += (_, _) => LayoutRelayRight();
+        Shown += (_, _) => LayoutRelayRight();
+
+        relayLayout.Controls.Add(relayRight, 1, 0);
+        relayGroup.Controls.Add(relayLayout);
+        relayPage.Controls.Add(relayGroup);
 
         // Folders
         var folderGroup = new GroupBox
@@ -584,7 +807,7 @@ internal sealed class MainForm : DpiForm
         footer.Controls.Add(hide);
         var note = new Label
         {
-            Text = "Работает без облака: входящих подключений из интернета нет.",
+            Text = "Локальная сеть по умолчанию. Интернет-режим — только исходящие HTTPS.",
             AutoSize = true,
             ForeColor = Color.FromArgb(100, 116, 139),
             Margin = new Padding(0, 8, 12, 0),
@@ -612,6 +835,7 @@ internal sealed class MainForm : DpiForm
 
         _app.Config.Changed += OnConfigChanged;
         _app.Server.StateChanged += OnServerStateChanged;
+        _app.Relay.StatusChanged += OnRelayStatusChanged;
 
         FormClosing += (_, e) =>
         {
@@ -742,6 +966,17 @@ internal sealed class MainForm : DpiForm
         catch { /* shutting down */ }
     }
 
+    private void OnRelayStatusChanged()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try
+        {
+            BeginInvoke(RefreshRelayUi);
+        }
+        catch { /* shutting down */ }
+    }
+
     private void ApplyConfig(AppConfig cfg)
     {
         _updating = true;
@@ -755,6 +990,9 @@ internal sealed class MainForm : DpiForm
             if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess) _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
             if (_port.Value != cfg.Port) _port.Value = Math.Clamp(cfg.Port, (int)_port.Minimum, (int)_port.Maximum);
             if (_token.Text != cfg.Token) _token.Text = cfg.Token;
+            if (_relayUrl.Text != cfg.RelayUrl) _relayUrl.Text = cfg.RelayUrl;
+            if (_relayBridgeKey.Text != cfg.RelayBridgeKey) _relayBridgeKey.Text = cfg.RelayBridgeKey;
+            if (_relayEnabled.Checked != cfg.RelayEnabled) _relayEnabled.Checked = cfg.RelayEnabled;
         }
         finally
         {
@@ -762,6 +1000,7 @@ internal sealed class MainForm : DpiForm
         }
 
         UpdateQr();
+        RefreshRelayUi();
     }
 
     private void LoadAddresses()
@@ -909,10 +1148,180 @@ internal sealed class MainForm : DpiForm
 
             UpdateRecentList();
             UpdateQr();
+            RefreshRelayUi();
         }
         catch (Exception ex)
         {
             _app.Log.Error("Ошибка обновления окна", ex);
+        }
+    }
+
+    private void RefreshRelayUi()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+
+        var cfg = _app.Config.Current;
+        var status = _app.Relay.Status;
+
+        _updating = true;
+        try
+        {
+            if (_relayUrl.Text != cfg.RelayUrl && !_relayUrl.Focused)
+                _relayUrl.Text = cfg.RelayUrl;
+            if (_relayBridgeKey.Text != cfg.RelayBridgeKey && !_relayBridgeKey.Focused)
+                _relayBridgeKey.Text = cfg.RelayBridgeKey;
+            if (_relayEnabled.Checked != cfg.RelayEnabled)
+                _relayEnabled.Checked = cfg.RelayEnabled;
+        }
+        finally
+        {
+            _updating = false;
+        }
+
+        _relayStatus.Text = status.State switch
+        {
+            RelayState.Disabled => "Интернет-режим выключен. Локальная сеть работает как обычно.",
+            RelayState.Starting => "Подключение к relay…",
+            RelayState.WaitingPhone => "Подключено к relay. Отсканируйте QR телефоном или введите код.",
+            RelayState.Connected => "Подключено. Телефон на связи.",
+            RelayState.Expired => "Сессия истекла — нажмите «Новый код».",
+            _ => "Нет связи: " + status.Detail,
+        };
+        _relayStatus.ForeColor = status.State switch
+        {
+            RelayState.Connected => Color.FromArgb(22, 101, 52),
+            RelayState.Error or RelayState.Expired => Color.FromArgb(185, 28, 28),
+            RelayState.WaitingPhone or RelayState.Starting => Color.FromArgb(180, 83, 9),
+            _ => Color.FromArgb(100, 116, 139),
+        };
+
+        var code = (status.ShortCode ?? "").Trim();
+        _relayCode.Text = code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "—";
+        _relayCode.ForeColor = code.Length == 8 ? Color.Black : Color.FromArgb(148, 163, 184);
+        _relayNewCode.Enabled = !_relayBusy && cfg.RelayEnabled;
+
+        if (status.LastTransferAt is { } at)
+        {
+            var direction = status.LastTransferDirection == "receive" ? "получено" : "отправлено";
+            _relayLast.Text = $"Последняя передача: {direction} «{status.LastTransferName}» · " +
+                              $"{at.ToLocalTime():dd.MM HH:mm}";
+        }
+        else
+        {
+            _relayLast.Text = "Передач ещё не было.";
+        }
+
+        var payload = _app.Relay.BuildQrPayload();
+        if (!string.Equals(payload, _relayQrPayload, StringComparison.Ordinal))
+        {
+            _relayQrPayload = payload;
+            var old = _relayQr.Image;
+            try
+            {
+                _relayQr.Image = string.IsNullOrWhiteSpace(payload) ? null : QrImage.Create(payload, 7);
+            }
+            catch
+            {
+                _relayQr.Image = null;
+            }
+            old?.Dispose();
+        }
+    }
+
+    private async void OnRelayEnabledChanged(object? sender, EventArgs e)
+    {
+        if (_updating || _relayBusy)
+            return;
+
+        _relayBusy = true;
+        _relayEnabled.Enabled = false;
+        _relayApply.Enabled = false;
+        try
+        {
+            var url = _relayUrl.Text.Trim();
+            var key = _relayBridgeKey.Text.Trim();
+            if (url != _app.Config.Current.RelayUrl || key != _app.Config.Current.RelayBridgeKey)
+                _app.Config.Update(c => { c.RelayUrl = url; c.RelayBridgeKey = key; });
+
+            await _app.Relay.SetEnabledAsync(_relayEnabled.Checked);
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Warn($"Relay: включение не удалось — {ex.Message}");
+            MessageBox.Show(this,
+                "Не удалось включить интернет-режим:\n\n" + ex.Message +
+                "\n\nПроверьте адрес relay и ключ установки. Локальная сеть продолжает работать.",
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _relayBusy = false;
+            _relayEnabled.Enabled = true;
+            _relayApply.Enabled = true;
+            ApplyConfig(_app.Config.Current);
+            RefreshUi();
+        }
+    }
+
+    private async void OnRelayApply(object? sender, EventArgs e)
+    {
+        if (_relayBusy)
+            return;
+
+        _relayBusy = true;
+        _relayApply.Enabled = false;
+        try
+        {
+            var url = _relayUrl.Text.Trim();
+            var key = _relayBridgeKey.Text.Trim();
+            var changed = url != _app.Config.Current.RelayUrl || key != _app.Config.Current.RelayBridgeKey;
+            _app.Config.Update(c => { c.RelayUrl = url; c.RelayBridgeKey = key; });
+            if (changed && _app.Config.Current.RelayEnabled)
+                await _app.Relay.RegenerateSessionAsync();
+            _app.Operations.Add("relay.session", "Адрес/ключ relay обновлены");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Не удалось применить настройки relay:\n\n" + ex.Message,
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _relayBusy = false;
+            _relayApply.Enabled = true;
+            ApplyConfig(_app.Config.Current);
+            RefreshUi();
+        }
+    }
+
+    private async void OnRelayNewCode(object? sender, EventArgs e)
+    {
+        if (_relayBusy)
+            return;
+
+        var answer = MessageBox.Show(this,
+            "Создать новую сессию и новый код? Старый QR перестанет работать, телефон нужно сопрячь заново.",
+            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (answer != DialogResult.Yes)
+            return;
+
+        _relayBusy = true;
+        _relayNewCode.Enabled = false;
+        try
+        {
+            await _app.Relay.RegenerateSessionAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Не удалось создать новую сессию:\n\n" + ex.Message,
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _relayBusy = false;
+            _relayNewCode.Enabled = true;
+            RefreshUi();
         }
     }
 
@@ -1300,6 +1709,7 @@ internal sealed class MainForm : DpiForm
             try { _journalWindow?.Close(); } catch { /* ignore */ }
             _app.Config.Changed -= OnConfigChanged;
             _app.Server.StateChanged -= OnServerStateChanged;
+            _app.Relay.StatusChanged -= OnRelayStatusChanged;
         }
         base.Dispose(disposing);
     }

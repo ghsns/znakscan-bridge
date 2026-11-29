@@ -23,12 +23,14 @@ public sealed class ConfigStore
         BaseDir = Path.GetDirectoryName(ConfigPath) ?? Environment.CurrentDirectory;
         LogDir = Path.Combine(BaseDir, "logs");
         StatePath = Path.Combine(BaseDir, "state.json");
+        RelayStatePath = Path.Combine(BaseDir, "relay-state.json");
     }
 
     public string ConfigPath { get; }
     public string BaseDir { get; }
     public string LogDir { get; }
     public string StatePath { get; }
+    public string RelayStatePath { get; }
     public bool CreatedNew { get; private set; }
     public IReadOnlyList<string> Warnings { get { lock (_gate) return _warnings.ToArray(); } }
     public AppConfig Current { get { lock (_gate) return _config.Clone(); } }
@@ -163,7 +165,11 @@ public sealed class ConfigStore
 
     private void Normalize(AppConfig c)
     {
-        c.Version = 1;
+        // v1 -> v2: relay/internet-mode settings. Unknown JSON fields are ignored,
+        // so an old config simply keeps the defaults below.
+        if (c.Version < 2)
+            _warnings.Add("Настройки обновлены до версии 2: добавлен интернет-режим (relay).");
+        c.Version = 2;
 
         var fallbackRoot = _defaultRoot ?? AppConfig.DefaultRoot;
         c.InDir = NormalizePath(c.InDir, Path.Combine(fallbackRoot, "In"));
@@ -210,6 +216,74 @@ public sealed class ConfigStore
 
         if (c.CreatedAt == default)
             c.CreatedAt = DateTimeOffset.UtcNow;
+
+        NormalizeRelay(c);
+    }
+
+    private void NormalizeRelay(AppConfig c)
+    {
+        c.RelayUrl = NormalizeRelayUrl(c.RelayUrl);
+        c.RelayBridgeKey = (c.RelayBridgeKey ?? "").Trim();
+        if (!RelayCrypto.TryDecodeSecret(c.RelayDeviceSecret, out _))
+            c.RelayDeviceSecret = RelayCrypto.CreateDeviceSecret();
+
+        var s = c.RelaySession;
+        if (s is null)
+            return;
+
+        s.Sid ??= "";
+        s.Token ??= "";
+        s.PublicKey ??= "";
+        s.PrivateKey ??= "";
+        s.ShortCode ??= "";
+        s.Fingerprint ??= "";
+        s.Sas ??= "";
+        var sidOk = s.Sid.Length == 32 && s.Sid.All(Uri.IsHexDigit);
+        var tokenOk = !string.IsNullOrWhiteSpace(s.Token) && s.Token.StartsWith("v2.", StringComparison.Ordinal);
+        var pubOk = RelayCrypto.TryDecodePublicKey(s.PublicKey, out _);
+        var privOk = RelayCrypto.TryDecodePrivateKey(s.PrivateKey, out _);
+        if (!sidOk || !tokenOk || !pubOk || !privOk)
+        {
+            c.RelaySession = null;
+            _warnings.Add("Сохранённая relay-сессия повреждена; будет создана новая при включении интернет-режима.");
+            return;
+        }
+
+        s.ShortCode = NormalizeShortCode(s.ShortCode);
+        s.Label = string.IsNullOrWhiteSpace(s.Label) ? RelayDefaults.ProductLabel : s.Label.Trim();
+        if (s.CreatedAt == default)
+            s.CreatedAt = DateTimeOffset.UtcNow;
+        if (s.ExpiresAt == default || s.ExpiresAt <= s.CreatedAt)
+            s.ExpiresAt = s.CreatedAt.AddDays(30);
+    }
+
+    private string NormalizeRelayUrl(string? value)
+    {
+        var raw = string.IsNullOrWhiteSpace(value) ? RelayDefaults.Url : value.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+        {
+            _warnings.Add("Адрес relay некорректен; используется https://relay.znakscan.vip.");
+            return RelayDefaults.Url;
+        }
+
+        // Plain HTTP is allowed only for local development (wrangler dev).
+        var local = uri.IsLoopback ||
+                    string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase);
+        if (uri.Scheme == Uri.UriSchemeHttp && !local)
+        {
+            _warnings.Add("Relay по HTTP разрешён только для localhost; используется https://relay.znakscan.vip.");
+            return RelayDefaults.Url;
+        }
+
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
+    private static string NormalizeShortCode(string? value)
+    {
+        var s = (value ?? "").Trim().ToUpperInvariant().Replace("-", "").Replace(" ", "");
+        return s.Length == 8 ? s : "";
     }
 
     private void EnsureDir(string dir, string label)

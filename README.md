@@ -16,6 +16,18 @@
                             └──────────────────────┘  POST /ack     └──────────┘
 ```
 
+## Что нового в 1.2.5
+
+- **Кликабельные уведомления о файлах.** Клик по «Файл с телефона», «Результат
+  сохранён» или «Результат из интернета» открывает Проводник с выделенным файлом
+  (`explorer.exe /select,"<полный путь>"`). Окно Bridge не переключается — фокус
+  остаётся в Проводнике.
+- Если файл уже удалён или перемещён в `Processed`, выбирается его копия там
+  (включая переименованные `name-2.ext`); если файла нет нигде — открывается папка.
+- Клик по «Новое задание» открывает папку `In`.
+- Тесты: **234 Core + 15 UI** — формирование `/select`, fallback на `Processed`,
+  на папку при отсутствии файла, передача полного пути в журнал операций.
+
 ## Что нового в 1.2.4
 
 - **Автообнаружение ПК.** Bridge каждые 2 с шлёт UDP-анонс на порт **8738**
@@ -47,7 +59,7 @@
   включена по умолчанию; если есть незавершённые задания, при закрытии появляется
   диалог **«Свернуть и продолжить / Выйти / Отмена»**.
 
-  ![Подтверждение при закрытии](docs/screenshots/close-1.2.4.png)
+  ![Подтверждение при закрытии](docs/screenshots/close-1.2.5.png)
 - **Трей — только нужное:** статус, «Проверить обновления», «Открыть окно»,
   «Показать QR», «Выход». Двойной клик по иконке открывает окно; «Выход» спрашивает
   подтверждение при незавершённых заданиях.
@@ -60,12 +72,12 @@
   ротация), UDP-анонс и его доставка, очистка архива, подтверждение при закрытии,
   MinimumSize, экономный режим relay.
 
-  ![Подключение по локальной сети](docs/screenshots/main-1.2.4-connection.png)
-  ![Связь через интернет](docs/screenshots/main-1.2.4-relay.png)
+  ![Подключение по локальной сети](docs/screenshots/main-1.2.5-connection.png)
+  ![Связь через интернет](docs/screenshots/main-1.2.5-relay.png)
 
   Проверено на 100/150/200 %:
-  [150 %](docs/screenshots/main-1.2.4-connection-150.png),
-  [200 %](docs/screenshots/main-1.2.4-connection-200.png).
+  [150 %](docs/screenshots/main-1.2.5-connection-150.png),
+  [200 %](docs/screenshots/main-1.2.5-connection-200.png).
 
 ## Что нового в 1.2.2
 
@@ -397,9 +409,9 @@ QR содержит только адрес и токен; 6-значный ко
 также масштабируются.
 
 Проверено на 4K (3840×2160): 100 %, 150 %, 200 % и фактический системный масштаб 175 %.
-Скриншоты 1.2.4: [Подключение](docs/screenshots/main-1.2.4-connection.png),
-[Связь через интернет](docs/screenshots/main-1.2.4-relay.png),
-[Настройки](docs/screenshots/main-1.2.4-settings.png).
+Скриншоты 1.2.5: [Подключение](docs/screenshots/main-1.2.5-connection.png),
+[Связь через интернет](docs/screenshots/main-1.2.5-relay.png),
+[Настройки](docs/screenshots/main-1.2.5-settings.png).
 Скриншот 1.2.2: [плашка «Доступно обновление»](docs/screenshots/main-1.2.2-update.png).
 
 ## API
@@ -433,7 +445,7 @@ Authorization: Bearer <token>
 ### GET /health
 
 ```json
-{"ok":true,"name":"ZnakScan Bridge","version":"1.2.4","api":1,"time":"2026-11-29T10:00:00Z"}
+{"ok":true,"name":"ZnakScan Bridge","version":"1.2.5","api":1,"time":"2026-11-29T10:00:00Z"}
 ```
 
 ### POST /pair
@@ -446,7 +458,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 
 ```json
 {"ok":true,"device":{"name":"Pixel 7","ip":"192.168.1.50","platform":"android","paired_at":"..."},
- "server":{"name":"ZnakScan Bridge","version":"1.2.4","port":8737,"api":1}}
+ "server":{"name":"ZnakScan Bridge","version":"1.2.5","port":8737,"api":1}}
 ```
 
 ### POST /pair по 6-значному коду
@@ -460,7 +472,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 ```json
 {"ok":true,"token":"<TOKEN>",
  "device":{"name":"Pixel 7","ip":"192.168.1.50","platform":"android","paired_at":"..."},
- "server":{"name":"ZnakScan Bridge","version":"1.2.4","port":8737,"api":1}}
+ "server":{"name":"ZnakScan Bridge","version":"1.2.5","port":8737,"api":1}}
 ```
 
 Код — 6 цифр, сравнивается constant-time, меняется раз в час (или кнопкой
@@ -680,7 +692,7 @@ modified/content_type/download`. `GET /task/file?name=task...csv` скачива
 «Новое задание: task.csv», «Результат сохранён: result_…csv», «Телефон подключён:
 Приёмка Иван», «Задание освобождено».
 
-![Меню трея](docs/screenshots/tray-1.2.4.png)
+![Меню трея](docs/screenshots/tray-1.2.5.png)
 
 В окне: вкладки **«Подключение по локальной сети»** (QR, адрес, «Копировать QR»,
 «Скопировать код», сопряжённые устройства, папки), **«Связь через интернет»**
@@ -758,20 +770,20 @@ Get-FileHash .\ZnakScanBridge-lite.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-Ожидаемые SHA-256 для **1.2.4** (файл `SHA256SUMS.txt` лежит рядом с exe):
+Ожидаемые SHA-256 для **1.2.5** (файл `SHA256SUMS.txt` лежит рядом с exe):
 
 ```
-3310919b7d1a19b367c7bc22664eaa7f9dcdeb2c77cac96fe7cbdc10b8a29c67  ZnakScanBridge.exe
-6390af8684b851d077aa4323c3430b7b0f833538bc0fcbac3aadeb2aa906a348  ZnakScanBridge-lite.exe
+f9cc21bc5a4e88f310e5a4b484a486af09c78ee8b5d2b9b588a985b7c4e7083e  ZnakScanBridge.exe
+2bab1ddb6cabc2bbdcefa876f3bba6d55716c9219f2b2231316156f010ebc47f  ZnakScanBridge-lite.exe
 ```
 
 Сравнивайте хэш **до** запуска. Установленный Bridge сверяет SHA-256 скачанного
 обновления сам (если сервер её прислал) и удаляет файл при несовпадении.
 
 - VirusTotal (full):
-  `https://www.virustotal.com/gui/file/3310919b7d1a19b367c7bc22664eaa7f9dcdeb2c77cac96fe7cbdc10b8a29c67`
+  `https://www.virustotal.com/gui/file/f9cc21bc5a4e88f310e5a4b484a486af09c78ee8b5d2b9b588a985b7c4e7083e`
 - VirusTotal (lite):
-  `https://www.virustotal.com/gui/file/6390af8684b851d077aa4323c3430b7b0f833538bc0fcbac3aadeb2aa906a348`
+  `https://www.virustotal.com/gui/file/2bab1ddb6cabc2bbdcefa876f3bba6d55716c9219f2b2231316156f010ebc47f`
   (отчёт создаётся после загрузки exe; ссылка становится активной после анализа).
 - Приложение **не отправляет данные в интернет**. Единственное регулярное исходящее
   соединение — короткий `GET https://relay.znakscan.vip/bridge-version` при старте и раз
@@ -807,9 +819,9 @@ Get-Content .\SHA256SUMS.txt
 `dist\ZnakScanBridge-lite.exe` (framework-dependent, ~0,79 МБ, нужен .NET 8 Desktop Runtime),
 плюс `dist\SHA256SUMS.txt` с обеими суммами.
 
-Тесты: **233 Core + 9 UI** (xUnit). Core — API, очередь, обновления, relay, экономный
+Тесты: **234 Core + 15 UI** (xUnit). Core — API, очередь, обновления, relay, экономный
 режим, 6-значный код и его ротация, UDP-анонс, архив. UI — буфер-изображение, отсутствие
-удалённых кнопок, MinimumSize, подтверждение при закрытии.
+удалённых кнопок, MinimumSize, подтверждение при закрытии, `/select` и fallback Explorer.
 
 ```powershell
 dotnet test .\tests\ZnakScanBridge.Core.Tests
@@ -861,3 +873,4 @@ long-poll, 413, 401, upload, отсутствие кодов в журнале) 
 
 MIT. См. [LICENSE](LICENSE). Сторонние компоненты: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)
 (QRCoder, MIT).
+

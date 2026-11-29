@@ -1041,7 +1041,8 @@ public sealed class BridgeServer : IDisposable
         switch (outcome.Status)
         {
             case ResultStatus.Ok when outcome.Saved is { } saved:
-                _ops.Add("result.save", $"{saved.Name} ({saved.Size} Б)", ip, true, deviceName ?? device);
+                _ops.Add("result.save", $"{saved.Name} ({saved.Size} Б)", ip, true,
+                    deviceName ?? device, saved.FullPath);
                 await WriteJsonAsync(context, 200, new
                 {
                     ok = true,
@@ -1146,7 +1147,7 @@ public sealed class BridgeServer : IDisposable
         {
             var saved = _tasks.SaveUpload(name, data);
             var detail = $"Файл с телефона: {safeName} → Out/{saved.Name}";
-            _ops.Add("upload", detail, ip, true, device);
+            _ops.Add("upload", detail, ip, true, device, saved.FullPath);
             _log.Info(detail);
             await WriteJsonAsync(context, 200, new
             {

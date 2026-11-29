@@ -23,6 +23,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private bool _exiting;
     private bool _trayNoticeShown;
     private string? _announcedUpdateVersion;
+    private string? _balloonTarget;
 
     /// <summary>Set when the exe was replaced on exit; Program starts the new build afterwards.</summary>
     public bool RestartRequested { get; private set; }
@@ -46,7 +47,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _menu.Opening += (_, _) => BuildMenu();
         _tray.ContextMenuStrip = _menu;
         _tray.DoubleClick += (_, _) => ShowMain();
-        _tray.BalloonTipClicked += (_, _) => ShowMain();
+        _tray.BalloonTipClicked += (_, _) => OnBalloonClicked();
 
         _app.PackagesChanged += OnPackagesChanged;
         _app.Operations.Added += OnOperationAdded;
@@ -308,15 +309,15 @@ internal sealed class TrayAppContext : ApplicationContext
                         break;
 
                     case "result.save":
-                        ShowBalloon("Результат сохранён", entry.Detail, ToolTipIcon.Info);
+                        ShowBalloon("Результат сохранён", entry.Detail, ToolTipIcon.Info, entry.Path);
                         break;
 
                     case "upload":
-                        ShowBalloon("Файл с телефона", entry.Detail, ToolTipIcon.Info);
+                        ShowBalloon("Файл с телефона", entry.Detail, ToolTipIcon.Info, entry.Path);
                         break;
 
                     case "relay.result":
-                        ShowBalloon("Результат из интернета", entry.Detail, ToolTipIcon.Info);
+                        ShowBalloon("Результат из интернета", entry.Detail, ToolTipIcon.Info, entry.Path);
                         break;
 
                     case "relay.error":
@@ -360,20 +361,35 @@ internal sealed class TrayAppContext : ApplicationContext
         var text = latest?.File ?? $"В очереди: {change.PendingCount}";
         if (change.PendingCount > 1)
             text += $" · в очереди {change.PendingCount}";
-        ShowBalloon(title, text, ToolTipIcon.Info);
+        ShowBalloon(title, text, ToolTipIcon.Info, _app.Config.Current.InDir);
     }
 
-    private void ShowBalloon(string title, string text, ToolTipIcon icon)
+    private void OnBalloonClicked()
+    {
+        var target = _balloonTarget;
+        _balloonTarget = null;
+
+        // File notifications open Explorer; no main-window switch, so the focus stays
+        // on the selected file. Other notifications keep the old "show window" behavior.
+        if (!string.IsNullOrWhiteSpace(target) &&
+            ExplorerSelect.TryOpen(target, _app.Config.Current.ProcessedDir))
+            return;
+
+        ShowMain();
+    }
+
+    private void ShowBalloon(string title, string text, ToolTipIcon icon, string? targetPath = null)
     {
         if (_exiting)
             return;
+        _balloonTarget = targetPath;
         try
         {
             if (text.Length > 250)
                 text = text[..250];
             _tray.ShowBalloonTip(6000, title, text, icon);
         }
-        catch { /* tray must not throw */ }
+        catch { _balloonTarget = null; /* tray must not throw */ }
     }
 
     private void UpdateTray()

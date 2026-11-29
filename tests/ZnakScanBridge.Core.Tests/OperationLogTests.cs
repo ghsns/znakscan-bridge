@@ -23,6 +23,18 @@ public sealed class OperationLogTests
     }
 
     [Fact]
+    public void Add_StoresFilePathForClickableNotification()
+    {
+        var log = new OperationLog();
+        var path = System.IO.Path.Combine(Path.GetTempPath(), "Out", "result.csv");
+
+        log.Add("result.save", "result.csv (12 Б)", "192.168.1.50", true, "Pixel", path);
+
+        var entry = Assert.Single(log.Snapshot());
+        Assert.Equal(path, entry.Path);
+    }
+
+    [Fact]
     public void Snapshot_IsNewestFirstAndLimited()
     {
         var clock = new TestClock();

@@ -35,6 +35,7 @@ internal static class UiText
         "pair" => "Сопряжение",
         "task.claim" => "Взято в работу",
         "task.release" => "Освобождено",
+        "upload" => "Файл с телефона",
         "task.ack" => "Обработано",
         "result.save" => "Результат",
         "task.download" => "Скачано",

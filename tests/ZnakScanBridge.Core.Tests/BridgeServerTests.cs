@@ -305,6 +305,74 @@ public sealed class BridgeServerTests : IDisposable
     }
 
     [Fact]
+    public async Task Upload_RawFile_SanitizesNameAndWritesToOut()
+    {
+        var bytes = Encoding.UTF8.GetBytes("PNG-ish bytes");
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            "upload?name=" + Uri.EscapeDataString("../../passport 1.png"));
+        request.Content = new ByteArrayContent(bytes);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+
+        var response = await _client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        var savedName = doc.RootElement.GetProperty("saved").GetString()!;
+        var savedPath = doc.RootElement.GetProperty("path").GetString()!;
+
+        Assert.StartsWith("upload_", savedName);
+        Assert.Contains("passport_1.png", savedName);
+        Assert.DoesNotContain("..", savedName);
+        Assert.Equal(_config.Current.OutDir, Path.GetDirectoryName(savedPath));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(savedPath));
+    }
+
+    [Fact]
+    public async Task Upload_Multipart_UsesFileAndNameField()
+    {
+        var bytes = Encoding.UTF8.GetBytes("a,b\r\n1,2\r\n");
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent("session.csv"), "name");
+        var file = new ByteArrayContent(bytes);
+        file.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+        form.Add(file, "file", "phone-session.csv");
+
+        var response = await _client.PostAsync("upload", form);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        var savedName = doc.RootElement.GetProperty("saved").GetString()!;
+        Assert.Contains("session.csv", savedName);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(doc.RootElement.GetProperty("path").GetString()!));
+    }
+
+    [Fact]
+    public async Task Upload_RequiresNameAndToken()
+    {
+        var bytes = Encoding.UTF8.GetBytes("x");
+        using var noName = new HttpRequestMessage(HttpMethod.Post, "upload");
+        noName.Content = new ByteArrayContent(bytes);
+        var noNameResponse = await _client.SendAsync(noName);
+        Assert.Equal(HttpStatusCode.BadRequest, noNameResponse.StatusCode);
+
+        using var noToken = new HttpRequestMessage(HttpMethod.Post, "upload?name=x.bin");
+        noToken.Content = new ByteArrayContent(bytes);
+        var noTokenResponse = await _anon.SendAsync(noToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, noTokenResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task Upload_Over20Mb_Returns413()
+    {
+        var bytes = new byte[20 * 1024 * 1024 + 1];
+        using var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+        var response = await _client.PostAsync("upload?name=big.bin", content);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+    }
+
+    [Fact]
     public async Task TaskFile_CanBeDownloadedByNameAndId()
     {
         var content = "a,b\r\n1,2\r\n";

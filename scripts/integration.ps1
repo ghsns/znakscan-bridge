@@ -133,6 +133,32 @@ try {
     $pair = Read-Json (Join-Path $root 'pair-response.json')
     Add-Check 'POST /pair с токеном' ($code -eq 200 -and $pair.ok -and $pair.device.name -eq 'IntegrationPhone') "HTTP $code"
 
+    $uploadPath = Join-Path $root 'passport.png'
+    $uploadBytes = [System.Text.Encoding]::UTF8.GetBytes("PNG-DEMO-SECRET-42`r`n")
+    [System.IO.File]::WriteAllBytes($uploadPath, $uploadBytes)
+    $code = Invoke-Curl -Method 'POST' -Path "$base/upload?name=..%2Fpassport.png" `
+        -OutFile (Join-Path $root 'upload.json') -Token $token `
+        -Extra @('-H','Content-Type: image/png','--data-binary',"@$uploadPath")
+    $upload = Read-Json (Join-Path $root 'upload.json')
+    $uploadOk = $code -eq 200 -and $upload.ok -and ($upload.saved -like 'upload_*_passport.png') -and
+                ((Split-Path -Parent $upload.path) -eq $outDir) -and (Test-Path -LiteralPath $upload.path)
+    Add-Check 'POST /upload raw с именем ../' $uploadOk "HTTP $code, saved=$($upload.saved)"
+    if ($uploadOk) {
+        $savedBytes = [System.IO.File]::ReadAllBytes($upload.path)
+        $same = [System.Convert]::ToBase64String($savedBytes) -eq [System.Convert]::ToBase64String($uploadBytes)
+        Add-Check 'Содержимое upload сохранено без изменений' $same "$($savedBytes.Length) bytes"
+    }
+
+    $code = Invoke-Curl -Method 'POST' -Path "$base/upload?name=" `
+        -OutFile (Join-Path $root 'upload-noname.json') -Token $token `
+        -Extra @('-H','Content-Type: application/octet-stream','--data-binary',"@$uploadPath")
+    Add-Check 'POST /upload с пустым именем → 400' ($code -eq 400) "HTTP $code"
+
+    $code = Invoke-Curl -Method 'POST' -Path "$base/upload?name=x.bin" `
+        -OutFile (Join-Path $root 'upload-noauth.json') -Token '' `
+        -Extra @('-H','Content-Type: application/octet-stream','--data-binary',"@$uploadPath")
+    Add-Check 'POST /upload без токена → 401' ($code -eq 401) "HTTP $code"
+
     $code = Invoke-Curl -Path "$base/tasks" -OutFile $tasksFile -Token $token
     $tasks = Read-Json $tasksFile
     Add-Check 'GET /tasks (пустая очередь)' ($code -eq 200 -and $tasks.count -eq 0) "HTTP $code, count=$($tasks.count)"

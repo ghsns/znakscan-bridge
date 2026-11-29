@@ -463,9 +463,29 @@ public sealed class TaskStoreTests
     }
 
     [Fact]
-    public void Configure_SwitchesFolders()
+    public void SaveUpload_WritesSafeNameToOut_AndRepeatedUploadCreatesNewFile()
     {
         using var f = new Fixture();
+        var data = Encoding.UTF8.GetBytes("png-bytes");
+
+        var first = f.Store.SaveUpload("../../passport 1.png", data);
+        var second = f.Store.SaveUpload("../../passport 1.png", data);
+
+        Assert.StartsWith("upload_", first.Name);
+        Assert.Contains("passport_1.png", first.Name);
+        Assert.DoesNotContain("..", first.Name);
+        Assert.Equal(f.Out, Path.GetDirectoryName(first.FullPath));
+        Assert.True(File.Exists(first.FullPath));
+        Assert.Equal(data, File.ReadAllBytes(first.FullPath));
+        Assert.Equal(TestFiles.Sha256Hex(data), first.Sha256);
+
+        Assert.NotEqual(first.FullPath, second.FullPath);
+        Assert.True(File.Exists(second.FullPath));
+    }
+
+    [Fact]
+    public void Configure_SwitchesFolders()
+    {        using var f = new Fixture();
         f.WriteTask("taskA.csv");
         Assert.Single(f.Store.GetTasks());
 

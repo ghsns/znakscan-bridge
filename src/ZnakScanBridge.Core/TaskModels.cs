@@ -93,6 +93,13 @@ public sealed record SavedResult(
 
 public sealed record ResultOutcome(ResultStatus Status, SavedResult? Saved, string? Message = null);
 
+public sealed record UploadedFile(
+    string RequestedName,
+    string Name,
+    string FullPath,
+    long Size,
+    string Sha256);
+
 public sealed class TaskStoreOptions
 {
     public TimeSpan StableAge { get; init; } = TimeSpan.FromMilliseconds(1500);

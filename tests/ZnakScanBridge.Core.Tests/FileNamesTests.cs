@@ -73,6 +73,31 @@ public sealed class FileNamesTests
         Assert.Equal(temp.Combine("x-2.csv"), second);
     }
 
+    [Theory]
+    [InlineData("../evil.csv", "evil.csv")]
+    [InlineData("..\\evil.png", "evil.png")]
+    [InlineData("sub/../../photo 1.png", "photo_1.png")]
+    [InlineData("../../etc/passwd", "passwd")]
+    [InlineData("..", "")]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    [InlineData("a:b*c?.csv", "a_b_c_.csv")]
+    [InlineData("заказ-42.pdf", "заказ-42.pdf")]
+    public void SanitizeUploadName_RemovesPathsAndUnsafeChars(string raw, string expected)
+    {
+        Assert.Equal(expected, FileNames.SanitizeUploadName(raw));
+    }
+
+    [Fact]
+    public void SanitizeUploadName_LimitsLengthAndKeepsExtension()
+    {
+        var name = new string('a', 200) + ".png";
+        var safe = FileNames.SanitizeUploadName(name);
+
+        Assert.True(safe.Length <= 80);
+        Assert.EndsWith(".png", safe);
+    }
+
     [Fact]
     public void IsTempName_DetectsOfficeAndPartialFiles()
     {

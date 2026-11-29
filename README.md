@@ -15,6 +15,14 @@
                             └──────────────────────┘  POST /ack     └──────────┘
 ```
 
+## Что нового в 1.1.2
+
+- `POST /upload?name=…` — приём произвольного файла с телефона (CSV-сессия, PNG-паспорт
+  кода и т.п.) **вне заданий**, с сохранением в `Out` и лимитом 20 МБ.
+- Безопасное имя `upload_<yyyyMMdd_HHmmss>_<sanitized name>`: без путей, только
+  буквы/цифры/`._-`, длина ≤ 80; повторная отправка создаёт новый файл.
+- Операция «Файл с телефона: … → Out/…» в журнале и balloon-уведомлении.
+
 ## Что нового в 1.1.1
 
 - Исправлен уход GUI в трей/закрытие после разрешения сетевого доступа: переключение
@@ -212,6 +220,7 @@ Authorization: Bearer <token>
 | POST | `/tasks/{id}/release` | да | снять захват вручную, пакет снова `pending` |
 | GET | `/tasks/{id}/status` | да | `pending/claimed/done/missing` + результат |
 | POST | `/result?task_id=…` | да | multipart-результат, привязка к пакету |
+| POST | `/upload?name=…` | да | произвольный файл в `Out`, до 20 МБ |
 | POST | `/tasks/{id}/ack` | да | завершить: файл → `Processed` (или удалить) |
 | GET | `/task` | да | legacy: последний pending-пакет |
 | GET | `/task/file?name=…` или `?id=…` | да | скачать файл задания |
@@ -220,7 +229,7 @@ Authorization: Bearer <token>
 ### GET /health
 
 ```json
-{"ok":true,"name":"ZnakScan Bridge","version":"1.1.1","api":1,"time":"2026-11-28T10:00:00Z"}
+{"ok":true,"name":"ZnakScan Bridge","version":"1.1.2","api":1,"time":"2026-11-28T10:00:00Z"}
 ```
 
 ### POST /pair
@@ -233,7 +242,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 
 ```json
 {"ok":true,"device":{"name":"Pixel 7","ip":"192.168.1.50","platform":"android","paired_at":"..."},
- "server":{"name":"ZnakScan Bridge","version":"1.1.1","port":8737,"api":1}}
+ "server":{"name":"ZnakScan Bridge","version":"1.1.2","port":8737,"api":1}}
 ```
 
 ### GET /tasks?wait=25
@@ -352,6 +361,34 @@ curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../ack \
 - После `ack` пакет не появляется в `/tasks` и не может быть выдан повторно.
   Если тот же файл с теми же именем/размером/временем/содержимым положить обратно в `In`,
   он останется `done` и не будет выдан (защита от случайного повтора).
+
+### POST /upload?name=…
+
+Произвольный файл с телефона **вне заданий**: CSV-сессия, PNG-паспорт кода и т.п.
+Поддерживается `multipart/form-data` (поле файла `file`/`result`/`upload`, имя в query
+или поле `name`) и raw body (`--data-binary`).
+
+```bash
+curl -s -X POST "http://192.168.1.200:8737/upload?name=passport%20code.png" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: image/png" \
+  --data-binary "@passport.png"
+```
+
+```json
+{"ok":true,"saved":"upload_20261129_101500_passport_code.png",
+ "path":"C:\\Users\\...\\Out\\upload_20261129_101500_passport_code.png",
+ "size":34567,"sha256":"..."}
+```
+
+- Имя санитайзится: убираются пути (`../`, `\`), остаются только буквы/цифры/`._-`,
+  длина — до 80 символов (расширение сохраняется). Пустое имя — `400 name_required`;
+  имя только из недопустимых символов превращается в `file`.
+- Файл сохраняется как `upload_<yyyyMMdd_HHmmss>_<sanitized name>` в `Out`; повторная
+  отправка создаёт новый файл, идемпотентности нет.
+- Лимит — **20 МБ** (`413`), без Bearer — `401`.
+- В журнал и balloon попадает «Файл с телефона: <имя> → Out/<файл>»; содержимое не
+  логируется.
 
 ### GET /status
 
@@ -491,19 +528,19 @@ Get-FileHash .\ZnakScanBridge-lite.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-Ожидаемые SHA-256 для **1.1.1** (файл `SHA256SUMS.txt` лежит рядом с exe):
+Ожидаемые SHA-256 для **1.1.2** (файл `SHA256SUMS.txt` лежит рядом с exe):
 
 ```
-0c103bc26d7f29f529744792bdb5d24a59d96e35cf7ed60a22769993b3187d32  ZnakScanBridge.exe
-11f2ab7d45487877ce585cd50fec0a9094636584100ec72e7189283f34b0032b  ZnakScanBridge-lite.exe
+39b1c4d4d54a6e071fdcd1362e8537b2a4fac4680820d00df453507b4be856d9  ZnakScanBridge.exe
+59e3a5f87cbde602ae3a40bf873afcd918b3ca0b67f1a74cfd40f904e8beb321  ZnakScanBridge-lite.exe
 ```
 
 Сравнивайте хэш **до** запуска.
 
 - VirusTotal (full):
-  `https://www.virustotal.com/gui/file/0c103bc26d7f29f529744792bdb5d24a59d96e35cf7ed60a22769993b3187d32`
+  `https://www.virustotal.com/gui/file/39b1c4d4d54a6e071fdcd1362e8537b2a4fac4680820d00df453507b4be856d9`
 - VirusTotal (lite):
-  `https://www.virustotal.com/gui/file/11f2ab7d45487877ce585cd50fec0a9094636584100ec72e7189283f34b0032b`
+  `https://www.virustotal.com/gui/file/59e3a5f87cbde602ae3a40bf873afcd918b3ca0b67f1a74cfd40f904e8beb321`
   (отчёт создаётся после загрузки exe; ссылка становится активной после анализа).
 - Приложение **не отправляет данные в интернет**. Это можно проверить брандмауэром
   (исходящие правила для `ZnakScanBridge.exe` → Block) или монитором ресурсов: исходящих
@@ -534,14 +571,14 @@ Get-Content .\SHA256SUMS.txt
 `dist\ZnakScanBridge-lite.exe` (framework-dependent, ~0,65 МБ, нужен .NET 8 Desktop Runtime),
 плюс `dist\SHA256SUMS.txt` с обеими суммами.
 
-Тесты: **125** (xUnit).
+Тесты: **140** (xUnit).
 
 ```powershell
 dotnet test .\tests\ZnakScanBridge.Core.Tests
 ```
 
 Интеграционный прогон реального exe (health, pair, claim, release, result, ack,
-long-poll, 413, 401, отсутствие кодов в журнале) — 34 проверки:
+long-poll, 413, 401, upload, отсутствие кодов в журнале) — 38 проверок:
 
 ```powershell
 .\scripts\integration.ps1 -Keep

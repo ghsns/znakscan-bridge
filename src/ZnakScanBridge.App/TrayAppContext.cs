@@ -161,6 +161,10 @@ internal sealed class TrayAppContext : ApplicationContext
                         ShowBalloon("Результат сохранён", entry.Detail, ToolTipIcon.Info);
                         break;
 
+                    case "upload":
+                        ShowBalloon("Файл с телефона", entry.Detail, ToolTipIcon.Info);
+                        break;
+
                     case "task.release":
                         ShowBalloon("Задание освобождено",
                             string.IsNullOrWhiteSpace(entry.Device)

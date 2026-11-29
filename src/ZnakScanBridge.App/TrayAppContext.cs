@@ -78,6 +78,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         ShowStartupNotifications();
         AnnounceUpdateIfReady();
+        NotifyRecentCrash();
         StartAutoExitTimer();
         ShowMenuForScreenshot();
     }
@@ -480,11 +481,68 @@ internal sealed class TrayAppContext : ApplicationContext
             _ => "Интернет-режим: нет связи",
         };
         _menu.Items.Add(new ToolStripMenuItem { Text = relayText, Enabled = false });
+        var crash = Diagnostics.RecentCrash(_app.Config.LogDir) is not null;
+        _menu.Items.Add(new ToolStripMenuItem(
+            crash ? "Отчёт об ошибке… (есть сбой)" : "Отчёт об ошибке…",
+            null,
+            (_, _) => SendReport()));
         _menu.Items.Add(new ToolStripMenuItem("Проверить обновления", null, (_, _) => CheckUpdates()));
         _menu.Items.Add(new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain()));
         _menu.Items.Add(new ToolStripMenuItem("Показать QR", null, (_, _) => ShowQr()));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Выход", null, (_, _) => ExitApp()));
+    }
+
+    /// <summary>One balloon per launch when the previous run left a crash record.</summary>
+    private void NotifyRecentCrash()
+    {
+        try
+        {
+            if (Diagnostics.RecentCrash(_app.Config.LogDir, TimeSpan.FromHours(24)) is null)
+                return;
+            _tray.ShowBalloonTip(
+                6000,
+                "ZnakScan Bridge",
+                "Прошлый запуск завершился ошибкой. Меню → «Отчёт об ошибке».",
+                ToolTipIcon.Warning);
+        }
+        catch
+        {
+            // A balloon is a hint, never a reason to fail.
+        }
+    }
+
+    /// <summary>Builds the zip, shows it in Explorer and offers the mail client.</summary>
+    private void SendReport()
+    {
+        try
+        {
+            var path = Diagnostics.BuildReport(
+                _app.Config.Current,
+                _app.Config.LogDir,
+                _app.Config.ConfigPath);
+            _app.Log.Info("Отчёт об ошибке собран.");
+            Diagnostics.Reveal(path);
+
+            var send = MessageBox.Show(
+                "Отчёт готов:\n\n" + path +
+                "\n\nФайл выделен в Проводнике — прикрепите его к письму." +
+                "\n\nОткрыть почту?",
+                "ZnakScan Bridge",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+            if (send == DialogResult.Yes)
+                Diagnostics.ComposeMail(path);
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Error("Не удалось собрать отчёт об ошибке", ex);
+            MessageBox.Show(
+                "Не удалось собрать отчёт: " + ex.Message,
+                "ZnakScan Bridge",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
     }
 
     private void ToggleAutostart()

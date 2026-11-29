@@ -145,6 +145,71 @@ public sealed class RelayServiceTests
     }
 
     [Fact]
+    public async Task SparsePolling_AfterIdle_WakesOnEvent()
+    {
+        using var temp = new TempDir();
+        var config = new ConfigStore(temp.Combine("config.json"), temp.Path);
+        config.Load();
+        config.Update(c =>
+        {
+            c.RelayEnabled = true;
+            c.RelayUrl = "https://relay.test";
+        });
+
+        var cfg = config.Current;
+        var tasks = new TaskStore(
+            cfg.InDir, cfg.OutDir, cfg.ProcessedDir, temp.Combine("state.json"),
+            new TaskStoreOptions { StableAge = TimeSpan.Zero });
+        using var log = new BridgeLog(temp.Combine("logs"));
+        var fake = new FakeRelayClient();
+        var policy = new RelayPollPolicy(
+            TimeSpan.FromMilliseconds(150),
+            TimeSpan.FromMilliseconds(700));
+        using var relay = new RelayService(
+            config, tasks, log, new OperationLog(), temp.Combine("relay-state.json"),
+            _ => fake, pollPolicy: policy);
+
+        await relay.EnsureSessionAsync(force: false);
+        relay.Start();
+
+        await WaitUntilAsync(() => relay.Status.Sparse, TimeSpan.FromSeconds(5));
+        Assert.True(relay.Status.Sparse, "poll did not enter sparse mode");
+
+        var atSparse = Volatile.Read(ref fake.PollCount);
+        await Task.Delay(400);
+        Assert.InRange(Volatile.Read(ref fake.PollCount) - atSparse, 0, 1);
+
+        // Manual action ("Проверить сейчас") wakes the poller immediately.
+        relay.Wake();
+        Assert.False(relay.Status.Sparse);
+        await WaitUntilAsync(() => Volatile.Read(ref fake.PollCount) > atSparse,
+            TimeSpan.FromSeconds(2));
+
+        // A new file in In also wakes it before the sparse pause expires.
+        await WaitUntilAsync(() => relay.Status.Sparse, TimeSpan.FromSeconds(5));
+        var beforeFile = Volatile.Read(ref fake.PollCount);
+        var taskPath = Path.Combine(cfg.InDir, "task_new.json");
+        await File.WriteAllTextAsync(taskPath, "{\"items\":[1]}");
+        tasks.Refresh();
+        await WaitUntilAsync(() => !relay.Status.Sparse, TimeSpan.FromSeconds(2));
+        await WaitUntilAsync(() => Volatile.Read(ref fake.PollCount) > beforeFile,
+            TimeSpan.FromSeconds(2));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+                return;
+            await Task.Delay(20);
+        }
+
+        Assert.True(condition(), $"condition was not met within {timeout.TotalSeconds:0.#} s");
+    }
+
+    [Fact]
     public void Backoff_Grows_And_Caps()
     {
         var d0 = RelayBackoff.Delay(0, new Random(1));
@@ -166,6 +231,7 @@ public sealed class RelayServiceTests
         public List<RelayEnvelope> Posted { get; } = new();
         public Queue<RelayMessage> Inbox { get; } = new();
         public RelayCreatedSession? Created { get; private set; }
+        public int PollCount;
 
         public string? LastDeviceId { get; private set; }
 
@@ -189,6 +255,7 @@ public sealed class RelayServiceTests
         public Task<RelayPollResult> GetMessagesAsync(
             string sid, string token, string? after, int waitSeconds, CancellationToken ct)
         {
+            Interlocked.Increment(ref PollCount);
             if (Inbox.Count == 0)
                 return Task.FromResult(new RelayPollResult(NoContentWithPeer, after, PeerPublicKey,
                     Array.Empty<RelayMessage>(), false, null));

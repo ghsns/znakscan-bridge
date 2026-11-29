@@ -11,6 +11,10 @@ public sealed class AppConfig
     public string Token { get; set; } = "";
     public bool Autostart { get; set; }
     public bool ShowWindowOnStart { get; set; } = true;
+    /// <summary>Closing the window hides it to the tray instead of exiting.</summary>
+    public bool MinimizeToTrayOnClose { get; set; } = true;
+    /// <summary>Delete files from Processed after N days; 0 keeps them forever.</summary>
+    public int ProcessedRetentionDays { get; set; } = 30;
     public bool AllowCgnat { get; set; } = true;
     public List<PairedDevice> PairedDevices { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

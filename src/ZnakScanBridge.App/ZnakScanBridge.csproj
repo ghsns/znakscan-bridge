@@ -11,10 +11,10 @@
     <RootNamespace>ZnakScanBridge.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.2.2</Version>
-    <FileVersion>1.2.2.0</FileVersion>
-    <AssemblyVersion>1.2.2.0</AssemblyVersion>
-    <InformationalVersion>1.2.2</InformationalVersion>
+    <Version>1.2.4</Version>
+    <FileVersion>1.2.4.0</FileVersion>
+    <AssemblyVersion>1.2.4.0</AssemblyVersion>
+    <InformationalVersion>1.2.4</InformationalVersion>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <SatelliteResourceLanguages>en;ru</SatelliteResourceLanguages>
@@ -32,6 +32,10 @@
     <ProjectReference Include="..\ZnakScanBridge.Core\ZnakScanBridge.Core.csproj" />
     <PackageReference Include="QRCoder" Version="1.9.0" />
     <EmbeddedResource Include="Assets\app.ico" LogicalName="ZnakScanBridge.app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ZnakScanBridge.App.Tests" />
   </ItemGroup>
 
 </Project>

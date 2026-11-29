@@ -6,17 +6,21 @@ namespace ZnakScanBridge.App;
 internal sealed class AppBootstrap : IDisposable
 {
     private readonly object _gate = new();
+    private readonly DiscoveryBeacon _discovery;
     private InboxWatcher _watcher;
     private System.Threading.Timer? _rescanTimer;
+    private System.Threading.Timer? _archiveTimer;
     private bool _started;
     private bool _disposed;
     private bool? _lastAutostart;
     private (string In, string Out, string Processed, bool Delete)? _lastFolders;
+    private (string Dir, bool Delete, int Days)? _lastArchive;
 
     public AppBootstrap(CliOptions cli)
     {
         Config = new ConfigStore(cli.ConfigPath);
         Config.Load();
+        PairingCode = new PairingCode();
 
         var needsUpdate = cli.InDir is not null || cli.OutDir is not null ||
                           cli.ProcessedDir is not null || cli.Port is not null ||
@@ -60,8 +64,15 @@ internal sealed class AppBootstrap : IDisposable
             Log,
             Operations,
             new BridgeServerOptions { Version = AppInfo.Version },
-            Transfers);
+            Transfers,
+            PairingCode);
         Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
+        _discovery = new DiscoveryBeacon(
+            () => Config.Current.Port,
+            () => Server.LanMode,
+            Environment.MachineName,
+            AppInfo.Version,
+            Log);
         Updates = new UpdateService(new UpdateServiceOptions
         {
             CurrentVersion = AppInfo.Version,
@@ -80,9 +91,11 @@ internal sealed class AppBootstrap : IDisposable
         Relay.StatusChanged += () => RelayStatusChanged?.Invoke();
         Updates.StateChanged += () => UpdateStateChanged?.Invoke();
         _lastFolders = (cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
+        _lastArchive = (cfg.ProcessedDir, cfg.DeleteAfterProcess, cfg.ProcessedRetentionDays);
     }
 
     public ConfigStore Config { get; }
+    public PairingCode PairingCode { get; }
     public BridgeLog Log { get; }
     public OperationLog Operations { get; }
     public TaskStore Tasks { get; }
@@ -111,9 +124,13 @@ internal sealed class AppBootstrap : IDisposable
         _watcher.Start();
 
         Server.Start();
+        _discovery.Start();
         Relay.Start();
         Updates.Start();
         _rescanTimer = new System.Threading.Timer(_ => SafeRefresh(), null, 1200, 1200);
+        CleanupArchive();
+        _archiveTimer = new System.Threading.Timer(_ => CleanupArchive(), null,
+            TimeSpan.FromHours(24), TimeSpan.FromHours(24));
 
         Log.Info(Server.IsRunning
             ? $"HTTP: {Server.BoundPrefix} ({(Server.LanMode ? "LAN" : "только localhost")})."
@@ -202,7 +219,59 @@ internal sealed class AppBootstrap : IDisposable
             SyncAutostart(cfg.Autostart);
         }
 
+        var archive = (cfg.ProcessedDir, cfg.DeleteAfterProcess, cfg.ProcessedRetentionDays);
+        if (_lastArchive != archive)
+        {
+            _lastArchive = archive;
+            CleanupArchive();
+        }
+
         ConfigChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Pending/claimed tasks plus the internet outbox. Used by the close and tray-exit
+    /// prompts so the user does not lose unfinished work by accident.
+    /// </summary>
+    public bool HasUnfinishedWork()
+    {
+        try
+        {
+            // Missing files are not actionable and must not block closing.
+            if (Tasks.GetTasks().Any(t => t.Status is PackageStatus.Pending or PackageStatus.Claimed))
+                return true;
+            if (!Config.Current.RelayEnabled)
+                return false;
+
+            var relay = Relay.State;
+            return relay.Queue.Count > 0 || relay.PendingAcks.Count > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void CleanupArchive()
+    {
+        if (_disposed)
+            return;
+
+        try
+        {
+            var cfg = Config.Current;
+            if (cfg.DeleteAfterProcess || cfg.ProcessedRetentionDays <= 0)
+                return;
+
+            var cutoff = DateTimeOffset.UtcNow.AddDays(-cfg.ProcessedRetentionDays);
+            var removed = ProcessedArchive.Cleanup(cfg.ProcessedDir, cutoff);
+            if (removed > 0)
+                Log.Info($"Архив Processed: удалено {removed} файлов старше {cfg.ProcessedRetentionDays} дн.");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Архив Processed: очистка не удалась — {ex.Message}");
+        }
     }
 
     private void SyncAutostart(bool enabled)
@@ -265,10 +334,14 @@ internal sealed class AppBootstrap : IDisposable
 
         _rescanTimer?.Dispose();
         _rescanTimer = null;
+        _archiveTimer?.Dispose();
+        _archiveTimer = null;
         try { Updates.Dispose(); } catch { /* ignore */ }
+        try { _discovery.Dispose(); } catch { /* ignore */ }
         try { _watcher.Dispose(); } catch { /* ignore */ }
         try { Relay.Dispose(); } catch { /* ignore */ }
         try { Server.Dispose(); } catch { /* ignore */ }
+        try { PairingCode.Dispose(); } catch { /* ignore */ }
         Log.Info("ZnakScan Bridge остановлен.");
         Log.Dispose();
     }

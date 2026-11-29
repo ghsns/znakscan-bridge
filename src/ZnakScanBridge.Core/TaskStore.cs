@@ -322,6 +322,7 @@ public sealed class TaskStore
                             var destination = FileNames.UniquePath(_processedDir, Path.GetFileName(source));
                             File.Move(source, destination);
                             processedPath = destination;
+                            try { File.SetLastWriteTimeUtc(destination, now.UtcDateTime); } catch { /* keep mtime */ }
                         }
                     }
 

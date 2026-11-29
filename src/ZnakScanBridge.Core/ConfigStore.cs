@@ -126,6 +126,22 @@ public sealed class ConfigStore
         return token;
     }
 
+    /// <summary>
+    /// Invalidates every pairing at once: the local token and paired devices, plus
+    /// the stored internet session (the caller recreates it when relay is enabled).
+    /// </summary>
+    public string ResetPairing()
+    {
+        var token = TokenGenerator.Create();
+        Update(c =>
+        {
+            c.Token = token;
+            c.PairedDevices.Clear();
+            c.RelaySession = null;
+        });
+        return token;
+    }
+
     public void AddPair(string name, string ip, string? userAgent, string? platform)
     {
         Update(c =>
@@ -200,6 +216,8 @@ public sealed class ConfigStore
             c.Port = 8737;
             _warnings.Add("Порт вне диапазона 1024–65535; используется 8737.");
         }
+
+        c.ProcessedRetentionDays = Math.Clamp(c.ProcessedRetentionDays, 0, 3650);
 
         if (!TokenGenerator.IsWellFormed(c.Token))
         {

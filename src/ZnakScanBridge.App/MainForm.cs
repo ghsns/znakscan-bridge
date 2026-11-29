@@ -14,13 +14,15 @@ internal sealed class MainForm : DpiForm
     private readonly Button _networkButton;
     private readonly PictureBox _qr;
     private readonly ComboBox _addresses;
-    private readonly Label _url;
-    private readonly TextBox _token;
-    private readonly CheckBox _showToken;
+    private readonly Button _copyQr;
+    private readonly Label _pairCode;
     private readonly CheckBox _autostart;
     private readonly CheckBox _showOnStart;
+    private readonly CheckBox _minimizeToTray;
     private readonly CheckBox _deleteAfterProcess;
-    private readonly NumericUpDown _port;
+    private readonly NumericUpDown _retentionDays;
+    private readonly Button _clearArchive;
+    private readonly Label _archiveHint;
     private readonly TextBox _inPath;
     private readonly TextBox _outPath;
     private readonly TextBox _processedPath;
@@ -30,15 +32,14 @@ internal sealed class MainForm : DpiForm
     private readonly ListView _recent;
     private readonly Button _releaseButton;
     private readonly CheckBox _relayEnabled;
-    private readonly TextBox _relayUrl;
-    private readonly TextBox _relayBridgeKey;
-    private readonly Panel _relayAdvanced;
     private readonly Label _relayStatus;
     private readonly Label _relayCode;
     private readonly PictureBox _relayQr;
     private readonly Label _relayLast;
-    private readonly Button _relayApply;
-    private readonly Button _relayNewCode;
+    private readonly Button _relayCopyCode;
+    private readonly Button _relayCopyQr;
+    private readonly Button _relayCheckNow;
+    private readonly Button _relayReissue;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly ToolTip _toolTip = new();
 
@@ -55,14 +56,17 @@ internal sealed class MainForm : DpiForm
 
     public event Action? HiddenToTray;
 
+    /// <summary>The user chose to leave the application (close dialog or the tray-minimize option is off).</summary>
+    public event Action? ExitRequested;
+
     public MainForm(AppBootstrap app)
     {
         _app = app;
         Text = "ZnakScan Bridge";
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(1000, 820);
-        MinimumSize = new Size(780, 540);
+        ClientSize = new Size(900, 620);
+        MinimumSize = new Size(900, 620);
         BackColor = Color.FromArgb(245, 247, 251);
         Font = SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont;
         AutoScroll = false;
@@ -71,9 +75,12 @@ internal sealed class MainForm : DpiForm
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            Padding = new Padding(14, 10, 14, 10),
+            Padding = new Padding(12, 8, 12, 8),
             BackColor = Color.Transparent,
         };
+        // An explicit 100% column keeps content inside the window at any DPI;
+        // the implicit AutoSize column could grow wider than the form.
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -88,7 +95,7 @@ internal sealed class MainForm : DpiForm
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             Margin = new Padding(0),
-            MinimumSize = new Size(0, 52),
+            MinimumSize = new Size(0, 48),
         };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -195,7 +202,7 @@ internal sealed class MainForm : DpiForm
         root.Controls.Add(_banner, 0, 2);
 
         var mainTabs = new TabControl { Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 4) };
-        var connectionPage = new TabPage("Подключение") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
+        var connectionPage = new TabPage("Подключение по локальной сети") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
         var relayPage = new TabPage("Связь через интернет") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
         var queuePage = new TabPage("Очередь") { Padding = new Padding(8), BackColor = Color.White };
         var operationsPage = new TabPage("Операции") { Padding = new Padding(8), BackColor = Color.White };
@@ -214,8 +221,8 @@ internal sealed class MainForm : DpiForm
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Margin = new Padding(0, 2, 0, 8),
-            Padding = new Padding(10),
+            Margin = new Padding(0, 2, 0, 6),
+            Padding = new Padding(8),
         };
         var pairLayout = new TableLayoutPanel
         {
@@ -226,16 +233,16 @@ internal sealed class MainForm : DpiForm
             RowCount = 1,
             Margin = new Padding(0),
         };
-        pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 258));
+        pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
         pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         _qr = new PictureBox
         {
-            Size = new Size(240, 240),
+            Size = new Size(232, 232),
             SizeMode = PictureBoxSizeMode.Zoom,
             BackColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle,
-            Margin = new Padding(2, 10, 8, 2),
+            Margin = new Padding(2, 6, 8, 2),
         };
         pairLayout.Controls.Add(_qr, 0, 0);
 
@@ -243,17 +250,17 @@ internal sealed class MainForm : DpiForm
         {
             Dock = DockStyle.Top,
             AutoSize = false,
-            Height = 280,
-            MinimumSize = new Size(600, 0),
-            Margin = new Padding(4, 8, 4, 4),
+            Height = 268,
+            MinimumSize = new Size(560, 0),
+            Margin = new Padding(4, 6, 4, 2),
         };
 
         var pairInstructions = new Label
         {
-            Text = "1. Подключите телефон к той же Wi-Fi сети, что и компьютер.\n" +
-                   "2. Отсканируйте QR камерой. Ссылка запомнит токен — повторять не нужно.",
+            Text = "1. Подключите телефон к той же Wi-Fi сети — он найдёт компьютер автоматически.\n" +
+                   "2. Введите код ниже или отсканируйте QR камерой.",
             AutoSize = true,
-            MaximumSize = new Size(620, 0),
+            MaximumSize = new Size(600, 0),
             ForeColor = Color.FromArgb(51, 65, 85),
             Margin = new Padding(0, 0, 0, 6),
         };
@@ -274,22 +281,47 @@ internal sealed class MainForm : DpiForm
         };
         pairRight.Controls.Add(_addresses);
 
-        _url = new Label
+        var pairCodeRow = new FlowLayoutPanel
         {
-            AutoSize = false,
-            Visible = false,
-            Width = 620,
-            Height = 40,
-            MinimumSize = new Size(300, 40),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        pairCodeRow.Controls.Add(new Label
+        {
+            Text = "Код для телефона:",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 12, 8, 0),
+        });
+        _pairCode = new Label
+        {
+            Text = "000 000",
+            AutoSize = true,
             BackColor = Color.White,
             ForeColor = Color.Black,
             BorderStyle = BorderStyle.FixedSingle,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(4, 0, 4, 0),
-            Font = new Font(FontFamily.GenericMonospace, 9f),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Font = new Font(FontFamily.GenericMonospace, 20f, FontStyle.Bold),
+            Padding = new Padding(12, 2, 12, 2),
+            MinimumSize = new Size(150, 40),
+            Margin = new Padding(0, 2, 10, 0),
+        };
+        pairCodeRow.Controls.Add(_pairCode);
+        _pairCode.Text = PairingCode.Display(_app.PairingCode.Current);
+        pairRight.Controls.Add(pairCodeRow);
+
+        var pairCodeHint = new Label
+        {
+            Text = "Введите этот код на телефоне",
+            AutoSize = true,
+            MaximumSize = new Size(600, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
             Margin = new Padding(0, 0, 0, 6),
         };
-        pairRight.Controls.Add(_url);
+        pairRight.Controls.Add(pairCodeHint);
 
         var pairButtons = new FlowLayoutPanel
         {
@@ -299,12 +331,14 @@ internal sealed class MainForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0, 0, 0, 6),
         };
-        var copyUrl = new Button { Text = "Скопировать код", AutoSize = true };
-        copyUrl.Click += (_, _) => CopyText(_url.Text);
-        var showQr = new Button { Text = "Показать QR", AutoSize = true };
-        showQr.Click += (_, _) => ShowQrWindow();
-        pairButtons.Controls.Add(copyUrl);
-        pairButtons.Controls.Add(showQr);
+        _copyQr = new Button { Text = "Копировать QR", AutoSize = true };
+        _copyQr.Click += (_, _) => CopyQrImage(_qrUrl);
+        _toolTip.SetToolTip(_copyQr, "Копирует QR как картинку — вставьте в Word, Paint или мессенджер.");
+        var copyCode = new Button { Text = "Скопировать код", AutoSize = true };
+        copyCode.Click += (_, _) => CopyText(_app.PairingCode.Current);
+        _toolTip.SetToolTip(copyCode, "Копирует 6-значный код для ввода на телефоне.");
+        pairButtons.Controls.Add(_copyQr);
+        pairButtons.Controls.Add(copyCode);
         pairRight.Controls.Add(pairButtons);
 
         _paired = new Label
@@ -318,15 +352,18 @@ internal sealed class MainForm : DpiForm
         var pairHint = new Label
         {
             AutoSize = true,
-            MaximumSize = new Size(620, 0),
+            MaximumSize = new Size(580, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
-            Text = "Токен нужен только для сопряжения. Дальше телефон работает по нему в заголовке запроса; " +
+            Text = "Код и QR нужны только для сопряжения. Дальше телефон работает по токену в заголовке запроса; " +
                    "данные не покидают локальную сеть.",
             Margin = new Padding(0, 2, 0, 0),
         };
         pairRight.Controls.Add(pairHint);
 
-        var pairChildOrder = new Control[] { pairInstructions, _addresses, _url, pairButtons, _paired, pairHint };
+        var pairChildOrder = new Control[]
+        {
+            pairInstructions, _addresses, pairCodeRow, pairCodeHint, pairButtons, _paired, pairHint,
+        };
         var layingOutPair = false;
         void LayoutPairRight()
         {
@@ -341,8 +378,6 @@ internal sealed class MainForm : DpiForm
                 {
                     child.Left = 0;
                     child.Top = y;
-                    if (!child.Visible)
-                        continue;
                     if (child == _addresses)
                         child.Width = width;
                     y += child.Height + 8;
@@ -369,8 +404,8 @@ internal sealed class MainForm : DpiForm
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Margin = new Padding(0, 2, 0, 8),
-            Padding = new Padding(10),
+            Margin = new Padding(0, 2, 0, 6),
+            Padding = new Padding(8),
         };
         var relayLayout = new TableLayoutPanel
         {
@@ -381,16 +416,16 @@ internal sealed class MainForm : DpiForm
             RowCount = 1,
             Margin = new Padding(0),
         };
-        relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 258));
+        relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
         relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         _relayQr = new PictureBox
         {
-            Size = new Size(240, 240),
+            Size = new Size(232, 232),
             SizeMode = PictureBoxSizeMode.Zoom,
             BackColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle,
-            Margin = new Padding(2, 10, 8, 2),
+            Margin = new Padding(2, 6, 8, 2),
         };
         relayLayout.Controls.Add(_relayQr, 0, 0);
 
@@ -398,8 +433,8 @@ internal sealed class MainForm : DpiForm
         {
             Dock = DockStyle.Top,
             AutoSize = false,
-            Height = 430,
-            Margin = new Padding(4, 8, 4, 4),
+            Height = 400,
+            Margin = new Padding(4, 6, 4, 2),
         };
 
         _relayEnabled = new CheckBox
@@ -414,7 +449,7 @@ internal sealed class MainForm : DpiForm
         _relayStatus = new Label
         {
             AutoSize = true,
-            MaximumSize = new Size(640, 0),
+            MaximumSize = new Size(600, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
             Margin = new Padding(0, 0, 0, 4),
             Text = "Связь через интернет выключена.",
@@ -443,31 +478,25 @@ internal sealed class MainForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0, 0, 0, 4),
         };
-        var relayCopyCode = new Button { Text = "Скопировать код", AutoSize = true };
-        relayCopyCode.Click += (_, _) => CopyText((_app.Relay.Status.ShortCode ?? "").Replace("-", ""));
-        var relayCopyQr = new Button { Text = "Копировать QR", AutoSize = true };
-        relayCopyQr.Click += (_, _) => CopyText(_relayQrPayload ?? "");
-        relayButtons.Controls.Add(relayCopyCode);
-        relayButtons.Controls.Add(relayCopyQr);
+        _relayCopyQr = new Button { Text = "Копировать QR", AutoSize = true };
+        _relayCopyQr.Click += (_, _) => CopyQrImage(_relayQrPayload);
+        _toolTip.SetToolTip(_relayCopyQr, "Копирует QR как картинку — вставьте в Word, Paint или мессенджер.");
+        _relayCopyCode = new Button { Text = "Скопировать код", AutoSize = true };
+        _relayCopyCode.Click += (_, _) => CopyText((_app.Relay.Status.ShortCode ?? "").Replace("-", ""));
+        _toolTip.SetToolTip(_relayCopyCode, "Копирует код из 8 символов.");
+        _relayCheckNow = new Button { Text = "Проверить сейчас", AutoSize = true };
+        _relayCheckNow.Click += OnCheckRelayNow;
+        _toolTip.SetToolTip(_relayCheckNow,
+            "Разбудить экономный режим и сразу проверить сообщения на сервере.");
+        relayButtons.Controls.Add(_relayCopyQr);
+        relayButtons.Controls.Add(_relayCopyCode);
+        relayButtons.Controls.Add(_relayCheckNow);
         relayRight.Controls.Add(relayButtons);
-
-        var relayNewRow = new FlowLayoutPanel
-        {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Margin = new Padding(0, 0, 0, 6),
-        };
-        _relayNewCode = new Button { Text = "Новый код", AutoSize = true };
-        _relayNewCode.Click += OnRelayNewCode;
-        relayNewRow.Controls.Add(_relayNewCode);
-        relayRight.Controls.Add(relayNewRow);
 
         _relayLast = new Label
         {
             AutoSize = true,
-            MaximumSize = new Size(640, 0),
+            MaximumSize = new Size(600, 0),
             ForeColor = Color.FromArgb(51, 65, 85),
             Margin = new Padding(0, 0, 0, 4),
             Text = "Передач ещё не было.",
@@ -477,7 +506,7 @@ internal sealed class MainForm : DpiForm
         var relayHint = new Label
         {
             AutoSize = true,
-            MaximumSize = new Size(640, 0),
+            MaximumSize = new Size(600, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
             Text = "Файлы из In уходят на телефон автоматически, результаты сохраняются в Out. " +
                    "QR и код нужны только для сопряжения. Содержимое файлов не пишется в журнал.",
@@ -485,114 +514,38 @@ internal sealed class MainForm : DpiForm
         };
         relayRight.Controls.Add(relayHint);
 
-        // Administrator-only relay settings, collapsed by default.
-        var relayAdvancedToggle = new LinkLabel
+        // Destructive action, deliberately at the end of the page.
+        var relayResetRow = new FlowLayoutPanel
         {
-            Text = "▸ Дополнительно (сервер и ключ)",
             AutoSize = true,
-            LinkColor = Color.FromArgb(37, 99, 235),
-            ActiveLinkColor = Color.FromArgb(29, 78, 216),
-            VisitedLinkColor = Color.FromArgb(37, 99, 235),
-            LinkBehavior = LinkBehavior.HoverUnderline,
-            Margin = new Padding(0, 4, 0, 2),
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 10, 0, 0),
         };
-        relayRight.Controls.Add(relayAdvancedToggle);
+        _relayReissue = new Button { Text = "Перевыпустить код", AutoSize = true };
+        _relayReissue.Click += OnReissueCode;
+        _toolTip.SetToolTip(_relayReissue,
+            "Нужно, если телефон потерян или старый QR/код попал к посторонним. " +
+            "После перевыпуска старые QR и код перестают работать.");
+        relayResetRow.Controls.Add(_relayReissue);
+        relayRight.Controls.Add(relayResetRow);
 
-        _relayAdvanced = new Panel
+        var relayReissueHint = new Label
         {
-            Visible = false,
-            AutoSize = false,
-            Margin = new Padding(0, 0, 0, 4),
-        };
-
-        var relayUrlLabel = new Label
-        {
-            Text = "Адрес сервера:",
             AutoSize = true,
-            ForeColor = Color.FromArgb(51, 65, 85),
-            Margin = new Padding(0, 0, 0, 2),
+            MaximumSize = new Size(600, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Text = "Нужно, если телефон потерян или старый QR/код попал к посторонним. " +
+                   "После перевыпуска старые QR и код перестают работать — подключите телефоны заново.",
+            Margin = new Padding(0, 2, 0, 0),
         };
-        _relayAdvanced.Controls.Add(relayUrlLabel);
-
-        _relayUrl = new TextBox
-        {
-            Width = 560,
-            Height = 28,
-            MinimumSize = new Size(300, 28),
-            Margin = new Padding(0, 0, 0, 6),
-        };
-        _relayAdvanced.Controls.Add(_relayUrl);
-
-        var relayKeyLabel = new Label
-        {
-            Text = "Ключ установки (X-Bridge-Key, только если требует сервер):",
-            AutoSize = true,
-            ForeColor = Color.FromArgb(51, 65, 85),
-            MaximumSize = new Size(640, 0),
-            Margin = new Padding(0, 0, 0, 2),
-        };
-        _relayAdvanced.Controls.Add(relayKeyLabel);
-
-        _relayBridgeKey = new TextBox
-        {
-            UseSystemPasswordChar = true,
-            Width = 560,
-            Height = 28,
-            MinimumSize = new Size(300, 28),
-            Font = new Font(FontFamily.GenericMonospace, 9f),
-            Margin = new Padding(0, 0, 0, 6),
-        };
-        _relayAdvanced.Controls.Add(_relayBridgeKey);
-
-        _relayApply = new Button
-        {
-            Text = "Применить",
-            AutoSize = true,
-            Margin = new Padding(0, 0, 0, 8),
-        };
-        _relayApply.Click += OnRelayApply;
-        _relayAdvanced.Controls.Add(_relayApply);
-
-        var relayAdvancedChildren = new Control[]
-        {
-            relayUrlLabel, _relayUrl, relayKeyLabel, _relayBridgeKey, _relayApply,
-        };
-
-        var layingOutRelayAdvanced = false;
-        void LayoutRelayAdvanced()
-        {
-            if (layingOutRelayAdvanced || _relayAdvanced.Width <= 0)
-                return;
-            layingOutRelayAdvanced = true;
-            try
-            {
-                var width = Math.Max(300, _relayAdvanced.Width - 4);
-                var y = 0;
-                foreach (var child in relayAdvancedChildren)
-                {
-                    child.Left = 0;
-                    child.Top = y;
-                    if (child == _relayUrl || child == _relayBridgeKey)
-                        child.Width = width;
-                    else if (child is Label { AutoSize: true } label)
-                        label.MaximumSize = new Size(width, 0);
-                    y += child.Height + 6;
-                }
-                _relayAdvanced.Height = y + 2;
-            }
-            finally
-            {
-                layingOutRelayAdvanced = false;
-            }
-        }
-        _relayAdvanced.SizeChanged += (_, _) => LayoutRelayAdvanced();
-
-        relayRight.Controls.Add(_relayAdvanced);
+        relayRight.Controls.Add(relayReissueHint);
 
         var relayChildOrder = new Control[]
         {
-            _relayEnabled, _relayStatus, _relayCode, relayButtons, relayNewRow,
-            _relayLast, relayHint, relayAdvancedToggle, _relayAdvanced,
+            _relayEnabled, _relayStatus, _relayCode, relayButtons,
+            _relayLast, relayHint, relayResetRow, relayReissueHint,
         };
         var layingOutRelay = false;
         void LayoutRelayRight()
@@ -603,15 +556,11 @@ internal sealed class MainForm : DpiForm
             try
             {
                 var width = Math.Max(360, relayRight.ClientSize.Width - 8);
-                _relayAdvanced.Width = width;
-                LayoutRelayAdvanced();
                 var y = 0;
                 foreach (var child in relayChildOrder)
                 {
                     child.Left = 0;
                     child.Top = y;
-                    if (!child.Visible)
-                        continue;
                     if (child is Label { AutoSize: true } label)
                         label.MaximumSize = new Size(width, 0);
                     y += child.Height + 6;
@@ -623,14 +572,6 @@ internal sealed class MainForm : DpiForm
                 layingOutRelay = false;
             }
         }
-        relayAdvancedToggle.LinkClicked += (_, _) =>
-        {
-            _relayAdvanced.Visible = !_relayAdvanced.Visible;
-            relayAdvancedToggle.Text = _relayAdvanced.Visible
-                ? "▾ Дополнительно (сервер и ключ)"
-                : "▸ Дополнительно (сервер и ключ)";
-            LayoutRelayRight();
-        };
         relayRight.SizeChanged += (_, _) => LayoutRelayRight();
         relayPage.Enter += (_, _) =>
         {
@@ -667,7 +608,7 @@ internal sealed class MainForm : DpiForm
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
-            RowCount = 4,
+            RowCount = 5,
             Margin = new Padding(0),
         };
         folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -676,10 +617,13 @@ internal sealed class MainForm : DpiForm
         for (var i = 0; i < 3; i++)
             folderLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         folderLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        folderLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _inPath = AddFolderRow(folderLayout, 0, "In:", "Входящие задания", () => _app.Config.Current.InDir, "In");
         _outPath = AddFolderRow(folderLayout, 1, "Out:", "Результаты", () => _app.Config.Current.OutDir, "Out");
-        _processedPath = AddFolderRow(folderLayout, 2, "Processed:", "Обработанные", () => _app.Config.Current.ProcessedDir, "Processed");
+        _processedPath = AddFolderRow(folderLayout, 2, "Processed:",
+            "Архив обработанных заданий: они не выдаются телефонам повторно и остаются для истории.",
+            () => _app.Config.Current.ProcessedDir, "Processed");
 
         _deleteAfterProcess = new CheckBox
         {
@@ -692,16 +636,28 @@ internal sealed class MainForm : DpiForm
         folderLayout.Controls.Add(_deleteAfterProcess, 0, 3);
         folderLayout.SetColumnSpan(_deleteAfterProcess, 3);
 
+        var processedHint = new Label
+        {
+            Text = "Processed — архив обработанных заданий: они не выдаются повторно и остаются для истории. " +
+                   "Срок хранения настраивается на вкладке «Настройки».",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 4, 0, 0),
+        };
+        folderLayout.Controls.Add(processedHint, 0, 4);
+        folderLayout.SetColumnSpan(processedHint, 3);
+
         folderGroup.Controls.Add(folderLayout);
 
         // Pairing + folders are the everyday view; server internals live below.
         connectionPage.Controls.Add(folderGroup);
         connectionPage.Controls.Add(pairGroup);
 
-        // Settings
+        // Settings: only options that are not duplicated on the pairing pages.
         var settingsGroup = new GroupBox
         {
-            Text = "  Сервер и токен  ",
+            Text = "  Общие  ",
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, 8),
             Padding = new Padding(8),
@@ -714,15 +670,6 @@ internal sealed class MainForm : DpiForm
             Margin = new Padding(0),
             Padding = new Padding(2),
         };
-
-        var settingsShowQr = new Button { Text = "Показать QR", AutoSize = true, Margin = new Padding(0, 3, 8, 0) };
-        settingsShowQr.Click += (_, _) => ShowQrWindow();
-        settings.Controls.Add(settingsShowQr);
-
-        var settingsCopyCode = new Button { Text = "Скопировать код", AutoSize = true, Margin = new Padding(0, 3, 8, 0) };
-        settingsCopyCode.Click += (_, _) => CopyText(_qrUrl ?? "");
-        settings.Controls.Add(settingsCopyCode);
-        settings.SetFlowBreak(settingsCopyCode, true);
 
         _autostart = new CheckBox
         {
@@ -743,93 +690,103 @@ internal sealed class MainForm : DpiForm
         settings.Controls.Add(_showOnStart);
         settings.SetFlowBreak(_showOnStart, true);
 
-        // Administrator-only fields: port and token, collapsed by default.
-        var settingsAdvancedToggle = new LinkLabel
+        _minimizeToTray = new CheckBox
         {
-            Text = "▸ Дополнительно (порт и токен)",
+            Text = "Сворачивать в трей при закрытии",
             AutoSize = true,
-            LinkColor = Color.FromArgb(37, 99, 235),
-            ActiveLinkColor = Color.FromArgb(29, 78, 216),
-            VisitedLinkColor = Color.FromArgb(37, 99, 235),
-            LinkBehavior = LinkBehavior.HoverUnderline,
-            Margin = new Padding(0, 4, 0, 2),
+            Margin = new Padding(0, 8, 18, 0),
         };
-        var settingsAdvanced = new FlowLayoutPanel
-        {
-            Visible = false,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            Margin = new Padding(0),
-            Padding = new Padding(0),
-        };
-        settingsAdvancedToggle.LinkClicked += (_, _) =>
-        {
-            settingsAdvanced.Visible = !settingsAdvanced.Visible;
-            settingsAdvancedToggle.Text = settingsAdvanced.Visible
-                ? "▾ Дополнительно (порт и токен)"
-                : "▸ Дополнительно (порт и токен)";
-        };
-        settings.Controls.Add(settingsAdvancedToggle);
-        settings.SetFlowBreak(settingsAdvancedToggle, true);
+        _minimizeToTray.CheckedChanged += OnMinimizeToTrayChanged;
+        settings.Controls.Add(_minimizeToTray);
+        settings.SetFlowBreak(_minimizeToTray, true);
 
-        var portRow = new FlowLayoutPanel
+        var settingsHint = new Label
         {
+            Text = "QR и код сопряжения — на вкладках «Подключение по локальной сети» и «Связь через интернет». " +
+                   "Адрес сервера, порт и ключи задаются автоматически.",
             AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Margin = new Padding(0),
+            MaximumSize = new Size(600, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 12, 0, 0),
         };
-        portRow.Controls.Add(new Label { Text = "Порт:", AutoSize = true, Margin = new Padding(2, 8, 4, 0) });
-        _port = new NumericUpDown
-        {
-            Minimum = 1024,
-            Maximum = 65535,
-            Width = 120,
-            MinimumSize = new Size(110, 0),
-            Margin = new Padding(0, 4, 8, 0),
-        };
-        portRow.Controls.Add(_port);
-        var applyPort = new Button { Text = "Применить", AutoSize = true, Margin = new Padding(0, 3, 0, 0) };
-        applyPort.Click += OnApplyPort;
-        portRow.Controls.Add(applyPort);
-        settingsAdvanced.Controls.Add(portRow);
+        settings.Controls.Add(settingsHint);
+        settings.SetFlowBreak(settingsHint, true);
 
-        var tokenRow = new FlowLayoutPanel
+        var archiveTitle = new Label
+        {
+            Text = "Архив обработанных (Processed)",
+            AutoSize = true,
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 9.5f, FontStyle.Bold),
+            Margin = new Padding(0, 16, 0, 2),
+        };
+        settings.Controls.Add(archiveTitle);
+        settings.SetFlowBreak(archiveTitle, true);
+
+        _archiveHint = new Label
+        {
+            Text = "Processed — архив: завершённые задания не выдаются повторно и остаются для истории. " +
+                   "Файлы старше указанного срока удаляются автоматически, 0 — хранить всегда.",
+            AutoSize = true,
+            MaximumSize = new Size(700, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 0, 0, 0),
+        };
+        settings.Controls.Add(_archiveHint);
+        settings.SetFlowBreak(_archiveHint, true);
+
+        var retentionRow = new FlowLayoutPanel
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Margin = new Padding(0),
+            Margin = new Padding(0, 6, 0, 4),
         };
-        tokenRow.Controls.Add(new Label { Text = "Токен:", AutoSize = true, Margin = new Padding(2, 8, 4, 0) });
-        _token = new TextBox
+        retentionRow.Controls.Add(new Label
         {
-            UseSystemPasswordChar = true,
-            Width = 300,
-            MinimumSize = new Size(220, 0),
-            Font = new Font(FontFamily.GenericMonospace, 9f),
-            Margin = new Padding(0, 4, 4, 0),
+            Text = "Удалять файлы старше",
+            AutoSize = true,
+            Margin = new Padding(0, 8, 6, 0),
+        });
+        _retentionDays = new NumericUpDown
+        {
+            Minimum = 0,
+            Maximum = 3650,
+            Width = 74,
+            Margin = new Padding(0, 4, 6, 0),
         };
-        tokenRow.Controls.Add(_token);
+        _retentionDays.ValueChanged += OnRetentionChanged;
+        retentionRow.Controls.Add(_retentionDays);
+        retentionRow.Controls.Add(new Label
+        {
+            Text = "дней (0 — хранить всегда)",
+            AutoSize = true,
+            Margin = new Padding(0, 8, 0, 0),
+        });
+        settings.Controls.Add(retentionRow);
+        settings.SetFlowBreak(retentionRow, true);
 
-        _showToken = new CheckBox { Text = "Показать", AutoSize = true, Margin = new Padding(0, 8, 4, 0) };
-        _showToken.CheckedChanged += (_, _) => _token.UseSystemPasswordChar = !_showToken.Checked;
-        tokenRow.Controls.Add(_showToken);
+        _clearArchive = new Button
+        {
+            Text = "Очистить архив",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 0, 0),
+        };
+        _clearArchive.Click += OnClearArchive;
+        _toolTip.SetToolTip(_clearArchive,
+            "Удаляет все файлы из Processed. Задания уже завершены, повторно они не выдаются.");
+        settings.Controls.Add(_clearArchive);
+        settings.SetFlowBreak(_clearArchive, true);
 
-        var copyToken = new Button { Text = "Копировать", AutoSize = true, Margin = new Padding(0, 3, 4, 0) };
-        copyToken.Click += (_, _) => CopyText(_token.Text);
-        tokenRow.Controls.Add(copyToken);
+        var versionLabel = new Label
+        {
+            Text = $"Версия {AppInfo.Version}",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 16, 0, 0),
+        };
+        settings.Controls.Add(versionLabel);
 
-        var regen = new Button { Text = "Новый токен", AutoSize = true, Margin = new Padding(0, 3, 0, 0) };
-        regen.Click += OnRegenerateToken;
-        tokenRow.Controls.Add(regen);
-        settingsAdvanced.Controls.Add(tokenRow);
-
-        settings.Controls.Add(settingsAdvanced);
         settingsGroup.Controls.Add(settings);
         settingsPage.Controls.Add(settingsGroup);
 
@@ -962,9 +919,6 @@ internal sealed class MainForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0),
         };
-        var hide = new Button { Text = "Свернуть в трей", AutoSize = true };
-        hide.Click += (_, _) => HideToTray();
-        footer.Controls.Add(hide);
         var note = new Label
         {
             Text = "Локальная сеть по умолчанию. Связь через интернет — только исходящие HTTPS.",
@@ -988,6 +942,7 @@ internal sealed class MainForm : DpiForm
             _app.Log.Info($"DPI: DeviceDpi={DeviceDpi}, mode={AutoScaleMode}, " +
                           $"design={AutoScaleDimensions}, current={CurrentAutoScaleDimensions}, " +
                           $"client={ClientSize}, font={Font.Name} {Font.SizeInPoints:0.#}pt");
+            ApplyInitialTab(mainTabs);
             LayoutListColumns();
             _timer.Start();
             RefreshUi();
@@ -1002,8 +957,36 @@ internal sealed class MainForm : DpiForm
         {
             if (_allowClose)
                 return;
+
             e.Cancel = true;
-            HideToTray();
+
+            // Unfinished work always needs an explicit choice, even when the window
+            // normally minimizes to tray on close.
+            if (_app.HasUnfinishedWork())
+            {
+                using var dialog = new CloseChoiceForm();
+                dialog.ShowDialog(this);
+                switch (dialog.Choice)
+                {
+                    case CloseChoice.Minimize:
+                        HideToTray();
+                        break;
+                    case CloseChoice.Exit:
+                        BeginInvoke(new Action(() => ExitRequested?.Invoke()));
+                        break;
+                    // Cancel: stay open, change nothing.
+                }
+                return;
+            }
+
+            if (_app.Config.Current.MinimizeToTrayOnClose)
+            {
+                HideToTray();
+                return;
+            }
+
+            // Closing the window exits the app; the tray context owns the actual shutdown.
+            BeginInvoke(new Action(() => ExitRequested?.Invoke()));
         };
 
         Resize += (_, _) =>
@@ -1052,6 +1035,25 @@ internal sealed class MainForm : DpiForm
         buttons.Controls.Add(change);
         layout.Controls.Add(buttons, 2, row);
         return box;
+    }
+
+    /// <summary>ZNAKSCAN_UI_TAB selects a page for screenshots and UI checks.</summary>
+    private static void ApplyInitialTab(TabControl tabs)
+    {
+        var raw = Environment.GetEnvironmentVariable("ZNAKSCAN_UI_TAB")?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(raw))
+            return;
+
+        var index = raw switch
+        {
+            "relay" or "internet" or "1" => 1,
+            "queue" or "2" => 2,
+            "operations" or "3" => 3,
+            "settings" or "4" => 4,
+            _ => 0,
+        };
+        if (index < tabs.TabPages.Count)
+            tabs.SelectedIndex = index;
     }
 
     public void FocusNetworkButton()
@@ -1148,11 +1150,11 @@ internal sealed class MainForm : DpiForm
             if (_processedPath.Text != cfg.ProcessedDir) _processedPath.Text = cfg.ProcessedDir;
             if (_autostart.Checked != cfg.Autostart) _autostart.Checked = cfg.Autostart;
             if (_showOnStart.Checked != cfg.ShowWindowOnStart) _showOnStart.Checked = cfg.ShowWindowOnStart;
+            if (_minimizeToTray.Checked != cfg.MinimizeToTrayOnClose) _minimizeToTray.Checked = cfg.MinimizeToTrayOnClose;
             if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess) _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
-            if (_port.Value != cfg.Port) _port.Value = Math.Clamp(cfg.Port, (int)_port.Minimum, (int)_port.Maximum);
-            if (_token.Text != cfg.Token) _token.Text = cfg.Token;
-            if (_relayUrl.Text != cfg.RelayUrl) _relayUrl.Text = cfg.RelayUrl;
-            if (_relayBridgeKey.Text != cfg.RelayBridgeKey) _relayBridgeKey.Text = cfg.RelayBridgeKey;
+            if (_retentionDays.Value != cfg.ProcessedRetentionDays)
+                _retentionDays.Value = Math.Clamp(cfg.ProcessedRetentionDays,
+                    (int)_retentionDays.Minimum, (int)_retentionDays.Maximum);
             if (_relayEnabled.Checked != cfg.RelayEnabled) _relayEnabled.Checked = cfg.RelayEnabled;
         }
         finally
@@ -1208,8 +1210,6 @@ internal sealed class MainForm : DpiForm
             return;
 
         _qrUrl = url;
-        _url.Text = url;
-        _toolTip.SetToolTip(_url, url);
         var old = _qr.Image;
         try
         {
@@ -1286,10 +1286,6 @@ internal sealed class MainForm : DpiForm
                 };
             }
 
-            _token.UseSystemPasswordChar = !_showToken.Checked;
-            if (_port.Value != cfg.Port && !_port.Focused)
-                _port.Value = Math.Clamp(cfg.Port, (int)_port.Minimum, (int)_port.Maximum);
-
             if (_autostart.Checked != cfg.Autostart)
             {
                 _updating = true;
@@ -1304,6 +1300,27 @@ internal sealed class MainForm : DpiForm
                 _updating = false;
             }
 
+            if (_minimizeToTray.Checked != cfg.MinimizeToTrayOnClose)
+            {
+                _updating = true;
+                _minimizeToTray.Checked = cfg.MinimizeToTrayOnClose;
+                _updating = false;
+            }
+
+            if (_retentionDays.Value != cfg.ProcessedRetentionDays)
+            {
+                _updating = true;
+                _retentionDays.Value = Math.Clamp(cfg.ProcessedRetentionDays,
+                    (int)_retentionDays.Minimum, (int)_retentionDays.Maximum);
+                _updating = false;
+            }
+
+            _retentionDays.Enabled = !cfg.DeleteAfterProcess;
+            _archiveHint.Text = cfg.DeleteAfterProcess
+                ? "Сейчас включено «удалять сразу после обработки» — Processed не используется, новые файлы в архив не попадают."
+                : "Processed — архив: завершённые задания не выдаются повторно и остаются для истории. " +
+                  "Файлы старше указанного срока удаляются автоматически, 0 — хранить всегда.";
+
             if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess)
             {
                 _updating = true;
@@ -1317,6 +1334,8 @@ internal sealed class MainForm : DpiForm
             var done = _app.Tasks.CountDoneToday();
             _counts.Text = $"Ожидают: {pending} · в работе: {claimed} · обработано сегодня: {done}";
             UpdateQueueList(tasks);
+
+            _pairCode.Text = PairingCode.Display(_app.PairingCode.Current);
 
             if (cfg.PairedDevices.Count == 0)
             {
@@ -1351,10 +1370,6 @@ internal sealed class MainForm : DpiForm
         _updating = true;
         try
         {
-            if (_relayUrl.Text != cfg.RelayUrl && !_relayUrl.Focused)
-                _relayUrl.Text = cfg.RelayUrl;
-            if (_relayBridgeKey.Text != cfg.RelayBridgeKey && !_relayBridgeKey.Focused)
-                _relayBridgeKey.Text = cfg.RelayBridgeKey;
             if (_relayEnabled.Checked != cfg.RelayEnabled)
                 _relayEnabled.Checked = cfg.RelayEnabled;
         }
@@ -1367,9 +1382,13 @@ internal sealed class MainForm : DpiForm
         {
             RelayState.Disabled => "Связь через интернет выключена. Локальная сеть работает как обычно.",
             RelayState.Starting => "Подключение к серверу…",
-            RelayState.WaitingPhone => "Подключено. Отсканируйте QR телефоном или введите код.",
-            RelayState.Connected => "Подключено. Телефон на связи.",
-            RelayState.Expired => "Сессия истекла — нажмите «Новый код».",
+            RelayState.WaitingPhone => status.Sparse
+                ? "Подключено. Ждёт телефон (экономный режим)."
+                : "Подключено. Отсканируйте QR телефоном или введите код.",
+            RelayState.Connected => status.Sparse
+                ? "Подключено. Телефон на связи (экономный режим)."
+                : "Подключено. Телефон на связи.",
+            RelayState.Expired => "Сессия истекла — нажмите «Перевыпустить код».",
             _ => "Нет связи: " + status.Detail,
         };
         _relayStatus.ForeColor = status.State switch
@@ -1383,7 +1402,10 @@ internal sealed class MainForm : DpiForm
         var code = (status.ShortCode ?? "").Trim();
         _relayCode.Text = code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "—";
         _relayCode.ForeColor = code.Length == 8 ? Color.Black : Color.FromArgb(148, 163, 184);
-        _relayNewCode.Enabled = !_relayBusy && cfg.RelayEnabled;
+        _relayReissue.Enabled = !_relayBusy;
+        _relayCheckNow.Enabled = !_relayBusy && cfg.RelayEnabled;
+        _relayCopyCode.Enabled = !_relayBusy && code.Length == 8;
+        _relayCopyQr.Enabled = !_relayBusy && !string.IsNullOrWhiteSpace(_relayQrPayload);
 
         if (status.LastTransferAt is { } at)
         {
@@ -1420,14 +1442,8 @@ internal sealed class MainForm : DpiForm
 
         _relayBusy = true;
         _relayEnabled.Enabled = false;
-        _relayApply.Enabled = false;
         try
         {
-            var url = _relayUrl.Text.Trim();
-            var key = _relayBridgeKey.Text.Trim();
-            if (url != _app.Config.Current.RelayUrl || key != _app.Config.Current.RelayBridgeKey)
-                _app.Config.Update(c => { c.RelayUrl = url; c.RelayBridgeKey = key; });
-
             await _app.Relay.SetEnabledAsync(_relayEnabled.Checked);
         }
         catch (Exception ex)
@@ -1442,69 +1458,52 @@ internal sealed class MainForm : DpiForm
         {
             _relayBusy = false;
             _relayEnabled.Enabled = true;
-            _relayApply.Enabled = true;
             ApplyConfig(_app.Config.Current);
             RefreshUi();
         }
     }
 
-    private async void OnRelayApply(object? sender, EventArgs e)
+    private void OnCheckRelayNow(object? sender, EventArgs e)
     {
-        if (_relayBusy)
-            return;
-
-        _relayBusy = true;
-        _relayApply.Enabled = false;
-        try
-        {
-            var url = _relayUrl.Text.Trim();
-            var key = _relayBridgeKey.Text.Trim();
-            var changed = url != _app.Config.Current.RelayUrl || key != _app.Config.Current.RelayBridgeKey;
-            _app.Config.Update(c => { c.RelayUrl = url; c.RelayBridgeKey = key; });
-            if (changed && _app.Config.Current.RelayEnabled)
-                await _app.Relay.RegenerateSessionAsync();
-            _app.Operations.Add("relay.session", "Адрес/ключ relay обновлены");
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, "Не удалось применить настройки сервера:\n\n" + ex.Message,
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        finally
-        {
-            _relayBusy = false;
-            _relayApply.Enabled = true;
-            ApplyConfig(_app.Config.Current);
-            RefreshUi();
-        }
+        _app.Relay.Wake();
+        _app.Operations.Add("relay.session", "ручная проверка сообщений");
+        RefreshRelayUi();
     }
 
-    private async void OnRelayNewCode(object? sender, EventArgs e)
+    private async void OnReissueCode(object? sender, EventArgs e)
     {
         if (_relayBusy)
             return;
 
+        // Nothing is changed until the user confirms.
         var answer = MessageBox.Show(this,
-            "Создать новую сессию и новый код? Старый QR перестанет работать, телефон нужно сопрячь заново.",
-            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            "Старый QR и код перестанут работать, телефоны нужно подключить заново.",
+            "Перевыпустить код?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes)
             return;
 
         _relayBusy = true;
-        _relayNewCode.Enabled = false;
+        _relayReissue.Enabled = false;
         try
         {
-            await _app.Relay.RegenerateSessionAsync();
+            _app.Config.ResetPairing();
+            _app.PairingCode.Rotate();
+            if (_app.Config.Current.RelayEnabled)
+                await _app.Relay.RegenerateSessionAsync();
+            _app.Operations.Add("token", "код перевыпущен, сопряжение сброшено");
+            _app.Log.Info("Код перевыпущен: новый токен, список устройств очищен.");
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "Не удалось создать новую сессию:\n\n" + ex.Message,
+            MessageBox.Show(this, "Не удалось перевыпустить код:\n\n" + ex.Message,
                 "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
             _relayBusy = false;
-            _relayNewCode.Enabled = true;
+            _relayReissue.Enabled = true;
+            ApplyConfig(_app.Config.Current);
             RefreshUi();
         }
     }
@@ -1652,6 +1651,47 @@ internal sealed class MainForm : DpiForm
         _app.Config.Update(c => c.ShowWindowOnStart = _showOnStart.Checked);
     }
 
+    private void OnMinimizeToTrayChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+        _app.Config.Update(c => c.MinimizeToTrayOnClose = _minimizeToTray.Checked);
+    }
+
+    private void OnRetentionChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+        _app.Config.Update(c => c.ProcessedRetentionDays = (int)_retentionDays.Value);
+    }
+
+    private void OnClearArchive(object? sender, EventArgs e)
+    {
+        var directory = _app.Config.Current.ProcessedDir;
+        var files = ProcessedArchive.CountFiles(directory);
+        if (files == 0)
+        {
+            MessageBox.Show(this, "Архив Processed уже пуст.", "ZnakScan Bridge",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var answer = MessageBox.Show(this,
+            $"Удалить все файлы из архива Processed ({files} шт.)?\n\n" +
+            "Это необратимо: история обработанных заданий будет потеряна. Повторно задания не выдаются в любом случае.",
+            "Очистить архив?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        var removed = ProcessedArchive.Clear(directory);
+        _app.Operations.Add("archive", $"архив Processed очищен: {removed} файлов");
+        _app.Log.Info($"Архив Processed очищен вручную: {removed} файлов.");
+        RefreshUi();
+        MessageBox.Show(this, $"Удалено файлов: {removed}.", "ZnakScan Bridge",
+            MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
     private void UpdateRecentList()
     {
         var snapshot = _app.Operations.Snapshot(40);
@@ -1741,32 +1781,6 @@ internal sealed class MainForm : DpiForm
         }
     }
 
-    private void OnApplyPort(object? sender, EventArgs e)
-    {
-        var port = (int)_port.Value;
-        if (port == _app.Config.Current.Port)
-            return;
-
-        _app.Config.Update(c => c.Port = port);
-        var ok = _app.Server.Restart();
-        _app.Operations.Add("network", $"порт изменён на {port}", ok: ok);
-        _app.Log.Info($"Порт изменён на {port}; сервер={(ok ? "запущен" : "не запущен")}, LAN={_app.Server.LanMode}.");
-        if (!ok)
-        {
-            MessageBox.Show(this,
-                "Не удалось открыть новый порт. Возможно, он занят. Подробности в журнале.",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        else if (!_app.Server.LanMode)
-        {
-            MessageBox.Show(this,
-                "Порт изменён. Для нового порта нужно один раз заново разрешить сетевой доступ " +
-                "(кнопка в жёлтой плашке).",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-        RefreshUi();
-    }
-
     private void OnAutostartChanged(object? sender, EventArgs e)
     {
         if (_updating)
@@ -1808,20 +1822,6 @@ internal sealed class MainForm : DpiForm
         }
 
         _app.Config.Update(c => c.DeleteAfterProcess = _deleteAfterProcess.Checked);
-    }
-
-    private void OnRegenerateToken(object? sender, EventArgs e)
-    {
-        var answer = MessageBox.Show(this,
-            "Сгенерировать новый токен? Старые QR-ссылки перестанут работать, а телефон нужно будет сопрячь заново.",
-            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (answer != DialogResult.Yes)
-            return;
-
-        _app.Config.RegenerateToken();
-        _app.Operations.Add("token", "токен перегенерирован");
-        _app.Log.Info("Токен перегенерирован, список сопряжённых устройств очищен.");
-        ApplyConfig(_app.Config.Current);
         RefreshUi();
     }
 
@@ -1864,6 +1864,32 @@ internal sealed class MainForm : DpiForm
     private static void CopyText(string text)
     {
         try { Clipboard.SetText(text); } catch { /* clipboard busy */ }
+    }
+
+    private void CopyQrImage(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload))
+            return;
+
+        Bitmap? image = null;
+        try
+        {
+            image = QrImage.Create(payload, 10);
+            if (QrClipboard.Copy(image))
+                return;
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Warn($"QR: не удалось подготовить картинку — {ex.Message}");
+        }
+        finally
+        {
+            image?.Dispose();
+        }
+
+        MessageBox.Show(this,
+            "Не удалось скопировать QR в буфер обмена. Попробуйте ещё раз.",
+            "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private static void OpenFolder(string path)

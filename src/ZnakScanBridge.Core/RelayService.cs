@@ -11,7 +11,6 @@ namespace ZnakScanBridge.Core;
 public sealed class RelayService : IDisposable
 {
     public const int MaxRelayFileBytes = 14 * 1024 * 1024;
-    private static readonly TimeSpan EmptyPollDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(1);
 
     private readonly ConfigStore _config;
@@ -23,11 +22,15 @@ public sealed class RelayService : IDisposable
     private readonly Func<AppConfig, IRelayClient> _clientFactory;
     private readonly RelayClientFactory? _ownedFactory;
     private readonly TimeProvider _time;
+    private readonly RelayPollPolicy _pollPolicy;
     private readonly object _statusGate = new();
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly SemaphoreSlim _pollGate = new(1, 1);
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private readonly SemaphoreSlim _sendSignal = new(0, 1);
+    private readonly SemaphoreSlim _pollWake = new(0, 1);
+    private DateTimeOffset _lastActivityUtc;
+    private volatile bool _sparseMode;
     private CancellationTokenSource? _cts;
     private Task? _pollTask;
     private Task? _sendTask;
@@ -43,7 +46,8 @@ public sealed class RelayService : IDisposable
         string statePath,
         Func<AppConfig, IRelayClient>? clientFactory = null,
         TimeProvider? time = null,
-        TransferActivity? activity = null)
+        TransferActivity? activity = null,
+        RelayPollPolicy? pollPolicy = null)
     {
         _config = config;
         _tasks = tasks;
@@ -51,7 +55,9 @@ public sealed class RelayService : IDisposable
         _ops = ops;
         _state = new RelayStateStore(statePath);
         _time = time ?? TimeProvider.System;
+        _pollPolicy = pollPolicy ?? RelayPollPolicy.Default;
         _activity = activity ?? TransferActivity.Shared;
+        _lastActivityUtc = _time.GetUtcNow();
 
         if (clientFactory is null)
         {
@@ -120,6 +126,7 @@ public sealed class RelayService : IDisposable
         }
 
         QueuePendingTasks();
+        Wake();
         return Status;
     }
 
@@ -136,6 +143,7 @@ public sealed class RelayService : IDisposable
         {
             await EnsureSessionAsync(force: true, ct).ConfigureAwait(false);
             QueuePendingTasks();
+            Wake();
             _ops.Add("relay.session", "Интернет-режим: новый код сопряжения");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -217,6 +225,7 @@ public sealed class RelayService : IDisposable
             _config.Update(c => c.RelaySession = session);
             _state.ResetForSession(session.Sid, keepQueue: true);
             QueuePendingTasks();
+            Wake();
 
             _ops.Add("relay.session", $"Интернет-режим: сессия {DisplayCode(session).Replace("-", "")}", ok: true);
             _log.Info($"Relay: создана сессия {ShortSid(session.Sid)}, код {DisplayCode(session)}.");
@@ -249,8 +258,84 @@ public sealed class RelayService : IDisposable
         });
 
         if (pending.Length > 0)
+        {
+            Wake();
             SignalSend();
+        }
         RefreshStatus();
+    }
+
+    /// <summary>
+    /// Immediately returns the poller to normal long-poll: a file appeared in In,
+    /// the user pressed "Проверить сейчас", relay was enabled, or a message arrived.
+    /// </summary>
+    public void Wake()
+    {
+        _lastActivityUtc = _time.GetUtcNow();
+        if (_sparseMode)
+            SetSparseMode(false);
+        try { _pollWake.Release(); }
+        catch (SemaphoreFullException) { /* already signalled */ }
+        catch (ObjectDisposedException) { /* shutting down */ }
+    }
+
+    private void TouchActivity() => _lastActivityUtc = _time.GetUtcNow();
+
+    private bool IsSparseEligible()
+    {
+        if (_time.GetUtcNow() - _lastActivityUtc < _pollPolicy.IdleAfter)
+            return false;
+
+        try
+        {
+            var state = _state.Current;
+            if (state.Queue.Count > 0 || state.PendingAcks.Count > 0)
+                return false;
+
+            // A file still in In (pending or claimed) means work is in flight.
+            return !_tasks.GetTasks().Any(t => t.Status is PackageStatus.Pending or PackageStatus.Claimed);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void SetSparseMode(bool sparse)
+    {
+        if (_sparseMode == sparse)
+            return;
+
+        _sparseMode = sparse;
+        _log.Info(sparse
+            ? $"Relay: экономный режим — опрос раз в {_pollPolicy.SparseDelay.TotalSeconds:0} с."
+            : "Relay: обычный режим long-poll.");
+        RefreshStatus();
+    }
+
+    private async Task WaitSparseAsync(CancellationToken ct)
+    {
+        // Drop a stale wake symbol so it cannot shorten this pause.
+        while (_pollWake.Wait(0)) { }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linked.CancelAfter(_pollPolicy.SparseDelay);
+        var woke = false;
+        try
+        {
+            await _pollWake.WaitAsync(linked.Token).ConfigureAwait(false);
+            woke = true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // Timeout: stay sparse and poll again.
+        }
+
+        if (woke)
+        {
+            _lastActivityUtc = _time.GetUtcNow();
+            SetSparseMode(false);
+        }
     }
 
     public async Task<bool> PollOnceAsync(CancellationToken ct)
@@ -282,6 +367,7 @@ public sealed class RelayService : IDisposable
                 {
                     _state.Update(st => st.PhonePublicKey = result.PeerPublicKey);
                     gotPeer = true;
+                    TouchActivity();
                     SignalSend();
                     _ops.Add("relay.join", "Интернет-режим: телефон подключён");
                     _log.Info("Relay: телефон подключён к сессии.");
@@ -363,6 +449,8 @@ public sealed class RelayService : IDisposable
             else
                 RefreshStatus();
 
+            if (processedAny || peerChanged || result.Messages.Count > 0)
+                TouchActivity();
             return processedAny || peerChanged || result.Messages.Count > 0;
         }
         finally
@@ -442,6 +530,7 @@ public sealed class RelayService : IDisposable
                 });
                 _ops.Add("relay.task", $"Отправлено в интернет: {task.File}", ok: true);
                 _log.Info($"Relay: отправлено задание {task.File} ({data.Length} Б).");
+                TouchActivity();
                 SetStatus(RelayState.Connected, "Подключено");
                 return true;
             }
@@ -715,8 +804,22 @@ public sealed class RelayService : IDisposable
 
                 var polled = await PollOnceAsync(ct).ConfigureAwait(false);
                 errorAttempt = 0;
-                if (!polled)
-                    await Task.Delay(EmptyPollDelay, ct).ConfigureAwait(false);
+                if (polled)
+                {
+                    // Any incoming message returns us to the normal continuous long-poll.
+                    SetSparseMode(false);
+                    continue;
+                }
+
+                if (IsSparseEligible())
+                {
+                    SetSparseMode(true);
+                    await WaitSparseAsync(ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    SetSparseMode(false);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -856,7 +959,8 @@ public sealed class RelayService : IDisposable
             st.LastTransferAt,
             st.LastTransferName,
             st.LastTransferDirection,
-            st.Queue.Count);
+            st.Queue.Count,
+            _sparseMode);
 
         var changed = false;
         lock (_statusGate)
@@ -867,7 +971,8 @@ public sealed class RelayService : IDisposable
                 _status.LastTransferAt != status.LastTransferAt ||
                 !string.Equals(_status.LastTransferName, status.LastTransferName, StringComparison.Ordinal) ||
                 !string.Equals(_status.LastTransferDirection, status.LastTransferDirection, StringComparison.Ordinal) ||
-                _status.Queued != status.Queued)
+                _status.Queued != status.Queued ||
+                _status.Sparse != status.Sparse)
             {
                 _status = status;
                 changed = true;
@@ -894,7 +999,8 @@ public sealed class RelayService : IDisposable
             st.LastTransferAt,
             st.LastTransferName,
             st.LastTransferDirection,
-            st.Queue.Count);
+            st.Queue.Count,
+            _sparseMode);
     }
 
     private static bool IsUsable(RelaySession? session, out RelaySession? usable)
@@ -956,6 +1062,7 @@ public sealed class RelayService : IDisposable
         _pollGate.Dispose();
         _sendGate.Dispose();
         _sendSignal.Dispose();
+        _pollWake.Dispose();
         _ownedFactory?.Dispose();
     }
 }

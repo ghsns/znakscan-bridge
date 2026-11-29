@@ -16,6 +16,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly ManualResetEvent _stopEvent = new(false);
     private Thread? _showThread;
     private System.Windows.Forms.Timer? _autoExitTimer;
+    private System.Windows.Forms.Timer? _screenshotTimer;
 
     private MainForm? _main;
     private JournalForm? _journal;
@@ -77,6 +78,47 @@ internal sealed class TrayAppContext : ApplicationContext
         ShowStartupNotifications();
         AnnounceUpdateIfReady();
         StartAutoExitTimer();
+        ShowMenuForScreenshot();
+    }
+
+    /// <summary>
+    /// ZNAKSCAN_UI_TRAY_MENU=&lt;png path&gt; (or "1" for %TEMP%\znakscan-tray-menu.png)
+    /// renders the tray menu into a PNG for docs/UI tests.
+    /// </summary>
+    private void ShowMenuForScreenshot()
+    {
+        var raw = Environment.GetEnvironmentVariable("ZNAKSCAN_UI_TRAY_MENU");
+        if (string.IsNullOrWhiteSpace(raw))
+            return;
+        var path = string.Equals(raw, "1", StringComparison.Ordinal)
+            ? Path.Combine(Path.GetTempPath(), "znakscan-tray-menu.png")
+            : raw;
+
+        var timer = new System.Windows.Forms.Timer { Interval = 1200 };
+        _screenshotTimer = timer;
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            timer.Dispose();
+            _screenshotTimer = null;
+            try
+            {
+                _menu.AutoClose = false;
+                _menu.Show(new Point(320, 240));
+                _menu.Refresh();
+                UiScreenshot.SaveControl(_menu, path);
+                _app.Log.Info($"Tray: screenshot menu saved to {path}, items={_menu.Items.Count}.");
+            }
+            catch (Exception ex)
+            {
+                _app.Log.Error("Tray: не удалось сохранить меню для скриншота", ex);
+            }
+            finally
+            {
+                try { _menu.Close(); } catch { /* screenshot hook */ }
+            }
+        };
+        timer.Start();
     }
 
     /// <summary>--run-seconds in GUI mode: exit through the normal path (applies a pending update).</summary>
@@ -120,6 +162,10 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void ShowStartupNotifications()
     {
+        if (string.Equals(Environment.GetEnvironmentVariable("ZNAKSCAN_UI_TRAY_MENU"), "1",
+                StringComparison.Ordinal))
+            return;
+
         var cfg = _app.Config.Current;
 
         if (!_app.Server.IsRunning)
@@ -408,112 +454,19 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             RelayState.Disabled => "Интернет-режим: выключен",
             RelayState.Starting => "Интернет-режим: подключение…",
-            RelayState.WaitingPhone => "Интернет-режим: подключён, ждёт телефон",
-            RelayState.Connected => "Интернет-режим: подключён",
+            RelayState.WaitingPhone => relay.Sparse
+                ? "Интернет-режим: ждёт (экономный режим)"
+                : "Интернет-режим: подключён, ждёт телефон",
+            RelayState.Connected => relay.Sparse
+                ? "Интернет-режим: подключён (экономный режим)"
+                : "Интернет-режим: подключён",
             RelayState.Expired => "Интернет-режим: сессия истекла",
             _ => "Интернет-режим: нет связи",
         };
         _menu.Items.Add(new ToolStripMenuItem { Text = relayText, Enabled = false });
-        if (relay.LastTransferAt is { } at)
-        {
-            var direction = relay.LastTransferDirection == "receive" ? "получено" : "отправлено";
-            _menu.Items.Add(new ToolStripMenuItem
-            {
-                Text = $"Последняя передача: {direction} · {relay.LastTransferName} · {at.ToLocalTime():dd.MM HH:mm}",
-                Enabled = false,
-            });
-        }
-
-        var update = _app.Updates.State;
-        if (update.Status is UpdateStatus.Ready or UpdateStatus.Available or UpdateStatus.Downloading)
-        {
-            _menu.Items.Add(new ToolStripMenuItem
-            {
-                Text = update.Status == UpdateStatus.Ready
-                    ? $"Доступно обновление {update.Version} — установится при закрытии"
-                    : $"Обновление {update.Version}: идёт загрузка…",
-                Enabled = false,
-            });
-        }
         _menu.Items.Add(new ToolStripMenuItem("Проверить обновления", null, (_, _) => CheckUpdates()));
-
-        var claimedTasks = tasks
-            .Where(t => t.Status == PackageStatus.Claimed && !t.ResultReceived)
-            .OrderBy(t => t.File, StringComparer.OrdinalIgnoreCase)
-            .Take(20)
-            .ToArray();
-        if (claimedTasks.Length > 0)
-        {
-            var releaseMenu = new ToolStripMenuItem("Освободить занятые");
-            foreach (var task in claimedTasks)
-            {
-                var item = new ToolStripMenuItem($"{task.File} — {UiText.DisplayClaimer(task)}")
-                {
-                    Tag = task.Id,
-                };
-                item.Click += (s, _) =>
-                {
-                    if (((ToolStripMenuItem)s!).Tag is string taskId)
-                        ReleaseTaskFromTray(taskId);
-                };
-                releaseMenu.DropDownItems.Add(item);
-            }
-            _menu.Items.Add(releaseMenu);
-        }
-
-        _menu.Items.Add(new ToolStripSeparator());
-
-        var open = new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain());
-        _menu.Items.Add(open);
-
-        var qr = new ToolStripMenuItem("Показать QR", null, (_, _) => ShowQr());
-        _menu.Items.Add(qr);
-
-        var folders = new ToolStripMenuItem("Открыть папки");
-        folders.DropDownItems.Add(new ToolStripMenuItem("In — входящие", null, (_, _) => OpenFolder(cfg.InDir)));
-        folders.DropDownItems.Add(new ToolStripMenuItem("Out — результаты", null, (_, _) => OpenFolder(cfg.OutDir)));
-        folders.DropDownItems.Add(new ToolStripMenuItem("Processed — обработанные", null, (_, _) => OpenFolder(cfg.ProcessedDir)));
-        folders.DropDownItems.Add(new ToolStripSeparator());
-        folders.DropDownItems.Add(new ToolStripMenuItem("Все папки", null, (_, _) =>
-        {
-            OpenFolder(cfg.InDir);
-            OpenFolder(cfg.OutDir);
-            OpenFolder(cfg.ProcessedDir);
-        }));
-        _menu.Items.Add(folders);
-
-        var change = new ToolStripMenuItem("Сменить папку");
-        change.DropDownItems.Add(new ToolStripMenuItem("In…", null, (_, _) => ChangeFolder("In")));
-        change.DropDownItems.Add(new ToolStripMenuItem("Out…", null, (_, _) => ChangeFolder("Out")));
-        change.DropDownItems.Add(new ToolStripMenuItem("Processed…", null, (_, _) => ChangeFolder("Processed")));
-        _menu.Items.Add(change);
-
-        var autostart = new ToolStripMenuItem("Автозапуск Windows")
-        {
-            Checked = cfg.Autostart,
-            CheckOnClick = false,
-        };
-        autostart.Click += (_, _) => ToggleAutostart();
-        _menu.Items.Add(autostart);
-
-        var showOnStart = new ToolStripMenuItem("Показывать окно при запуске")
-        {
-            Checked = cfg.ShowWindowOnStart,
-            CheckOnClick = false,
-        };
-        showOnStart.Click += (_, _) => ToggleShowOnStart();
-        _menu.Items.Add(showOnStart);
-
-        if (!_app.Server.LanMode)
-        {
-            _menu.Items.Add(new ToolStripMenuItem("Разрешить доступ по локальной сети…", null, (_, _) =>
-            {
-                ShowMain();
-                _main?.BeginInvoke(new Action(() => _main?.FocusNetworkButton()));
-            }));
-        }
-
-        _menu.Items.Add(new ToolStripMenuItem("Журнал", null, (_, _) => ShowJournal()));
+        _menu.Items.Add(new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain()));
+        _menu.Items.Add(new ToolStripMenuItem("Показать QR", null, (_, _) => ShowQr()));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Выход", null, (_, _) => ExitApp()));
     }
@@ -636,6 +589,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _main = new MainForm(_app);
             _main.HiddenToTray += OnMainHiddenToTray;
+            _main.ExitRequested += OnMainExitRequested;
             _main.FormClosed += (_, _) => _main = null;
         }
 
@@ -672,13 +626,31 @@ internal sealed class TrayAppContext : ApplicationContext
         catch { /* ignore */ }
     }
 
-    private void ExitApp()
+    private void OnMainExitRequested() => ExitApp(confirmUnfinished: false);
+
+    private void ExitApp() => ExitApp(confirmUnfinished: true);
+
+    private void ExitApp(bool confirmUnfinished)
     {
         if (_exiting)
             return;
+
+        if (confirmUnfinished && _app.HasUnfinishedWork())
+        {
+            using var dialog = new CloseChoiceForm();
+            if (_main is { IsDisposed: false, Visible: true })
+                dialog.ShowDialog(_main);
+            else
+                dialog.ShowDialog();
+
+            // "Свернуть и продолжить" and "Отмена" both keep the app running.
+            if (dialog.Choice != CloseChoice.Exit)
+                return;
+        }
+
         _exiting = true;
 
-        _app.Log.Info("Выход из приложения: меню трея.");
+        _app.Log.Info("Выход из приложения.");
         try { _stopEvent.Set(); } catch { /* ignore */ }
         try { if (_journal is { IsDisposed: false }) _journal.Close(); } catch { /* ignore */ }
         try { _main?.CloseForExit(); } catch { /* ignore */ }

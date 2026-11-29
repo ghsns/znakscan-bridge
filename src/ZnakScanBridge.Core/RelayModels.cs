@@ -143,8 +143,19 @@ public sealed record RelayStatus(
     DateTimeOffset? LastTransferAt,
     string? LastTransferName,
     string? LastTransferDirection,
-    int Queued)
+    int Queued,
+    bool Sparse = false)
 {
     public bool Enabled => State != RelayState.Disabled;
     public bool IsConnected => State == RelayState.Connected;
+}
+
+/// <summary>
+/// Long-poll cadence. Currently (with no messages and no files in In) the poller
+/// falls back to one request per <see cref="SparseDelay"/> to save relay quota.
+/// </summary>
+public sealed record RelayPollPolicy(TimeSpan IdleAfter, TimeSpan SparseDelay)
+{
+    public static RelayPollPolicy Default { get; } =
+        new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60));
 }

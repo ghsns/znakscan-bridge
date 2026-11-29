@@ -53,19 +53,32 @@ internal sealed class AppBootstrap : IDisposable
             Config.StatePath,
             new TaskStoreOptions { StableAge = TimeSpan.FromMilliseconds(800) },
             log: Log);
+        Transfers = new TransferActivity();
         Server = new BridgeServer(
             Config,
             Tasks,
             Log,
             Operations,
-            new BridgeServerOptions { Version = AppInfo.Version });
-        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath);
+            new BridgeServerOptions { Version = AppInfo.Version },
+            Transfers);
+        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
+        Updates = new UpdateService(new UpdateServiceOptions
+        {
+            CurrentVersion = AppInfo.Version,
+            TargetExePath = Environment.ProcessPath,
+            DownloadDirectory = ResolveUpdateDirectory(),
+            ManifestUrl = ResolveManifestUrl(),
+            Enabled = UpdateChecksEnabled(),
+            Log = Log,
+            Activity = Transfers,
+        });
         _watcher = new InboxWatcher(cfg.InDir);
 
         Config.Changed += OnConfigChanged;
         Server.StateChanged += () => ServerStateChanged?.Invoke();
         Tasks.Changed += change => PackagesChanged?.Invoke(change);
         Relay.StatusChanged += () => RelayStatusChanged?.Invoke();
+        Updates.StateChanged += () => UpdateStateChanged?.Invoke();
         _lastFolders = (cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
     }
 
@@ -75,12 +88,15 @@ internal sealed class AppBootstrap : IDisposable
     public TaskStore Tasks { get; }
     public BridgeServer Server { get; }
     public RelayService Relay { get; }
+    public UpdateService Updates { get; }
+    public TransferActivity Transfers { get; }
     public bool FirstRun => Config.CreatedNew;
 
     public event Action<PackageChange>? PackagesChanged;
     public event Action? ConfigChanged;
     public event Action? ServerStateChanged;
     public event Action? RelayStatusChanged;
+    public event Action? UpdateStateChanged;
 
     public void Start()
     {
@@ -96,6 +112,7 @@ internal sealed class AppBootstrap : IDisposable
 
         Server.Start();
         Relay.Start();
+        Updates.Start();
         _rescanTimer = new System.Threading.Timer(_ => SafeRefresh(), null, 1200, 1200);
 
         Log.Info(Server.IsRunning
@@ -207,6 +224,36 @@ internal sealed class AppBootstrap : IDisposable
         return Path.GetFullPath(expanded);
     }
 
+    /// <summary>
+    /// %LOCALAPPDATA%\ZnakScanBridge\update; ZNAKSCAN_UPDATE_DIR overrides it for
+    /// support cases and UI tests.
+    /// </summary>
+    private static string ResolveUpdateDirectory()
+    {
+        var custom = Environment.GetEnvironmentVariable("ZNAKSCAN_UPDATE_DIR");
+        return string.IsNullOrWhiteSpace(custom)
+            ? UpdateDefaults.DefaultDownloadDirectory
+            : Path.GetFullPath(Environment.ExpandEnvironmentVariables(custom.Trim().Trim('"')));
+    }
+
+    /// <summary>
+    /// Automated checks can be switched off with ZNAKSCAN_NO_UPDATE_CHECK=1 for
+    /// closed networks that must stay fully offline.
+    /// </summary>
+    private static bool UpdateChecksEnabled()
+    {
+        var value = Environment.GetEnvironmentVariable("ZNAKSCAN_NO_UPDATE_CHECK");
+        return !(string.Equals(value, "1", StringComparison.Ordinal) ||
+                 string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>ZNAKSCAN_UPDATE_MANIFEST points the check at a local mirror (support/testing).</summary>
+    private static string ResolveManifestUrl()
+    {
+        var custom = Environment.GetEnvironmentVariable("ZNAKSCAN_UPDATE_MANIFEST");
+        return string.IsNullOrWhiteSpace(custom) ? UpdateDefaults.ManifestUrl : custom.Trim().Trim('"');
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -218,6 +265,7 @@ internal sealed class AppBootstrap : IDisposable
 
         _rescanTimer?.Dispose();
         _rescanTimer = null;
+        try { Updates.Dispose(); } catch { /* ignore */ }
         try { _watcher.Dispose(); } catch { /* ignore */ }
         try { Relay.Dispose(); } catch { /* ignore */ }
         try { Server.Dispose(); } catch { /* ignore */ }

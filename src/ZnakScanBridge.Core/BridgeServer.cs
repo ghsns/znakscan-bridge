@@ -26,6 +26,7 @@ public sealed class BridgeServer : IDisposable
     private readonly OperationLog _ops;
     private readonly BridgeServerOptions _options;
     private readonly AuthThrottle _auth;
+    private readonly TransferActivity _activity;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _shutdown;
@@ -39,13 +40,15 @@ public sealed class BridgeServer : IDisposable
         TaskStore tasks,
         BridgeLog log,
         OperationLog ops,
-        BridgeServerOptions? options = null)
+        BridgeServerOptions? options = null,
+        TransferActivity? activity = null)
     {
         _config = config;
         _tasks = tasks;
         _log = log;
         _ops = ops;
         _options = options ?? new BridgeServerOptions();
+        _activity = activity ?? TransferActivity.Shared;
         _auth = new AuthThrottle(
             _options.AuthFailureLimit,
             _options.AuthFailureWindow,
@@ -294,6 +297,7 @@ public sealed class BridgeServer : IDisposable
             if (path == "/task/file")
             {
                 if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                using var download = _activity.Track("task-download");
                 await HandleTaskDownloadAsync(context, ip).ConfigureAwait(false);
                 return;
             }
@@ -301,6 +305,7 @@ public sealed class BridgeServer : IDisposable
             if (path == "/result")
             {
                 if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                using var result = _activity.Track("result-upload");
                 await HandleResultAsync(context, ip).ConfigureAwait(false);
                 return;
             }
@@ -308,6 +313,7 @@ public sealed class BridgeServer : IDisposable
             if (path == "/upload")
             {
                 if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                using var upload = _activity.Track("file-upload");
                 await HandleUploadAsync(context, ip).ConfigureAwait(false);
                 return;
             }

@@ -19,7 +19,7 @@ try {
 } catch { }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Exe = (Resolve-Path $Exe).Path
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $root = Join-Path $repo ".tmp\integration-$stamp"
 $proc = $null
 $checks = New-Object System.Collections.Generic.List[object]
@@ -164,15 +164,37 @@ try {
     $downloaded = [System.IO.File]::ReadAllText((Join-Path $root 'download.csv'), [System.Text.Encoding]::UTF8)
     Add-Check 'GET /task/file' ($code -eq 200 -and $downloaded -eq $taskContent) "HTTP $code, $(($downloaded).Length) символов"
 
+    $encodedName = '%D0%9F%D1%80%D0%B8%D1%91%D0%BC%D0%BA%D0%B0+%D0%98%D0%B2%D0%B0%D0%BD'
     $code = Invoke-Curl -Method 'POST' -Path "$base/tasks/$taskId/claim" -OutFile (Join-Path $root 'claim-a.json') `
-        -Token $token -Extra @('-H','X-Device-Id: phone-A','-H','Content-Length: 0')
+        -Token $token -Extra @('-H','X-Device-Id: phone-A',"-H","X-Device-Name: $encodedName",'-H','Content-Length: 0')
     $claimA = Read-Json (Join-Path $root 'claim-a.json')
     Add-Check 'Claim телефона A' ($code -eq 200 -and $claimA.status -eq 'claimed') "HTTP $code, TTL=$($claimA.ttl_seconds)s"
+    Add-Check 'X-Device-Name сохранён (URL-decoded UTF-8)' ($claimA.claimed_by_name -eq 'Приёмка Иван' -and $claimA.claimed_by -eq 'phone-A') $claimA.claimed_by_name
+    Add-Check 'Claim отдаёт claimed_at/claim_expires_at' ($null -ne $claimA.claimed_at -and $null -ne $claimA.claim_expires_at) ''
 
     $code = Invoke-Curl -Method 'POST' -Path "$base/tasks/$taskId/claim" -OutFile (Join-Path $root 'claim-b.json') `
         -Token $token -Extra @('-H','X-Device-Id: phone-B','-H','Content-Length: 0')
     $claimB = Read-Json (Join-Path $root 'claim-b.json')
     Add-Check 'Второй телефон не может взять задание' ($code -eq 409 -and $claimB.error -eq 'already_claimed') "HTTP $code"
+    Add-Check '409 содержит имя владельца' ($claimB.claim.device_name -eq 'Приёмка Иван') $claimB.claim.device_name
+
+    $code = Invoke-Curl -Method 'POST' -Path "$base/tasks/$taskId/release" -OutFile (Join-Path $root 'release.json') -Token $token -Extra @('-H','Content-Length: 0')
+    $release = Read-Json (Join-Path $root 'release.json')
+    Add-Check 'POST /tasks/{id}/release снимает захват' ($code -eq 200 -and -not $release.already -and $release.status -eq 'pending') "HTTP $code, released_from=$($release.released_from)"
+    Add-Check 'release возвращает пакет в pending' ($release.task.status -eq 'pending' -and $null -eq $release.task.claimed_by_name) ''
+
+    $null = Invoke-Curl -Path "$base/tasks" -OutFile $tasksFile -Token $token
+    $tasksAfterRelease = Read-Json $tasksFile
+    Add-Check 'Пакет снова виден в /tasks как pending' (@($tasksAfterRelease.tasks | Where-Object { $_.id -eq $taskId -and $_.status -eq 'pending' }).Count -eq 1) "count=$($tasksAfterRelease.count)"
+
+    $code = Invoke-Curl -Method 'POST' -Path "$base/tasks/$taskId/release" -OutFile (Join-Path $root 'release2.json') -Token $token -Extra @('-H','Content-Length: 0')
+    $release2 = Read-Json (Join-Path $root 'release2.json')
+    Add-Check 'Повторный release идемпотентен' ($code -eq 200 -and $release2.already -and $release2.status -eq 'pending') "HTTP $code"
+
+    $code = Invoke-Curl -Method 'POST' -Path "$base/tasks/$taskId/claim" -OutFile (Join-Path $root 'claim-b2.json') `
+        -Token $token -Extra @('-H','X-Device-Id: phone-B','-H','Content-Length: 0')
+    $claimB2 = Read-Json (Join-Path $root 'claim-b2.json')
+    Add-Check 'После release пакет берёт другой телефон' ($code -eq 200 -and $claimB2.status -eq 'claimed' -and $claimB2.claimed_by -eq 'phone-B') "HTTP $code"
 
     $resultPath = Join-Path $root 'result.csv'
     [System.IO.File]::WriteAllText($resultPath, "code,result`r`nSECRET-CODE-42,ok`r`n", (New-Object System.Text.UTF8Encoding($false)))

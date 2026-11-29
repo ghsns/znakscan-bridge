@@ -71,18 +71,34 @@ internal static class Program
             return 0;
         }
 
-        ApplicationConfiguration.Initialize();
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.SetDefaultFont(SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont);
+
+        LogLifecycle("RunGui: enter");
+        Application.ApplicationExit += (_, _) => LogLifecycle("ApplicationExit: message loop ended");
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => LogLifecycle("ProcessExit: process is exiting");
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            LogLifecycle("UnobservedTaskException", e.Exception);
+            e.SetObserved();
+        };
 
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) =>
         {
+            LogLifecycle("ThreadException", e.Exception);
             TryLogCrash(e.Exception);
             MessageBox.Show("Непредвиденная ошибка:\n\n" + e.Exception.Message +
                             "\n\nПодробности записаны в журнал.",
                 "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            LogLifecycle("UnhandledException (terminating=" + e.IsTerminating + ")", e.ExceptionObject as Exception);
             TryLogCrash(e.ExceptionObject as Exception);
+        };
 
         try
         {
@@ -90,15 +106,52 @@ internal static class Program
             using var app = new AppBootstrap(cli);
             using var tray = new TrayAppContext(app, cli, showEvent);
             Application.Run(tray);
+            LogLifecycle("Application.Run returned normally");
             return 0;
         }
         catch (Exception ex)
         {
+            LogLifecycle("RunGui: fatal", ex);
             TryLogCrash(ex);
             MessageBox.Show("Не удалось запустить ZnakScan Bridge:\n\n" + ex.Message,
                 "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
+    }
+
+    private static readonly object LifecycleGate = new();
+
+    private static void LogLifecycle(string message, Exception? ex = null)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "ZnakScanBridge",
+                "logs");
+            Directory.CreateDirectory(dir);
+            var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} LIFECYCLE pid={Environment.ProcessId} " +
+                       $"thread={Environment.CurrentManagedThreadId} {message}";
+            if (ex is not null)
+                line += $" | {ex.GetType().Name}: {ex.Message}\n{ex}";
+            lock (LifecycleGate)
+            {
+                for (var attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        File.AppendAllText(Path.Combine(dir, $"bridge-{DateTime.Now:yyyyMMdd}.log"),
+                            line + Environment.NewLine, System.Text.Encoding.UTF8);
+                        return;
+                    }
+                    catch (IOException) when (attempt < 2)
+                    {
+                        Thread.Sleep(20);
+                    }
+                }
+            }
+        }
+        catch { /* diagnostics must never crash the app */ }
     }
 
     private static void TryLogCrash(Exception? ex)
@@ -114,6 +167,7 @@ internal static class Program
             Directory.CreateDirectory(dir);
             File.AppendAllText(Path.Combine(dir, $"crash-{DateTime.Now:yyyyMMdd}.log"),
                 $"{DateTime.Now:O} {ex}\n\n");
+            LogLifecycle("Crash recorded", ex);
         }
         catch { /* ignore */ }
     }

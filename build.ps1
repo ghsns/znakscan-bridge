@@ -23,6 +23,8 @@ function Resolve-Dotnet8 {
     $candidates = @()
     if ($env:DOTNET8_ROOT) { $candidates += (Join-Path $env:DOTNET8_ROOT 'dotnet.exe') }
     if ($env:DOTNET_ROOT) { $candidates += (Join-Path $env:DOTNET_ROOT 'dotnet.exe') }
+    $candidates += (Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe')
+    $candidates += 'D:\dotnet8\dotnet.exe'
     $candidates += (Join-Path $bridge '..\.tools\dotnet8\dotnet.exe')
     $candidates += 'C:\Program Files\dotnet\dotnet.exe'
 

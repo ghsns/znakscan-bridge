@@ -226,6 +226,68 @@ public sealed class BridgeServerTests : IDisposable
     }
 
     [Fact]
+    public async Task Claim_StoresDeviceName_AndReleaseFreesPackage()
+    {
+        WriteTask("taskName.csv", "a,b\r\n");
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+
+        const string encodedName = "%D0%9F%D1%80%D0%B8%D1%91%D0%BC%D0%BA%D0%B0+%D0%98%D0%B2%D0%B0%D0%BD";
+        using var claimRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
+        claimRequest.Headers.Add("X-Device-Id", "phone-A");
+        claimRequest.Headers.TryAddWithoutValidation("X-Device-Name", encodedName);
+
+        var claimResponse = await _client.SendAsync(claimRequest);
+        Assert.Equal(HttpStatusCode.OK, claimResponse.StatusCode);
+        using var claimDoc = await JsonAsync(claimResponse);
+        Assert.Equal("Приёмка Иван", claimDoc.RootElement.GetProperty("claimed_by_name").GetString());
+        Assert.Equal("Приёмка Иван",
+            claimDoc.RootElement.GetProperty("task").GetProperty("claimed_by_name").GetString());
+        Assert.NotEqual(JsonValueKind.Null, claimDoc.RootElement.GetProperty("claimed_at").ValueKind);
+        Assert.NotEqual(JsonValueKind.Null, claimDoc.RootElement.GetProperty("claim_expires_at").ValueKind);
+
+        var listResponse = await _client.GetAsync("tasks");
+        using var listDoc = await JsonAsync(listResponse);
+        var listed = Assert.Single(listDoc.RootElement.GetProperty("tasks").EnumerateArray());
+        Assert.Equal("Приёмка Иван", listed.GetProperty("claimed_by_name").GetString());
+        Assert.Equal("phone-A", listed.GetProperty("claimed_by").GetString());
+
+        var releaseResponse = await _client.PostAsync($"tasks/{id}/release", null);
+        Assert.Equal(HttpStatusCode.OK, releaseResponse.StatusCode);
+        using var releaseDoc = await JsonAsync(releaseResponse);
+        Assert.False(releaseDoc.RootElement.GetProperty("already").GetBoolean());
+        Assert.Equal("pending", releaseDoc.RootElement.GetProperty("status").GetString());
+        Assert.Equal("Приёмка Иван / phone-A", releaseDoc.RootElement.GetProperty("released_from").GetString());
+        Assert.Equal("pending", releaseDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
+        Assert.False(releaseDoc.RootElement.GetProperty("task").TryGetProperty("claimed_by", out var releasedBy) &&
+                     releasedBy.ValueKind != JsonValueKind.Null);
+
+        var releaseAgain = await _client.PostAsync($"tasks/{id}/release", null);
+        Assert.Equal(HttpStatusCode.OK, releaseAgain.StatusCode);
+        using var releaseAgainDoc = await JsonAsync(releaseAgain);
+        Assert.True(releaseAgainDoc.RootElement.GetProperty("already").GetBoolean());
+
+        using var claimBRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
+        claimBRequest.Headers.Add("X-Device-Id", "phone-B");
+        var claimBResponse = await _client.SendAsync(claimBRequest);
+        Assert.Equal(HttpStatusCode.OK, claimBResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task Release_AfterResult_Returns409()
+    {
+        WriteTask("taskReleaseResult.csv");
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+        _tasks.Claim(id, "phone-A", "Приёмка Иван");
+        _tasks.SaveResult(id, null, Encoding.UTF8.GetBytes("a,b\r\n"), "r.csv", "text/csv", "phone-A");
+
+        var response = await _client.PostAsync($"tasks/{id}/release", null);
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("result_received", doc.RootElement.GetProperty("error").GetString());
+    }
+
+    [Fact]
     public async Task LongPoll_ReturnsWhenNewTaskAppears()
     {
         var longPoll = _client.GetAsync("tasks?wait=5");

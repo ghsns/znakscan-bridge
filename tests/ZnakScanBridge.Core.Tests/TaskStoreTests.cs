@@ -117,7 +117,100 @@ public sealed class TaskStoreTests
         var pending = Assert.Single(f.Store.GetTasks(PackageStatus.Pending));
         Assert.Equal(id, pending.Id);
         Assert.Null(pending.ClaimedBy);
+        Assert.Null(pending.ClaimedByName);
         Assert.Equal(ClaimStatus.Ok, f.Store.Claim(id, "phone-B").Status);
+    }
+
+    [Fact]
+    public void Claim_StoresDeviceName()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task001.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+
+        var claim = f.Store.Claim(id, "phone-A", "Приёмка Иван");
+
+        Assert.Equal(ClaimStatus.Ok, claim.Status);
+        Assert.Equal("Приёмка Иван", claim.Task!.ClaimedByName);
+        Assert.Equal("Приёмка Иван", f.Store.GetTaskView(id)!.ClaimedByName);
+
+        // Renewal without a name keeps the previously stored name.
+        var renew = f.Store.Claim(id, "phone-A");
+        Assert.Equal("Приёмка Иван", renew.Task!.ClaimedByName);
+
+        // Another device after expiry must not inherit the name.
+        f.Clock.Advance(TimeSpan.FromMinutes(11));
+        var pending = Assert.Single(f.Store.GetTasks(PackageStatus.Pending));
+        Assert.Null(pending.ClaimedByName);
+        Assert.Equal(ClaimStatus.Ok, f.Store.Claim(id, "phone-B").Status);
+        Assert.Null(f.Store.GetTaskView(id)!.ClaimedByName);
+    }
+
+    [Fact]
+    public void Release_RemovesClaim_AndAllowsAnotherDevice()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task001.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+        f.Store.Claim(id, "phone-A", "Приёмка Иван");
+
+        var release = f.Store.Release(id);
+
+        Assert.Equal(ReleaseStatus.Ok, release.Status);
+        Assert.Equal("Приёмка Иван / phone-A", release.PreviousClaim);
+        Assert.Equal(PackageStatus.Pending, release.Task!.Status);
+        Assert.Null(release.Task.ClaimedBy);
+        Assert.Null(release.Task.ClaimedByName);
+        Assert.Null(release.Task.ClaimExpiresAt);
+
+        var pending = Assert.Single(f.Store.GetTasks(PackageStatus.Pending));
+        Assert.Equal(id, pending.Id);
+        Assert.Equal(ClaimStatus.Ok, f.Store.Claim(id, "phone-B").Status);
+    }
+
+    [Fact]
+    public void Release_IsIdempotent()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task001.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+        f.Store.Claim(id, "phone-A");
+
+        Assert.Equal(ReleaseStatus.Ok, f.Store.Release(id).Status);
+        var again = f.Store.Release(id);
+
+        Assert.Equal(ReleaseStatus.AlreadyPending, again.Status);
+        Assert.Equal(PackageStatus.Pending, again.Task!.Status);
+    }
+
+    [Fact]
+    public void Release_AfterResult_IsRejected()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task001.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+        f.Store.Claim(id, "phone-A", "Приёмка Иван");
+        f.Store.SaveResult(id, null, Encoding.UTF8.GetBytes("a,b\r\n"), "r.csv", "text/csv", "phone-A");
+
+        var release = f.Store.Release(id);
+
+        Assert.Equal(ReleaseStatus.ResultReceived, release.Status);
+        Assert.Equal(PackageStatus.Claimed, f.Store.GetTaskView(id)!.Status);
+        Assert.True(f.Store.GetTaskView(id)!.ResultReceived);
+        Assert.Equal(AckStatus.Ok, f.Store.Ack(id).Status);
+    }
+
+    [Fact]
+    public void Release_AfterTtlExpiry_IsAlreadyPending()
+    {
+        using var f = new Fixture(TimeSpan.FromMinutes(10));
+        f.WriteTask("task001.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+        f.Store.Claim(id, "phone-A");
+
+        f.Clock.Advance(TimeSpan.FromMinutes(11));
+
+        Assert.Equal(ReleaseStatus.AlreadyPending, f.Store.Release(id).Status);
     }
 
     [Fact]

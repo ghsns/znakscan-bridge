@@ -132,6 +132,7 @@ public sealed class BridgeServer : IDisposable
             _acceptTask = null;
         }
 
+        _log.Info("HTTP-сервер остановлен (перепривязка/выход).");
         try { accept?.Wait(TimeSpan.FromSeconds(2)); } catch { /* ignore */ }
         _shutdown?.Dispose();
         _shutdown = null;
@@ -337,6 +338,12 @@ public sealed class BridgeServer : IDisposable
                         await HandleAckAsync(context, ip, id).ConfigureAwait(false);
                         return;
                     }
+                    if (action == "release")
+                    {
+                        if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                        await HandleReleaseAsync(context, ip, id).ConfigureAwait(false);
+                        return;
+                    }
                     if (action == "status")
                     {
                         if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
@@ -413,7 +420,7 @@ public sealed class BridgeServer : IDisposable
             (WantsJson(context) ? "Android" : GuessDeviceName(userAgent)));
         var platform = CleanDeviceName(context.Request.QueryString["platform"] ?? GuessPlatform(userAgent), 24);
         _config.AddPair(device, ip, userAgent, platform);
-        _ops.Add("pair", $"{device} сопряжено", ip);
+        _ops.Add("pair", $"{device} сопряжено", ip, true, device);
         _log.Info($"Сопряжено устройство «{device}» ({ip}).");
 
         if (WantsJson(context))
@@ -489,7 +496,7 @@ public sealed class BridgeServer : IDisposable
         var name = CleanDeviceName(device ?? GuessDeviceName(context.Request.UserAgent));
         var plat = CleanDeviceName(platform ?? GuessPlatform(context.Request.UserAgent), 24);
         _config.AddPair(name, ip, context.Request.UserAgent, plat);
-        _ops.Add("pair", $"{name} сопряжено", ip);
+        _ops.Add("pair", $"{name} сопряжено", ip, true, name);
         _log.Info($"Сопряжено устройство «{name}» ({ip}).");
 
         await WriteJsonAsync(context, 200, new
@@ -638,6 +645,7 @@ public sealed class BridgeServer : IDisposable
     private async Task HandleClaimAsync(HttpListenerContext context, string ip, string id)
     {
         var device = context.Request.Headers["X-Device-Id"];
+        var deviceName = DecodeHeaderValue(context.Request.Headers["X-Device-Name"]);
         if (context.Request.ContentLength64 > 0)
         {
             var body = await MultipartFormParser.ReadBodyAsync(
@@ -649,11 +657,23 @@ public sealed class BridgeServer : IDisposable
                 try
                 {
                     using var doc = JsonDocument.Parse(TrimBom(body));
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                        doc.RootElement.TryGetProperty("device", out var d) &&
-                        d.ValueKind == JsonValueKind.String)
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
-                        device = d.GetString();
+                        if (doc.RootElement.TryGetProperty("device", out var d) &&
+                            d.ValueKind == JsonValueKind.String)
+                        {
+                            device = d.GetString();
+                        }
+                        if (doc.RootElement.TryGetProperty("device_name", out var dn) &&
+                            dn.ValueKind == JsonValueKind.String)
+                        {
+                            deviceName = dn.GetString();
+                        }
+                        else if (doc.RootElement.TryGetProperty("name", out var n) &&
+                                 n.ValueKind == JsonValueKind.String)
+                        {
+                            deviceName = n.GetString();
+                        }
                     }
                 }
                 catch (JsonException)
@@ -665,19 +685,24 @@ public sealed class BridgeServer : IDisposable
         }
 
         device = CleanDeviceName(device ?? ip);
-        var outcome = _tasks.Claim(id, device);
+        deviceName = CleanName(deviceName);
+        var outcome = _tasks.Claim(id, device, deviceName);
         var task = outcome.Task;
+        var who = deviceName ?? device;
 
         switch (outcome.Status)
         {
             case ClaimStatus.Ok:
-                _ops.Add("task.claim", task?.File ?? id, ip);
-                _log.Info($"Задание {task?.File ?? id} закреплено за «{device}» до {task?.ClaimExpiresAt:O}.");
+                _ops.Add("task.claim", task?.File ?? id, ip, true, who);
+                _log.Info($"Задание {task?.File ?? id} закреплено за «{who}» до {task?.ClaimExpiresAt:O}.");
                 await WriteJsonAsync(context, 200, new
                 {
                     ok = true,
                     task_id = id,
                     status = PackageStatus.Claimed,
+                    claimed_by = task?.ClaimedBy,
+                    claimed_by_name = task?.ClaimedByName,
+                    claimed_at = task?.ClaimedAt,
                     claim_expires_at = task?.ClaimExpiresAt,
                     ttl_seconds = (int)_tasks.ClaimTtl.TotalSeconds,
                     task = task is null ? null : TaskDto(task),
@@ -685,7 +710,7 @@ public sealed class BridgeServer : IDisposable
                 return;
 
             case ClaimStatus.ClaimedByOther:
-                _ops.Add("task.claim", task?.File ?? id, ip, false);
+                _ops.Add("task.claim", task?.File ?? id, ip, false, who);
                 await WriteJsonAsync(context, 409, new
                 {
                     ok = false,
@@ -694,6 +719,7 @@ public sealed class BridgeServer : IDisposable
                     claim = task is null ? null : new
                     {
                         device = task.ClaimedBy,
+                        device_name = task.ClaimedByName,
                         claimed_at = task.ClaimedAt,
                         claim_expires_at = task.ClaimExpiresAt,
                     },
@@ -772,6 +798,62 @@ public sealed class BridgeServer : IDisposable
 
             default:
                 await WriteJsonAsync(context, 500, new { ok = false, error = "ack_failed", detail = outcome.Message }).ConfigureAwait(false);
+                return;
+        }
+    }
+
+    private async Task HandleReleaseAsync(HttpListenerContext context, string ip, string id)
+    {
+        var outcome = _tasks.Release(id);
+        var task = outcome.Task;
+
+        switch (outcome.Status)
+        {
+            case ReleaseStatus.Ok:
+                _ops.Add("task.release", task?.File ?? id, ip, true, outcome.PreviousClaim ?? "—");
+                await WriteJsonAsync(context, 200, new
+                {
+                    ok = true,
+                    already = false,
+                    status = PackageStatus.Pending,
+                    task_id = id,
+                    released_from = outcome.PreviousClaim,
+                    task = task is null ? null : TaskDto(task),
+                }).ConfigureAwait(false);
+                return;
+
+            case ReleaseStatus.AlreadyPending:
+                await WriteJsonAsync(context, 200, new
+                {
+                    ok = true,
+                    already = true,
+                    status = PackageStatus.Pending,
+                    task_id = id,
+                    task = task is null ? null : TaskDto(task),
+                }).ConfigureAwait(false);
+                return;
+
+            case ReleaseStatus.ResultReceived:
+                await WriteJsonAsync(context, 409, new
+                {
+                    ok = false,
+                    error = "result_received",
+                    detail = "result already received; use /ack",
+                    task_id = id,
+                    task = task is null ? null : TaskDto(task),
+                }).ConfigureAwait(false);
+                return;
+
+            case ReleaseStatus.Done:
+                await WriteJsonAsync(context, 409, new { ok = false, error = "already_done", task_id = id }).ConfigureAwait(false);
+                return;
+
+            case ReleaseStatus.Missing:
+                await WriteJsonAsync(context, 410, new { ok = false, error = "file_missing", task_id = id }).ConfigureAwait(false);
+                return;
+
+            default:
+                await WriteJsonAsync(context, 404, new { ok = false, error = "not_found", task_id = id }).ConfigureAwait(false);
                 return;
         }
     }
@@ -864,11 +946,16 @@ public sealed class BridgeServer : IDisposable
             device = formDevice;
         device = CleanDeviceName(device ?? ip);
 
-        var outcome = _tasks.SaveResult(taskId, taskFile, upload.Data, upload.FileName, upload.ContentType, device);
+        var deviceName = DecodeHeaderValue(context.Request.Headers["X-Device-Name"]);
+        if (string.IsNullOrWhiteSpace(deviceName) && form.Fields.TryGetValue("device_name", out var formDeviceName))
+            deviceName = formDeviceName;
+        deviceName = CleanName(deviceName);
+
+        var outcome = _tasks.SaveResult(taskId, taskFile, upload.Data, upload.FileName, upload.ContentType, device, deviceName);
         switch (outcome.Status)
         {
             case ResultStatus.Ok when outcome.Saved is { } saved:
-                _ops.Add("result.save", $"{saved.Name} ({saved.Size} Б)", ip);
+                _ops.Add("result.save", $"{saved.Name} ({saved.Size} Б)", ip, true, deviceName ?? device);
                 await WriteJsonAsync(context, 200, new
                 {
                     ok = true,
@@ -945,6 +1032,7 @@ public sealed class BridgeServer : IDisposable
                 kind = o.Kind,
                 detail = o.Detail,
                 ip = o.Ip,
+                device = o.Device,
                 ok = o.Ok,
             }).ToArray(),
         }).ConfigureAwait(false);
@@ -1000,6 +1088,7 @@ public sealed class BridgeServer : IDisposable
         sha256 = v.Sha256,
         status = v.Status,
         claimed_by = v.ClaimedBy,
+        claimed_by_name = v.ClaimedByName,
         claimed_at = v.ClaimedAt,
         claim_expires_at = v.ClaimExpiresAt,
         result_received = v.ResultReceived,
@@ -1089,6 +1178,50 @@ public sealed class BridgeServer : IDisposable
         body.Length >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF
             ? body[3..]
             : body;
+
+    /// <summary>
+    /// Decodes X-Device-Name. Clients send URL-encoded UTF-8 (percent escapes); raw
+    /// UTF-8 header bytes sometimes arrive mis-decoded as Latin-1, which we repair when
+    /// the result is valid UTF-8.
+    /// </summary>
+    private static string? DecodeHeaderValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        var text = value.Trim();
+        // Android's URLEncoder uses '+' for spaces; URL-encoded header may use either.
+        text = text.Replace("+", " ", StringComparison.Ordinal);
+        try
+        {
+            if (text.Contains('%'))
+                text = Uri.UnescapeDataString(text);
+        }
+        catch { /* keep original */ }
+
+        if (text.Any(c => c is >= '\u0080' and <= '\u00FF'))
+        {
+            try
+            {
+                var repaired = Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(text));
+                if (!repaired.Contains('\uFFFD'))
+                    text = repaired;
+            }
+            catch { /* keep original */ }
+        }
+
+        return text.Trim();
+    }
+
+    private static string? CleanName(string? value, int max = 64)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        var cleaned = new string(value.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length == 0)
+            return null;
+        return cleaned.Length > max ? cleaned[..max] : cleaned;
+    }
 
     private static string CleanDeviceName(string? value, int max = 64)
     {

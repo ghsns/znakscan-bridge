@@ -10,6 +10,7 @@ public sealed class AppConfig
     public int Port { get; set; } = 8737;
     public string Token { get; set; } = "";
     public bool Autostart { get; set; }
+    public bool ShowWindowOnStart { get; set; } = true;
     public bool AllowCgnat { get; set; } = true;
     public List<PairedDevice> PairedDevices { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

@@ -3,7 +3,7 @@ using ZnakScanBridge.Core;
 
 namespace ZnakScanBridge.App;
 
-internal sealed class MainForm : Form
+internal sealed class MainForm : DpiForm
 {
     private readonly AppBootstrap _app;
     private readonly Label _statusLabel;
@@ -16,6 +16,7 @@ internal sealed class MainForm : Form
     private readonly TextBox _token;
     private readonly CheckBox _showToken;
     private readonly CheckBox _autostart;
+    private readonly CheckBox _showOnStart;
     private readonly CheckBox _deleteAfterProcess;
     private readonly NumericUpDown _port;
     private readonly TextBox _inPath;
@@ -23,16 +24,22 @@ internal sealed class MainForm : Form
     private readonly TextBox _processedPath;
     private readonly Label _paired;
     private readonly Label _counts;
+    private readonly ListView _queue;
     private readonly ListView _recent;
+    private readonly Button _releaseButton;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly ToolTip _toolTip = new();
 
     private QrForm? _qrWindow;
+    private JournalForm? _journalWindow;
     private string? _qrUrl;
     private string _recentSignature = "";
+    private string _queueSignature = "";
     private bool _updating;
     private bool _allowClose;
     private bool _networkBusy;
+
+    public event Action? HiddenToTray;
 
     public MainForm(AppBootstrap app)
     {
@@ -40,57 +47,70 @@ internal sealed class MainForm : Form
         Text = "ZnakScan Bridge";
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(920, 800);
-        MinimumSize = new Size(860, 640);
+        ClientSize = new Size(1000, 820);
+        MinimumSize = new Size(780, 540);
         BackColor = Color.FromArgb(245, 247, 251);
-        Font = new Font("Segoe UI", 9.5f);
-        AutoScroll = true;
+        Font = SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont;
+        AutoScroll = false;
 
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
-            AutoSize = true,
+            Dock = DockStyle.Fill,
             ColumnCount = 1,
             Padding = new Padding(14, 10, 14, 10),
             BackColor = Color.Transparent,
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 306));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 158));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 238));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // Header
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = new Padding(0) };
+        var header = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            Margin = new Padding(0),
+            MinimumSize = new Size(0, 52),
+        };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 360));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        var titlePanel = new Panel { Dock = DockStyle.Fill };
+        var titlePanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
         titlePanel.Controls.Add(new Label
         {
             Text = "ZnakScan Bridge",
-            Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 14f, FontStyle.Bold),
             AutoSize = true,
-            Location = new Point(0, 0),
+            Margin = new Padding(0, 0, 0, 0),
         });
         titlePanel.Controls.Add(new Label
         {
             Text = "Задания из 1С/Excel → телефон → результаты. Только локальная сеть.",
             ForeColor = Color.FromArgb(100, 116, 139),
             AutoSize = true,
-            Location = new Point(2, 29),
+            Margin = new Padding(2, 0, 0, 0),
         });
         header.Controls.Add(titlePanel, 0, 0);
 
         _statusLabel = new Label
         {
-            Dock = DockStyle.Fill,
+            AutoSize = true,
             TextAlign = ContentAlignment.MiddleRight,
-            Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 9f, FontStyle.Bold),
             ForeColor = Color.FromArgb(22, 101, 52),
             Text = "● Запуск…",
+            Margin = new Padding(8, 0, 0, 0),
         };
         header.Controls.Add(_statusLabel, 1, 0);
         root.Controls.Add(header, 0, 0);
@@ -98,7 +118,9 @@ internal sealed class MainForm : Form
         // Banner
         _banner = new Panel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = Color.FromArgb(254, 243, 199),
             Margin = new Padding(0, 4, 0, 6),
             Padding = new Padding(10, 6, 8, 6),
@@ -117,7 +139,7 @@ internal sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            MaximumSize = new Size(640, 0),
+            MaximumSize = new Size(620, 0),
             ForeColor = Color.FromArgb(120, 53, 15),
             Text = "",
         };
@@ -134,27 +156,42 @@ internal sealed class MainForm : Form
         _banner.Controls.Add(bannerLayout);
         root.Controls.Add(_banner, 0, 1);
 
+        var mainTabs = new TabControl { Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 4) };
+        var connectionPage = new TabPage("Подключение") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
+        var queuePage = new TabPage("Очередь") { Padding = new Padding(8), BackColor = Color.White };
+        var operationsPage = new TabPage("Операции") { Padding = new Padding(8), BackColor = Color.White };
+        var settingsPage = new TabPage("Настройки") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
+        mainTabs.TabPages.Add(connectionPage);
+        mainTabs.TabPages.Add(queuePage);
+        mainTabs.TabPages.Add(operationsPage);
+        mainTabs.TabPages.Add(settingsPage);
+        root.Controls.Add(mainTabs, 0, 2);
+
         // Pairing
         var pairGroup = new GroupBox
         {
             Text = "  Сопряжение телефона  ",
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0, 2, 0, 8),
             Padding = new Padding(10),
         };
         var pairLayout = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             Margin = new Padding(0),
         };
-        pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 286));
+        pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 258));
         pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         _qr = new PictureBox
         {
-            Size = new Size(262, 262),
+            Size = new Size(240, 240),
             SizeMode = PictureBoxSizeMode.Zoom,
             BackColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle,
@@ -162,35 +199,33 @@ internal sealed class MainForm : Form
         };
         pairLayout.Controls.Add(_qr, 0, 0);
 
-        var pairRight = new TableLayoutPanel
+        var pairRight = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
+            Dock = DockStyle.Top,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(600, 0),
             Margin = new Padding(4, 8, 4, 4),
         };
-        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        pairRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        pairRight.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         pairRight.Controls.Add(new Label
         {
             Text = "1. Подключите телефон к той же Wi-Fi сети, что и компьютер.\n" +
                    "2. Отсканируйте QR камерой. Ссылка запомнит токен — повторять не нужно.",
             AutoSize = true,
-            MaximumSize = new Size(560, 0),
+            MaximumSize = new Size(620, 0),
             ForeColor = Color.FromArgb(51, 65, 85),
             Margin = new Padding(0, 0, 0, 6),
-        }, 0, 0);
+        });
 
         _addresses = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Dock = DockStyle.Top,
+            Width = 600,
             Height = 28,
+            MinimumSize = new Size(300, 28),
             Margin = new Padding(0, 0, 0, 6),
         };
         _addresses.SelectedIndexChanged += (_, _) =>
@@ -198,16 +233,20 @@ internal sealed class MainForm : Form
             if (!_updating)
                 UpdateQr(force: true);
         };
-        pairRight.Controls.Add(_addresses, 0, 1);
+        pairRight.Controls.Add(_addresses);
 
         _url = new TextBox
         {
             ReadOnly = true,
-            Dock = DockStyle.Top,
-            Font = new Font("Consolas", 8.8f),
+            Width = 620,
+            Height = 30,
+            MinimumSize = new Size(300, 30),
+            BackColor = Color.White,
+            ForeColor = Color.Black,
+            Font = new Font(FontFamily.GenericMonospace, 9f),
             Margin = new Padding(0, 0, 0, 6),
         };
-        pairRight.Controls.Add(_url, 0, 2);
+        pairRight.Controls.Add(_url);
 
         var pairButtons = new FlowLayoutPanel
         {
@@ -216,13 +255,13 @@ internal sealed class MainForm : Form
             WrapContents = false,
             Margin = new Padding(0, 0, 0, 6),
         };
-        var copyUrl = new Button { Text = "Копировать ссылку", AutoSize = true, Height = 30 };
+        var copyUrl = new Button { Text = "Копировать ссылку", AutoSize = true };
         copyUrl.Click += (_, _) => CopyText(_url.Text);
-        var showQr = new Button { Text = "Показать QR крупно", AutoSize = true, Height = 30 };
+        var showQr = new Button { Text = "Показать QR крупно", AutoSize = true };
         showQr.Click += (_, _) => ShowQrWindow();
         pairButtons.Controls.Add(copyUrl);
         pairButtons.Controls.Add(showQr);
-        pairRight.Controls.Add(pairButtons, 0, 3);
+        pairRight.Controls.Add(pairButtons);
 
         _paired = new Label
         {
@@ -230,44 +269,48 @@ internal sealed class MainForm : Form
             ForeColor = Color.FromArgb(22, 101, 52),
             Margin = new Padding(0, 0, 0, 4),
         };
-        pairRight.Controls.Add(_paired, 0, 4);
+        pairRight.Controls.Add(_paired);
 
         var pairHint = new Label
         {
             AutoSize = true,
-            MaximumSize = new Size(560, 0),
+            MaximumSize = new Size(620, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
             Text = "Токен нужен только для сопряжения. Дальше телефон работает по нему в заголовке запроса; " +
                    "данные не покидают локальную сеть.",
             Margin = new Padding(0, 2, 0, 0),
         };
-        pairRight.Controls.Add(pairHint, 0, 5);
+        pairRight.Controls.Add(pairHint);
 
         pairLayout.Controls.Add(pairRight, 1, 0);
         pairGroup.Controls.Add(pairLayout);
-        root.Controls.Add(pairGroup, 0, 2);
+        connectionPage.Controls.Add(pairGroup);
 
         // Folders
         var folderGroup = new GroupBox
         {
             Text = "  Папки  ",
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0, 0, 0, 8),
             Padding = new Padding(8),
         };
         var folderLayout = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 4,
             Margin = new Padding(0),
         };
-        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
+        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
+        folderLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         for (var i = 0; i < 3; i++)
-            folderLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        folderLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            folderLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        folderLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _inPath = AddFolderRow(folderLayout, 0, "In:", "Входящие задания", () => _app.Config.Current.InDir, "In");
         _outPath = AddFolderRow(folderLayout, 1, "Out:", "Результаты", () => _app.Config.Current.OutDir, "Out");
@@ -285,7 +328,6 @@ internal sealed class MainForm : Form
         folderLayout.SetColumnSpan(_deleteAfterProcess, 3);
 
         folderGroup.Controls.Add(folderLayout);
-        root.Controls.Add(folderGroup, 0, 3);
 
         // Settings
         var settingsGroup = new GroupBox
@@ -298,7 +340,7 @@ internal sealed class MainForm : Form
         var settings = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
-            AutoSize = true,
+            AutoScroll = true,
             WrapContents = true,
             Margin = new Padding(0),
             Padding = new Padding(2),
@@ -309,12 +351,12 @@ internal sealed class MainForm : Form
         {
             Minimum = 1024,
             Maximum = 65535,
-            Width = 82,
-            Height = 28,
-            Margin = new Padding(0, 4, 4, 0),
+            Width = 120,
+            MinimumSize = new Size(110, 0),
+            Margin = new Padding(0, 4, 8, 0),
         };
         settings.Controls.Add(_port);
-        var applyPort = new Button { Text = "Применить", AutoSize = true, Height = 30, Margin = new Padding(0, 3, 14, 0) };
+        var applyPort = new Button { Text = "Применить", AutoSize = true, Margin = new Padding(0, 3, 14, 0) };
         applyPort.Click += OnApplyPort;
         settings.Controls.Add(applyPort);
 
@@ -327,12 +369,23 @@ internal sealed class MainForm : Form
         _autostart.CheckedChanged += OnAutostartChanged;
         settings.Controls.Add(_autostart);
 
+        _showOnStart = new CheckBox
+        {
+            Text = "Показывать окно при запуске",
+            AutoSize = true,
+            Margin = new Padding(0, 8, 18, 0),
+        };
+        _showOnStart.CheckedChanged += OnShowOnStartChanged;
+        settings.Controls.Add(_showOnStart);
+        settings.SetFlowBreak(_showOnStart, true);
+
         settings.Controls.Add(new Label { Text = "Токен:", AutoSize = true, Margin = new Padding(0, 8, 4, 0) });
         _token = new TextBox
         {
             UseSystemPasswordChar = true,
-            Width = 230,
-            Font = new Font("Consolas", 8.5f),
+            Width = 300,
+            MinimumSize = new Size(220, 0),
+            Font = new Font(FontFamily.GenericMonospace, 9f),
             Margin = new Padding(0, 4, 4, 0),
         };
         settings.Controls.Add(_token);
@@ -341,34 +394,109 @@ internal sealed class MainForm : Form
         _showToken.CheckedChanged += (_, _) => _token.UseSystemPasswordChar = !_showToken.Checked;
         settings.Controls.Add(_showToken);
 
-        var copyToken = new Button { Text = "Копировать", AutoSize = true, Height = 28, Margin = new Padding(0, 3, 4, 0) };
+        var copyToken = new Button { Text = "Копировать", AutoSize = true, Margin = new Padding(0, 3, 4, 0) };
         copyToken.Click += (_, _) => CopyText(_token.Text);
         settings.Controls.Add(copyToken);
 
-        var regen = new Button { Text = "Новый токен", AutoSize = true, Height = 28, Margin = new Padding(0, 3, 0, 0) };
+        var regen = new Button { Text = "Новый токен", AutoSize = true, Margin = new Padding(0, 3, 0, 0) };
         regen.Click += OnRegenerateToken;
         settings.Controls.Add(regen);
 
         settingsGroup.Controls.Add(settings);
-        root.Controls.Add(settingsGroup, 0, 4);
 
-        // Status / recent operations
-        var statusGroup = new GroupBox
-        {
-            Text = "  Очередь и последние операции  ",
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0, 0, 0, 8),
-            Padding = new Padding(8),
-        };
-        var statusLayout = new TableLayoutPanel
+        var settingsLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 2,
             Margin = new Padding(0),
         };
-        statusLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        statusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        settingsLayout.Controls.Add(folderGroup, 0, 0);
+        settingsLayout.Controls.Add(settingsGroup, 0, 1);
+        settingsPage.Controls.Add(settingsLayout);
+
+        // Queue tab
+        var queueLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = new Padding(0),
+        };
+        queueLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        queueLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        queueLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _counts = new Label
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Text = "Ожидают: 0 · в работе: 0",
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        queueLayout.Controls.Add(_counts, 0, 0);
+
+        _queue = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            GridLines = false,
+            HideSelection = false,
+            MultiSelect = false,
+            HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            Margin = new Padding(0),
+        };
+        _queue.Columns.Add("Файл", 300);
+        _queue.Columns.Add("Статус", 120);
+        _queue.Columns.Add("Взято", 300);
+        _queue.Columns.Add("Размер", 90);
+        _queue.SelectedIndexChanged += (_, _) => UpdateReleaseButton();
+        _queue.Resize += (_, _) => LayoutListColumns();
+        queueLayout.Controls.Add(_queue, 0, 1);
+
+        var queueBottom = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        _releaseButton = new Button
+        {
+            Text = "Освободить",
+            AutoSize = true,
+            Enabled = false,
+            Margin = new Padding(0, 4, 8, 0),
+        };
+        _releaseButton.Click += OnReleaseClick;
+        queueBottom.Controls.Add(_releaseButton);
+        queueBottom.Controls.Add(new Label
+        {
+            Text = "Снимает захват; пакет снова станет доступен телефонам.",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 8, 0, 0),
+        });
+        queueLayout.Controls.Add(queueBottom, 0, 2);
+        queuePage.Controls.Add(queueLayout);
+
+        // Operations tab
+        var operationsLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0),
+        };
+        operationsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        operationsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _recent = new ListView
         {
@@ -384,52 +512,42 @@ internal sealed class MainForm : Form
         _recent.Columns.Add("Время", 72);
         _recent.Columns.Add("Событие", 150);
         _recent.Columns.Add("Детали", 560);
-        statusLayout.Controls.Add(_recent, 0, 0);
+        _recent.Resize += (_, _) => LayoutListColumns();
+        operationsLayout.Controls.Add(_recent, 0, 0);
 
-        var statusBottom = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0) };
-        _counts = new Label
+        var operationsBottom = new FlowLayoutPanel
         {
-            Dock = DockStyle.Left,
-            AutoSize = false,
-            Width = 520,
-            TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = Color.FromArgb(51, 65, 85),
-            Text = "Ожидают: 0 · в работе: 0",
-        };
-        statusBottom.Controls.Add(_counts);
-
-        var statusButtons = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Right,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false,
-            AutoSize = true,
+            Margin = new Padding(0, 4, 0, 0),
         };
-        var openLog = new Button { Text = "Журнал", AutoSize = true, Height = 28 };
-        openLog.Click += (_, _) => OpenFolder(_app.Log.Directory);
-        var refresh = new Button { Text = "Обновить", AutoSize = true, Height = 28 };
+        var openLog = new Button { Text = "Журнал", AutoSize = true };
+        openLog.Click += (_, _) => ShowJournalWindow();
+        var refresh = new Button { Text = "Обновить", AutoSize = true };
         refresh.Click += (_, _) => RefreshUi();
-        var processed = new Button { Text = "Открыть Processed", AutoSize = true, Height = 28 };
+        var processed = new Button { Text = "Открыть Processed", AutoSize = true };
         processed.Click += (_, _) => OpenFolder(_app.Config.Current.ProcessedDir);
-        statusButtons.Controls.Add(openLog);
-        statusButtons.Controls.Add(refresh);
-        statusButtons.Controls.Add(processed);
-        statusBottom.Controls.Add(statusButtons);
-        statusLayout.Controls.Add(statusBottom, 0, 1);
-
-        statusGroup.Controls.Add(statusLayout);
-        root.Controls.Add(statusGroup, 0, 5);
+        operationsBottom.Controls.Add(openLog);
+        operationsBottom.Controls.Add(refresh);
+        operationsBottom.Controls.Add(processed);
+        operationsLayout.Controls.Add(operationsBottom, 0, 1);
+        operationsPage.Controls.Add(operationsLayout);
 
         // Footer
         var footer = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false,
             Margin = new Padding(0),
         };
-        var hide = new Button { Text = "Свернуть в трей", AutoSize = true, Height = 30 };
-        hide.Click += (_, _) => Hide();
+        var hide = new Button { Text = "Свернуть в трей", AutoSize = true };
+        hide.Click += (_, _) => HideToTray();
         footer.Controls.Add(hide);
         var note = new Label
         {
@@ -439,7 +557,7 @@ internal sealed class MainForm : Form
             Margin = new Padding(0, 8, 12, 0),
         };
         footer.Controls.Add(note);
-        root.Controls.Add(footer, 0, 6);
+        root.Controls.Add(footer, 0, 3);
 
         Controls.Add(root);
 
@@ -451,6 +569,10 @@ internal sealed class MainForm : Form
         _timer.Tick += (_, _) => RefreshUi();
         Shown += (_, _) =>
         {
+            _app.Log.Info($"DPI: DeviceDpi={DeviceDpi}, mode={AutoScaleMode}, " +
+                          $"design={AutoScaleDimensions}, current={CurrentAutoScaleDimensions}, " +
+                          $"client={ClientSize}, font={Font.Name} {Font.SizeInPoints:0.#}pt");
+            LayoutListColumns();
             _timer.Start();
             RefreshUi();
         };
@@ -463,7 +585,15 @@ internal sealed class MainForm : Form
             if (_allowClose)
                 return;
             e.Cancel = true;
-            Hide();
+            HideToTray();
+        };
+
+        Resize += (_, _) =>
+        {
+            if (WindowState == FormWindowState.Minimized)
+                BeginInvoke(new Action(HideToTray));
+            else
+                LayoutListColumns();
         };
     }
 
@@ -472,9 +602,10 @@ internal sealed class MainForm : Form
         layout.Controls.Add(new Label
         {
             Text = label,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
             TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true,
+            Margin = new Padding(0, 0, 8, 0),
         }, 0, row);
 
         var box = new TextBox
@@ -490,13 +621,14 @@ internal sealed class MainForm : Form
         var buttons = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             Margin = new Padding(0),
         };
-        var open = new Button { Text = "Открыть", Width = 74, Height = 25, Margin = new Padding(0, 2, 2, 0) };
+        var open = new Button { Text = "Открыть", AutoSize = true, MinimumSize = new Size(74, 27), Margin = new Padding(0, 2, 2, 0) };
         open.Click += (_, _) => OpenFolder(path());
-        var change = new Button { Text = "Сменить…", Width = 92, Height = 25, Margin = new Padding(0, 2, 0, 0) };
+        var change = new Button { Text = "Сменить…", AutoSize = true, MinimumSize = new Size(92, 27), Margin = new Padding(0, 2, 0, 0) };
         change.Click += (_, _) => ChangeFolder(which);
         buttons.Controls.Add(open);
         buttons.Controls.Add(change);
@@ -534,6 +666,27 @@ internal sealed class MainForm : Form
         Close();
     }
 
+    private void HideToTray()
+    {
+        Hide();
+        try { HiddenToTray?.Invoke(); } catch { /* tray subscriber */ }
+    }
+
+    public void ShowJournalWindow()
+    {
+        if (_journalWindow is { IsDisposed: false })
+        {
+            if (!_journalWindow.Visible)
+                _journalWindow.Show(this);
+            _journalWindow.Activate();
+            return;
+        }
+
+        _journalWindow = new JournalForm(_app) { Owner = this };
+        _journalWindow.FormClosed += (_, _) => _journalWindow = null;
+        _journalWindow.Show(this);
+    }
+
     private void OnConfigChanged(AppConfig cfg)
     {
         if (!IsHandleCreated || IsDisposed)
@@ -565,6 +718,7 @@ internal sealed class MainForm : Form
             if (_outPath.Text != cfg.OutDir) _outPath.Text = cfg.OutDir;
             if (_processedPath.Text != cfg.ProcessedDir) _processedPath.Text = cfg.ProcessedDir;
             if (_autostart.Checked != cfg.Autostart) _autostart.Checked = cfg.Autostart;
+            if (_showOnStart.Checked != cfg.ShowWindowOnStart) _showOnStart.Checked = cfg.ShowWindowOnStart;
             if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess) _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
             if (_port.Value != cfg.Port) _port.Value = Math.Clamp(cfg.Port, (int)_port.Minimum, (int)_port.Maximum);
             if (_token.Text != cfg.Token) _token.Text = cfg.Token;
@@ -622,6 +776,9 @@ internal sealed class MainForm : Form
 
         _qrUrl = url;
         _url.Text = url;
+        _toolTip.SetToolTip(_url, url);
+        _app.Log.Info($"URL UI: len={_url.TextLength} size={_url.Width}x{_url.Height} " +
+                      $"font={_url.Font.SizeInPoints:0.#} visible={_url.Visible} front={_url.ForeColor}");
         var old = _qr.Image;
         try
         {
@@ -653,12 +810,12 @@ internal sealed class MainForm : Form
             }
             else if (lan)
             {
-                _statusLabel.Text = $"● {primary ?? "LAN"}:{cfg.Port} · локальная сеть";
+                _statusLabel.Text = $"● {primary ?? "LAN"}:{cfg.Port}";
                 _statusLabel.ForeColor = Color.FromArgb(22, 101, 52);
             }
             else
             {
-                _statusLabel.Text = $"● localhost:{cfg.Port} · только этот ПК";
+                _statusLabel.Text = $"● localhost:{cfg.Port}";
                 _statusLabel.ForeColor = Color.FromArgb(180, 83, 9);
             }
 
@@ -670,8 +827,7 @@ internal sealed class MainForm : Form
             }
             else if (!lan)
             {
-                _bannerLabel.Text = "Телефон не сможет подключиться: разрешите приём по локальной сети. " +
-                                    "Это одноразовое действие с правами администратора (URL ACL + правило брандмауэра).";
+                _bannerLabel.Text = "Нужен доступ по локальной сети — один раз, с правами администратора.";
                 _networkButton.Text = "Разрешить сетевой доступ";
             }
             _networkButton.Enabled = !_networkBusy;
@@ -687,6 +843,13 @@ internal sealed class MainForm : Form
                 _updating = false;
             }
 
+            if (_showOnStart.Checked != cfg.ShowWindowOnStart)
+            {
+                _updating = true;
+                _showOnStart.Checked = cfg.ShowWindowOnStart;
+                _updating = false;
+            }
+
             if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess)
             {
                 _updating = true;
@@ -699,6 +862,7 @@ internal sealed class MainForm : Form
             var claimed = tasks.Count(t => t.Status == PackageStatus.Claimed);
             var done = _app.Tasks.CountDoneToday();
             _counts.Text = $"Ожидают: {pending} · в работе: {claimed} · обработано сегодня: {done}";
+            UpdateQueueList(tasks);
 
             if (cfg.PairedDevices.Count == 0)
             {
@@ -721,6 +885,149 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void LayoutListColumns()
+    {
+        if (_queue is { Columns.Count: 4 })
+        {
+            var width = Math.Max(420, _queue.ClientSize.Width - 4);
+            _queue.Columns[0].Width = (int)(width * 0.32);
+            _queue.Columns[1].Width = (int)(width * 0.14);
+            _queue.Columns[3].Width = (int)(width * 0.12);
+            _queue.Columns[2].Width = Math.Max(150, width - _queue.Columns[0].Width -
+                                                     _queue.Columns[1].Width - _queue.Columns[3].Width);
+        }
+
+        if (_recent is { Columns.Count: 3 })
+        {
+            var width = Math.Max(420, _recent.ClientSize.Width - 4);
+            _recent.Columns[0].Width = (int)(width * 0.10);
+            _recent.Columns[1].Width = (int)(width * 0.18);
+            _recent.Columns[2].Width = Math.Max(200, width - _recent.Columns[0].Width -
+                                                      _recent.Columns[1].Width);
+        }
+    }
+
+    private void UpdateQueueList(IReadOnlyList<PackageView> tasks)
+    {        var signature = tasks.Count == 0
+            ? "0"
+            : string.Join("|", tasks.Select(t =>
+                $"{t.Id}:{t.Status}:{t.ClaimedBy}:{t.ClaimedByName}:{t.ClaimExpiresAt:O}:{t.ResultReceived}"));
+        if (signature == _queueSignature)
+        {
+            UpdateReleaseButton();
+            return;
+        }
+
+        var selectedId = _queue.SelectedItems.Count > 0 ? _queue.SelectedItems[0].Tag as string : null;
+        _queueSignature = signature;
+
+        _queue.BeginUpdate();
+        try
+        {
+            _queue.Items.Clear();
+            foreach (var task in tasks)
+            {
+                var item = new ListViewItem(task.File) { Tag = task.Id };
+                item.SubItems.Add(UiText.StatusLabel(task));
+
+                if (task.Status == PackageStatus.Claimed)
+                {
+                    var claim = UiText.DisplayClaimer(task);
+                    if (task.ClaimExpiresAt is { } expires)
+                        claim += $", до {expires.ToLocalTime():HH:mm}";
+                    else if (task.ResultReceived)
+                        claim += " · результат получен";
+                    item.SubItems.Add(claim);
+                    item.ForeColor = task.ResultReceived
+                        ? Color.FromArgb(29, 78, 216)
+                        : Color.FromArgb(180, 83, 9);
+                }
+                else
+                {
+                    item.SubItems.Add("—");
+                }
+
+                item.SubItems.Add($"{task.Size:N0} Б");
+                item.ToolTipText = $"ID: {task.Id}";
+                _queue.Items.Add(item);
+
+                if (string.Equals(task.Id, selectedId, StringComparison.Ordinal))
+                    item.Selected = true;
+            }
+        }
+        finally
+        {
+            _queue.EndUpdate();
+        }
+
+        UpdateReleaseButton();
+    }
+
+    private PackageView? SelectedTask()
+    {
+        if (_queue.SelectedItems.Count == 0)
+            return null;
+        var id = _queue.SelectedItems[0].Tag as string;
+        return id is null ? null : _app.Tasks.GetTaskView(id);
+    }
+
+    private void UpdateReleaseButton()
+    {
+        var task = SelectedTask();
+        _releaseButton.Enabled = task is { Status: PackageStatus.Claimed, ResultReceived: false };
+    }
+
+    private void OnReleaseClick(object? sender, EventArgs e)
+    {
+        var task = SelectedTask();
+        if (task is null || task.Status != PackageStatus.Claimed || task.ResultReceived)
+            return;
+
+        var answer = MessageBox.Show(this,
+            $"Освободить задание «{task.File}»?\n\nЗахват будет снят, и пакет снова появится у телефонов.",
+            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (answer != DialogResult.Yes)
+            return;
+
+        var outcome = _app.Tasks.Release(task.Id);
+        switch (outcome.Status)
+        {
+            case ReleaseStatus.Ok:
+                _app.Operations.Add("task.release", task.File, "ПК", true, outcome.PreviousClaim ?? "ПК");
+                break;
+
+            case ReleaseStatus.AlreadyPending:
+                MessageBox.Show(this, "Задание уже свободно.", "ZnakScan Bridge",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                break;
+
+            case ReleaseStatus.ResultReceived:
+                MessageBox.Show(this,
+                    "По заданию уже получен результат. Освобождать его нельзя — завершите обработку (ack).",
+                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                break;
+
+            case ReleaseStatus.Done:
+                MessageBox.Show(this, "Задание уже обработано.", "ZnakScan Bridge",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                break;
+
+            default:
+                MessageBox.Show(this, outcome.Message ?? "Не удалось освободить задание.",
+                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                break;
+        }
+
+        RefreshUi();
+    }
+
+    private void OnShowOnStartChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+        _app.Config.Update(c => c.ShowWindowOnStart = _showOnStart.Checked);
+    }
+
     private void UpdateRecentList()
     {
         var snapshot = _app.Operations.Snapshot(40);
@@ -738,7 +1045,7 @@ internal sealed class MainForm : Form
             foreach (var op in snapshot)
             {
                 var item = new ListViewItem(op.Time.ToLocalTime().ToString("HH:mm:ss"));
-                item.SubItems.Add(KindLabel(op.Kind));
+                item.SubItems.Add(UiText.KindLabel(op.Kind));
                 var detail = op.Detail;
                 if (!string.IsNullOrWhiteSpace(op.Ip) && op.Ip != "?")
                     detail += $" · {op.Ip}";
@@ -752,21 +1059,6 @@ internal sealed class MainForm : Form
             _recent.EndUpdate();
         }
     }
-
-    private static string KindLabel(string kind) => kind switch
-    {
-        "pair" => "Сопряжение",
-        "task.claim" => "Взято в работу",
-        "task.ack" => "Обработано",
-        "result.save" => "Результат",
-        "task.download" => "Скачано",
-        "task.get" => "Выдано",
-        "auth" => "Доступ",
-        "deny" => "Отклонено",
-        "token" => "Токен",
-        "network" => "Сеть",
-        _ => kind,
-    };
 
     private async void OnNetworkClick(object? sender, EventArgs e)
     {
@@ -787,7 +1079,9 @@ internal sealed class MainForm : Form
         try
         {
             var port = _app.Config.Current.Port;
+            _app.Log.Info($"Запрошено разрешение сетевого доступа (порт {port}).");
             var result = await Task.Run(() => NetworkSetup.EnsureLanAccess(port));
+            _app.Log.Info($"NetworkSetup завершён: Ok={result.Ok}.");
             if (result.Ok)
             {
                 var restarted = _app.Server.Restart();
@@ -807,6 +1101,14 @@ internal sealed class MainForm : Form
                 MessageBox.Show(this, result.Message, "Настройка сети",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Error("Ошибка при переключении в LAN-режим", ex);
+            MessageBox.Show(this,
+                "Не удалось переключить сервер в режим локальной сети:\n\n" + ex.Message +
+                "\n\nПриложение продолжает работать; подробности в журнале.",
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -964,6 +1266,7 @@ internal sealed class MainForm : Form
         {
             _timer?.Dispose();
             _toolTip.Dispose();
+            try { _journalWindow?.Close(); } catch { /* ignore */ }
             _app.Config.Changed -= OnConfigChanged;
             _app.Server.StateChanged -= OnServerStateChanged;
         }

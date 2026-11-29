@@ -17,8 +17,9 @@ internal sealed class TrayAppContext : ApplicationContext
     private Thread? _showThread;
 
     private MainForm? _main;
-    private ToastForm? _toast;
+    private JournalForm? _journal;
     private bool _exiting;
+    private bool _trayNoticeShown;
 
     public TrayAppContext(AppBootstrap app, CliOptions cli, EventWaitHandle showEvent)
     {
@@ -42,6 +43,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _tray.BalloonTipClicked += (_, _) => ShowMain();
 
         _app.PackagesChanged += OnPackagesChanged;
+        _app.Operations.Added += OnOperationAdded;
         _app.Server.StateChanged += OnServerStateChanged;
 
         try
@@ -60,9 +62,9 @@ internal sealed class TrayAppContext : ApplicationContext
         UpdateTray();
         StartShowListener();
 
-        if (!cli.Minimized)
-            ShowMain();
-        else if (app.FirstRun)
+        var showOnStart = !cli.Minimized &&
+                          (_app.Config.Current.ShowWindowOnStart || app.FirstRun);
+        if (showOnStart)
             ShowMain();
 
         ShowStartupNotifications();
@@ -133,7 +135,40 @@ internal sealed class TrayAppContext : ApplicationContext
                 UpdateTray();
                 if (change.FirstScan || change.AddedPending.Count == 0)
                     return;
-                ShowNewPackageToast(change);
+                ShowNewPackageBalloon(change);
+            });
+        }
+        catch { /* shutting down */ }
+    }
+
+    private void OnOperationAdded(OperationEntry entry)
+    {
+        if (_exiting)
+            return;
+        try
+        {
+            _invoker.BeginInvoke(() =>
+            {
+                switch (entry.Kind)
+                {
+                    case "pair":
+                        ShowBalloon("Телефон подключён",
+                            string.IsNullOrWhiteSpace(entry.Device) ? entry.Detail : entry.Device!,
+                            ToolTipIcon.Info);
+                        break;
+
+                    case "result.save":
+                        ShowBalloon("Результат сохранён", entry.Detail, ToolTipIcon.Info);
+                        break;
+
+                    case "task.release":
+                        ShowBalloon("Задание освобождено",
+                            string.IsNullOrWhiteSpace(entry.Device)
+                                ? entry.Detail
+                                : $"{entry.Detail} · {entry.Device}",
+                            ToolTipIcon.Info);
+                        break;
+                }
             });
         }
         catch { /* shutting down */ }
@@ -146,26 +181,30 @@ internal sealed class TrayAppContext : ApplicationContext
         try { _invoker.BeginInvoke(UpdateTray); } catch { /* shutting down */ }
     }
 
-    private void ShowNewPackageToast(PackageChange change)
+    private void ShowNewPackageBalloon(PackageChange change)
     {
         var pending = _app.Tasks.GetTasks(PackageStatus.Pending);
         var latest = pending.OrderByDescending(t => t.CreatedAt).FirstOrDefault();
         var title = change.AddedPending.Count > 1
-            ? $"Новых заданий: {change.AddedPending.Count}"
-            : "Новое задание для телефона";
-        var detail = latest is null
-            ? $"Всего в очереди: {change.PendingCount}"
-            : $"{latest.File} · {latest.Size:N0} Б · всего в очереди: {change.PendingCount}";
-        var hint = "Нажмите, чтобы открыть Bridge. Текущее сканирование не прерывается.";
+            ? $"Новые задания: {change.AddedPending.Count}"
+            : "Новое задание";
+        var text = latest?.File ?? $"В очереди: {change.PendingCount}";
+        if (change.PendingCount > 1)
+            text += $" · в очереди {change.PendingCount}";
+        ShowBalloon(title, text, ToolTipIcon.Info);
+    }
 
-        if (_toast is { IsDisposed: false })
+    private void ShowBalloon(string title, string text, ToolTipIcon icon)
+    {
+        if (_exiting)
+            return;
+        try
         {
-            try { _toast.Close(); } catch { /* ignore */ }
+            if (text.Length > 250)
+                text = text[..250];
+            _tray.ShowBalloonTip(6000, title, text, icon);
         }
-
-        _toast = new ToastForm(title, detail, hint, ShowMain);
-        _toast.FormClosed += (_, _) => _toast = null;
-        _toast.Show();
+        catch { /* tray must not throw */ }
     }
 
     private void UpdateTray()
@@ -183,12 +222,14 @@ internal sealed class TrayAppContext : ApplicationContext
 
             string text;
             if (!_app.Server.IsRunning)
-                text = "ZnakScan Bridge · сервер остановлен";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · остановлен";
             else if (_app.Server.LanMode)
-                text = $"ZnakScan Bridge · {primary ?? "LAN"}:{cfg.Port} · ждут {pendingCount}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · {primary ?? "LAN"} · ожидают {pendingCount}";
             else
-                text = $"ZnakScan Bridge · localhost:{cfg.Port} · ждут {pendingCount}";
+                text = $"ZnakScan Bridge · порт {cfg.Port} · localhost · ожидают {pendingCount}";
 
+            if (text.Length > 63)
+                text = $"порт {cfg.Port} · {primary ?? "localhost"} · ожидают {pendingCount}";
             if (text.Length > 63)
                 text = text[..63];
             _tray.Text = text;
@@ -226,6 +267,31 @@ internal sealed class TrayAppContext : ApplicationContext
             Enabled = false,
         };
         _menu.Items.Add(queue);
+
+        var claimedTasks = tasks
+            .Where(t => t.Status == PackageStatus.Claimed && !t.ResultReceived)
+            .OrderBy(t => t.File, StringComparer.OrdinalIgnoreCase)
+            .Take(20)
+            .ToArray();
+        if (claimedTasks.Length > 0)
+        {
+            var releaseMenu = new ToolStripMenuItem("Освободить занятые");
+            foreach (var task in claimedTasks)
+            {
+                var item = new ToolStripMenuItem($"{task.File} — {UiText.DisplayClaimer(task)}")
+                {
+                    Tag = task.Id,
+                };
+                item.Click += (s, _) =>
+                {
+                    if (((ToolStripMenuItem)s!).Tag is string taskId)
+                        ReleaseTaskFromTray(taskId);
+                };
+                releaseMenu.DropDownItems.Add(item);
+            }
+            _menu.Items.Add(releaseMenu);
+        }
+
         _menu.Items.Add(new ToolStripSeparator());
 
         var open = new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain());
@@ -261,6 +327,14 @@ internal sealed class TrayAppContext : ApplicationContext
         autostart.Click += (_, _) => ToggleAutostart();
         _menu.Items.Add(autostart);
 
+        var showOnStart = new ToolStripMenuItem("Показывать окно при запуске")
+        {
+            Checked = cfg.ShowWindowOnStart,
+            CheckOnClick = false,
+        };
+        showOnStart.Click += (_, _) => ToggleShowOnStart();
+        _menu.Items.Add(showOnStart);
+
         if (!_app.Server.LanMode)
         {
             _menu.Items.Add(new ToolStripMenuItem("Разрешить доступ по локальной сети…", null, (_, _) =>
@@ -270,7 +344,7 @@ internal sealed class TrayAppContext : ApplicationContext
             }));
         }
 
-        _menu.Items.Add(new ToolStripMenuItem("Открыть журнал", null, (_, _) => OpenFolder(_app.Log.Directory)));
+        _menu.Items.Add(new ToolStripMenuItem("Журнал", null, (_, _) => ShowJournal()));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Выход", null, (_, _) => ExitApp()));
     }
@@ -289,6 +363,64 @@ internal sealed class TrayAppContext : ApplicationContext
                 "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         UpdateTray();
+    }
+
+    private void ToggleShowOnStart()
+    {
+        var enabled = !_app.Config.Current.ShowWindowOnStart;
+        _app.Config.Update(c => c.ShowWindowOnStart = enabled);
+        UpdateTray();
+    }
+
+    private void ReleaseTaskFromTray(string id)
+    {
+        var task = _app.Tasks.GetTaskView(id);
+        if (task is null || task.Status != PackageStatus.Claimed || task.ResultReceived)
+            return;
+
+        var answer = MessageBox.Show(
+            $"Освободить задание «{task.File}»?\n\nЗахват будет снят, и пакет снова появится у телефонов.",
+            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (answer != DialogResult.Yes)
+            return;
+
+        var outcome = _app.Tasks.Release(id);
+        switch (outcome.Status)
+        {
+            case ReleaseStatus.Ok:
+                _app.Operations.Add("task.release", task.File, "ПК", true, outcome.PreviousClaim ?? "ПК");
+                break;
+            case ReleaseStatus.AlreadyPending:
+                MessageBox.Show("Задание уже свободно.", "ZnakScan Bridge",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                break;
+            case ReleaseStatus.ResultReceived:
+                MessageBox.Show("По заданию уже получен результат. Завершите обработку (ack).",
+                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                break;
+            default:
+                MessageBox.Show(outcome.Message ?? "Не удалось освободить задание.",
+                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                break;
+        }
+        UpdateTray();
+    }
+
+    private void ShowJournal()
+    {
+        if (_exiting)
+            return;
+
+        if (_journal is null || _journal.IsDisposed)
+        {
+            _journal = new JournalForm(_app);
+            _journal.FormClosed += (_, _) => _journal = null;
+        }
+
+        if (!_journal.Visible)
+            _journal.Show();
+        _journal.Activate();
+        _journal.BringToFront();
     }
 
     private void ChangeFolder(string which)
@@ -334,6 +466,7 @@ internal sealed class TrayAppContext : ApplicationContext
         if (_main is null || _main.IsDisposed)
         {
             _main = new MainForm(_app);
+            _main.HiddenToTray += OnMainHiddenToTray;
             _main.FormClosed += (_, _) => _main = null;
         }
 
@@ -343,6 +476,15 @@ internal sealed class TrayAppContext : ApplicationContext
             _main.WindowState = FormWindowState.Normal;
         _main.Activate();
         _main.BringToFront();
+    }
+
+    private void OnMainHiddenToTray()
+    {
+        if (_trayNoticeShown || _exiting)
+            return;
+        _trayNoticeShown = true;
+        ShowBalloon("Свёрнут в трей", "Продолжаю работать. Новые задания появятся в уведомлениях.",
+            ToolTipIcon.Info);
     }
 
     private void ShowQr()
@@ -367,8 +509,9 @@ internal sealed class TrayAppContext : ApplicationContext
             return;
         _exiting = true;
 
+        _app.Log.Info("Выход из приложения: меню трея.");
         try { _stopEvent.Set(); } catch { /* ignore */ }
-        try { if (_toast is { IsDisposed: false }) _toast.Close(); } catch { /* ignore */ }
+        try { if (_journal is { IsDisposed: false }) _journal.Close(); } catch { /* ignore */ }
         try { _main?.CloseForExit(); } catch { /* ignore */ }
         _tray.Visible = false;
         _tray.Dispose();
@@ -382,6 +525,9 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _exiting = true;
             try { _stopEvent.Set(); } catch { /* ignore */ }
+            _app.PackagesChanged -= OnPackagesChanged;
+            _app.Operations.Added -= OnOperationAdded;
+            _app.Server.StateChanged -= OnServerStateChanged;
             _tray.Dispose();
             _invoker.Dispose();
             _stopEvent.Dispose();

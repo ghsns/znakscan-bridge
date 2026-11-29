@@ -6,7 +6,7 @@ namespace ZnakScanBridge.App;
 /// <summary>
 /// Borderless bottom-right notification that does not steal focus. Click opens the main window.
 /// </summary>
-internal sealed class ToastForm : Form
+internal sealed class ToastForm : DpiForm
 {
     private readonly System.Windows.Forms.Timer _timer;
     private readonly Action _onClick;

@@ -3,8 +3,8 @@
 Локальный «мост» между **1С/Excel** и **телефоном** для обмена заданиями и результатами
 сканирования. Работает в локальной сети, без облака, мессенджеров, файловых диалогов и
 эмуляции клавиатуры. Windows 10/11 x64. В релизе две сборки: `ZnakScanBridge.exe`
-(self-contained, 66 МБ, ставить ничего не нужно) и `ZnakScanBridge-lite.exe`
-(0,6 МБ, требует установленный .NET 8 Desktop Runtime).
+(self-contained, 66,6 МБ, ставить ничего не нужно) и `ZnakScanBridge-lite.exe`
+(0,65 МБ, требует установленный .NET 8 Desktop Runtime).
 
 ```
  1С / Excel                ZnakScan Bridge (ПК)                     Телефон
@@ -15,6 +15,27 @@
                             └──────────────────────┘  POST /ack     └──────────┘
 ```
 
+## Что нового в 1.1.1
+
+- Исправлен уход GUI в трей/закрытие после разрешения сетевого доступа: переключение
+  LAN не перезапускает приложение, окно и трей остаются. Добавлены lifecycle-логи,
+  `Application.ThreadException`, `AppDomain.UnhandledException`,
+  `TaskScheduler.UnobservedTaskException` и лог `HTTP-сервер остановлен` при перепривязке.
+- Полноценный **Per-Monitor DPI v2**: системный шрифт, вкладки, AutoSize/TableLayout/FlowLayout,
+  масштабирование layout на 100/150/200 % (включая 4K), окно можно растянуть.
+- Главное окно разбито на вкладки **Подключение / Очередь / Операции / Настройки** —
+  токен и папки больше не уезжают под скролл.
+
+## Что нового в 1.1.0
+
+- `POST /tasks/{id}/release` — ручное освобождение пакета, идемпотентное (`already:true`).
+- `X-Device-Name` при `claim`: URL-encoded UTF-8 имя сканера хранится в `state.json` и
+  показывается в очереди.
+- Вкладка **«Очередь»** в окне: статус, кто взял и до какого времени, кнопка **«Освободить»**.
+- Уведомления трея о новом задании, результате, подключении телефона и освобождении.
+- Окно **«Журнал»** с последними 50 операциями (без содержимого кодов).
+- Опция «Показывать окно при запуске»; при скрытии — уведомление «свёрнут в трей».
+
 ## Возможности
 
 - Папки **In / Out / Processed** настраиваются (в окне, в трее и в `config.json`).
@@ -23,11 +44,15 @@
 - Очередь пакетов: можно положить несколько `task*.csv/json`, телефон получает **список** и
   выбирает, что обрабатывать.
 - Захват пакета (`claim`) на 10 минут: два телефона не возьмут одно задание.
+- Ручное освобождение (`POST /tasks/{id}/release`): снять захват сразу, не ждать TTL.
+- Имя сканера (`X-Device-Name`) сохраняется: в очереди видно «взято: Приёмка Иван, до 12:34».
 - Long-poll `GET /tasks?wait=25`: телефон узнаёт о новом пакете без опроса раз в секунду.
 - После результата — `ack`: файл уходит в `Processed` (или удаляется), в `state.json`
   статус `done`; повторно задание не выдаётся.
-- Всплывающее уведомление и счётчик ожидающих в трее. Текущее сканирование не прерывается —
-  уведомление только предлагает обработать новое задание после.
+- Всплывающие уведомления: новое задание, результат, подключение телефона, освобождение
+  задания. Счётчик ожидающих в трее. Текущее сканирование не прерывается.
+- Окно журнала: последние 50 операций (время, событие, файл, устройство), без кодов.
+- Опция «Показывать окно при запуске».
 - Только локальная сеть: входящие запросы с публичных адресов отклоняются, исходящих
   соединений нет, наружу ничего не отправляется.
 - Токен в заголовке `Authorization: Bearer …`, лимит результата 20 МБ, журналы без
@@ -45,8 +70,8 @@
 
 | Файл | Размер | Условие |
 |---|---|---|
-| `ZnakScanBridge.exe` | ~66 МБ | ничего устанавливать не нужно — **выбирайте этот, если не уверены** |
-| `ZnakScanBridge-lite.exe` | ~0,6 МБ | нужен .NET 8 Desktop Runtime |
+| `ZnakScanBridge.exe` | ~66,6 МБ | ничего устанавливать не нужно - **выбирайте этот, если не уверены** |
+| `ZnakScanBridge-lite.exe` | ~0,65 МБ | нужен .NET 8 Desktop Runtime |
 
 Обе сборки — один и тот же код, одинаковые API и поведение. Lite не содержит рантайм
 внутри и берёт его из системы. Если рантайма нет, Windows покажет запрос на установку
@@ -148,6 +173,23 @@ Bridge, но важно для того, кто читает результат.
 
 QR содержит только адрес и токен. Данные сканирования через QR не передаются.
 
+## Интерфейс и DPI
+
+Приложение использует **Per-Monitor DPI v2** (`Application.SetHighDpiMode`, manifest
+`PerMonitorV2, PerMonitor`), системный `SystemFonts.MessageBoxFont` и AutoSize/Dock-
+раскладку. Главное окно — вкладки **Подключение / Очередь / Операции / Настройки**;
+QR-окно и «Журнал» также масштабируются.
+
+Проверено на 4K (3840×2160): 100 %, 150 %, 200 % и фактический системный масштаб 175 %.
+Известный незакрытый визуальный дефект: на 200 % URL-поле во вкладке «Подключение»
+может отображаться пустым (значение в контроле есть, кнопка «Копировать ссылку» работает) —
+отмечен в `docs/DEVLOG.md`. Остальные поля/кнопки не обрезаются.
+Скриншоты: [100 %](docs/screenshots/main-1.0-connection.png),
+[150 %](docs/screenshots/main-1.5-settings.png),
+[200 %](docs/screenshots/main-2.0-settings.png),
+[QR 150 %](docs/screenshots/qr-1.5.png),
+[Журнал 150 %](docs/screenshots/journal-1.5.png).
+
 ## API
 
 Базовый URL: `http://<IP>:<port>` (по умолчанию 8737). Все ответы — JSON UTF-8.
@@ -167,6 +209,7 @@ Authorization: Bearer <token>
 | GET | `/pair?token=…` | токен в query | HTML-страница сопряжения; `Accept: application/json` → JSON |
 | GET | `/tasks?wait=25&status=pending\|claimed\|all` | да | long-poll: список ожидающих пакетов |
 | POST | `/tasks/{id}/claim` | да | взять пакет в работу, TTL 10 мин |
+| POST | `/tasks/{id}/release` | да | снять захват вручную, пакет снова `pending` |
 | GET | `/tasks/{id}/status` | да | `pending/claimed/done/missing` + результат |
 | POST | `/result?task_id=…` | да | multipart-результат, привязка к пакету |
 | POST | `/tasks/{id}/ack` | да | завершить: файл → `Processed` (или удалить) |
@@ -177,7 +220,7 @@ Authorization: Bearer <token>
 ### GET /health
 
 ```json
-{"ok":true,"name":"ZnakScan Bridge","version":"1.0.1","api":1,"time":"2026-11-28T10:00:00Z"}
+{"ok":true,"name":"ZnakScan Bridge","version":"1.1.1","api":1,"time":"2026-11-28T10:00:00Z"}
 ```
 
 ### POST /pair
@@ -190,7 +233,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 
 ```json
 {"ok":true,"device":{"name":"Pixel 7","ip":"192.168.1.50","platform":"android","paired_at":"..."},
- "server":{"name":"ZnakScan Bridge","version":"1.0.1","port":8737,"api":1}}
+ "server":{"name":"ZnakScan Bridge","version":"1.1.1","port":8737,"api":1}}
 ```
 
 ### GET /tasks?wait=25
@@ -208,11 +251,12 @@ curl -s "http://192.168.1.200:8737/tasks?wait=25" -H "Authorization: Bearer <TOK
  "tasks":[
   {"id":"pkg_6035e9ea5d30863a","file":"task_20261128_001.csv","size":31,
    "created_at":"2026-11-28T10:29:01Z","sha256":"0230b7...","status":"pending",
-   "claimed_by":null,"claimed_at":null,"claim_expires_at":null,
+   "claimed_by":null,"claimed_by_name":null,"claimed_at":null,"claim_expires_at":null,
    "result_received":false,"result_name":null},
   {"id":"pkg_9f12...","file":"task_20261128_002.json","size":120,
    "created_at":"...","sha256":"...","status":"claimed",
-   "claimed_by":"phone-A","claim_expires_at":"...","result_received":false}
+   "claimed_by":"phone-A","claimed_by_name":"Приёмка Иван",
+   "claimed_at":"...","claim_expires_at":"...","result_received":false}
  ]}
 ```
 
@@ -224,20 +268,50 @@ curl -s "http://192.168.1.200:8737/tasks?wait=25" -H "Authorization: Bearer <TOK
 ```bash
 curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../claim \
   -H "Authorization: Bearer <TOKEN>" \
-  -H "X-Device-Id: phone-A" -H "Content-Length: 0"
+  -H "X-Device-Id: phone-A" \
+  -H "X-Device-Name: %D0%9F%D1%80%D0%B8%D1%91%D0%BC%D0%BA%D0%B0%20%D0%98%D0%B2%D0%B0%D0%BD" \
+  -H "Content-Length: 0"
 ```
 
-- `200` — `{ok, task_id, status:"claimed", claim_expires_at, ttl_seconds:600, task}`
-- `409 already_claimed` — пакет уже у другого телефона; в ответе `claim` и `task`.
+- `200` — `{ok, task_id, status:"claimed", claimed_by, claimed_by_name, claimed_at,
+  claim_expires_at, ttl_seconds:600, task}`.
+- `409 already_claimed` — пакет уже у другого телефона; в ответе `claim.device`,
+  `claim.device_name`, `claim.claimed_at`, `claim.claim_expires_at` и `task`.
 - `409 already_done`, `410 file_missing`, `404 not_found`.
 
-`X-Device-Id` (или поле `device` в JSON) позволяет тому же телефону продлить захват.
-Через 10 минут без результата пакет снова становится `pending` (на случай падения телефона).
+`X-Device-Id` (или поле `device` в JSON) — стабильный идентификатор телефона.
+`X-Device-Name` (или `device_name`/`name` в JSON) — **URL-encoded UTF-8** имя сканера,
+например «Приёмка Иван». Оно сохраняется рядом с ID (в `state.json`) и отдаётся в
+`claimed_by_name`; если имени нет, UI показывает «телефон <короткий id>».
+Тот же телефон может продлить захват. Через 10 минут без результата пакет снова
+становится `pending`; имя при этом очищается.
+
+### POST /tasks/{id}/release
+
+Ручное освобождение: снимает захват сразу, не дожидаясь TTL. Разрешено для любого
+сопряжённого клиента (в том числе «чужого» пакета).
+
+```bash
+curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../release \
+  -H "Authorization: Bearer <TOKEN>" -H "Content-Length: 0"
+```
+
+```json
+{"ok":true,"already":false,"status":"pending","task_id":"pkg_...",
+ "released_from":"Приёмка Иван / phone-A","task":{...}}
+```
+
+- Первый release: `200`, `already:false`, статус `pending`.
+- Повторный release: `200`, `already:true` (идемпотентно), пакет остаётся `pending`.
+- `409 already_done` — пакет уже обработан.
+- `409 result_received` — результат уже получен; освобождать нельзя, нужен `ack`.
+- `410 file_missing`, `404 not_found`.
+- После release пакет снова появляется в `/tasks` и может быть взят другим телефоном.
 
 ### POST /result?task_id=…
 
 `multipart/form-data`, поля: `task_id` (или legacy `task`), файл в поле `file` (также
-принимаются `result`, `upload`), опционально `device`, `summary`.
+принимаются `result`, `upload`), опционально `device`, `device_name`, `summary`.
 
 ```bash
 curl -s -X POST "http://192.168.1.200:8737/result?task_id=pkg_..." \
@@ -309,7 +383,7 @@ modified/content_type/download`. `GET /task/file?name=task...csv` скачива
 - показать «Новое задание ждёт»;
 - после завершения текущего — предложить перейти к новому.
 
-На ПК уведомление тоже не крадёт фокус (toast в правом нижнем углу), текущая работа не
+На ПК уведомление тоже не крадёт фокус (balloon в правом нижнем углу), текущая работа не
 прерывается.
 
 ### Обработанные не повторяются
@@ -324,6 +398,13 @@ modified/content_type/download`. `GET /task/file?name=task...csv` скачива
 телефоном. Если результат уже пришёл, пакет остаётся `claimed` с результатом и не
 перевыдаётся; завершите его через `ack`.
 
+### Ручное освобождение
+
+Если нужно снять захват раньше 10 минут: в окне Bridge → вкладка «Очередь» → выбрать
+занятый пакет → **«Освободить»**; или `POST /tasks/{id}/release`; или трей →
+«Освободить занятые». Повторный release безопасен (`already:true`). После release пакет
+снова `pending`, имя сканера очищается.
+
 ## Настройки и трей
 
 Меню трея:
@@ -334,10 +415,20 @@ modified/content_type/download`. `GET /task/file?name=task...csv` скачива
 - **«Сменить папку»** → In / Out / Processed;
 - автозапуск Windows (HKCU Run, `--minimized`);
 - «Разрешить доступ по локальной сети…» (если ещё не разрешён);
-- «Открыть журнал», **«Выход»**.
+- «Журнал» — окно последних 50 операций (время, событие, файл, устройство);
+- «Освободить занятые» — подменю занятых пакетов;
+- «Показывать окно при запуске» — галочка;
+- **«Выход»**.
 
-В окне: QR, адрес, ссылка, сопряжённые устройства, папки, порт, автозапуск, токен
-(скрыт/показать/копировать/новый), последние операции, счётчики.
+Уведомления трея: «Новое задание: task.csv», «Результат сохранён: result_…csv»,
+«Телефон подключён: Приёмка Иван», «Задание освобождено». При скрытии окна —
+«Свёрнут в трей, продолжаю работать» (один раз за сессию).
+
+В окне: вкладки **«Подключение»** (QR, адрес, ссылка, сопряжённые устройства),
+**«Очередь»** (файл, статус, «взято: Приёмка Иван, до 12:34», кнопка **«Освободить»**),
+**«Операции»** (последние события, журнал) и **«Настройки»** (папки, порт, автозапуск,
+токен, «Показывать окно при запуске»). Отдельное окно **«Журнал»** — те же события
+крупно, с устройством и кнопкой папки журналов.
 
 `config.json` (`%APPDATA%\ZnakScanBridge\config.json`):
 
@@ -350,6 +441,7 @@ modified/content_type/download`. `GET /task/file?name=task...csv` скачива
 | `port` | `8737` | 1024–65535 |
 | `token` | генерируется | 43 символа base64url |
 | `autostart` | `false` | HKCU Run |
+| `showWindowOnStart` | `true` | показывать окно при запуске (иначе — только трей) |
 | `allowCgnat` | `true` | разрешать 100.64/10 (Tailscale и т.п.) |
 | `pairedDevices` | `[]` | имя/IP/платформа/время |
 
@@ -391,31 +483,39 @@ curl.exe http://192.168.1.200:8737/health
 
 ## Проверка целостности
 
-```powershell
-Get-FileHash .\ZnakScanBridge.exe -Algorithm SHA256
-```
-
-Ожидаемый SHA-256 лежит в ассетах релиза — файл `SHA256SUMS.txt` рядом с
-`ZnakScanBridge.exe` (и дублируется в описании релиза). Сравнивайте хэш **до** запуска:
+Для обеих сборок:
 
 ```powershell
 Get-FileHash .\ZnakScanBridge.exe -Algorithm SHA256
+Get-FileHash .\ZnakScanBridge-lite.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-- VirusTotal: `https://www.virustotal.com/gui/search/<хеш из SHA256SUMS.txt>`
-  или загрузите exe вручную — отчёт публичный и привязан к хешу.
+Ожидаемые SHA-256 для **1.1.1** (файл `SHA256SUMS.txt` лежит рядом с exe):
+
+```
+0c103bc26d7f29f529744792bdb5d24a59d96e35cf7ed60a22769993b3187d32  ZnakScanBridge.exe
+11f2ab7d45487877ce585cd50fec0a9094636584100ec72e7189283f34b0032b  ZnakScanBridge-lite.exe
+```
+
+Сравнивайте хэш **до** запуска.
+
+- VirusTotal (full):
+  `https://www.virustotal.com/gui/file/0c103bc26d7f29f529744792bdb5d24a59d96e35cf7ed60a22769993b3187d32`
+- VirusTotal (lite):
+  `https://www.virustotal.com/gui/file/11f2ab7d45487877ce585cd50fec0a9094636584100ec72e7189283f34b0032b`
+  (отчёт создаётся после загрузки exe; ссылка становится активной после анализа).
 - Приложение **не отправляет данные в интернет**. Это можно проверить брандмауэром
   (исходящие правила для `ZnakScanBridge.exe` → Block) или монитором ресурсов: исходящих
   TCP-соединений у процесса нет, кроме ответов на входящие запросы.
-- Исходники открыты (MIT). Релизный exe собирается GitHub Actions из этого же
+- Исходники открыты (MIT). Обе сборки собираются GitHub Actions из этого же
   репозитория (`.github/workflows/build.yml`), локальная сборка — `build.ps1`.
 
 ## Приватность и журналы
 
 - Задания и результаты не покидают ваш компьютер и локальную сеть.
-- В журнал пишутся только имена файлов, размеры, IP клиента, коды ошибок. **Содержимое
-  кодов, CSV/JSON и токен не логируются.**
+- В журнал пишутся только имена файлов, размеры, IP клиента, имя устройства и коды
+  ошибок. **Содержимое кодов, CSV/JSON и токен не логируются.**
 - `config.json` содержит токен — не публикуйте его. `state.json` содержит имена файлов и
   статусы.
 - Журналы хранятся 14 дней, затем удаляются.
@@ -430,20 +530,23 @@ Get-Content .\SHA256SUMS.txt
 .\build.ps1 -SkipTests      # только publish
 ```
 
-Результат: `dist\ZnakScanBridge.exe` (self-contained, single-file, win-x64, ~63 МБ),
-`dist\SHA256SUMS.txt`.
+Результат: `dist\ZnakScanBridge.exe` (self-contained, single-file, win-x64, ~66,6 МБ) и
+`dist\ZnakScanBridge-lite.exe` (framework-dependent, ~0,65 МБ, нужен .NET 8 Desktop Runtime),
+плюс `dist\SHA256SUMS.txt` с обеими суммами.
 
-Тесты:
+Тесты: **125** (xUnit).
 
 ```powershell
 dotnet test .\tests\ZnakScanBridge.Core.Tests
 ```
 
-Интеграционный прогон реального exe (health, pair, claim, result, ack, long-poll, 413,
-401, отсутствие кодов в журнале):
+Интеграционный прогон реального exe (health, pair, claim, release, result, ack,
+long-poll, 413, 401, отсутствие кодов в журнале) — 34 проверки:
 
 ```powershell
 .\scripts\integration.ps1 -Keep
+# lite-сборка:
+.\scripts\integration.ps1 -Exe .\dist\ZnakScanBridge-lite.exe -Keep
 ```
 
 Ручной запуск без окна (для отладки/сервиса):

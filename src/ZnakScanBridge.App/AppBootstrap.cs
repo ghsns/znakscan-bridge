@@ -133,8 +133,8 @@ internal sealed class AppBootstrap : IDisposable
             }
         }
 
-        Dispose();
         var ok = Server.IsRunning && Server.LastError is null;
+        Dispose();
         return ok ? 0 : 1;
     }
 

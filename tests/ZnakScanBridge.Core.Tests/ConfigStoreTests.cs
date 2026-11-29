@@ -13,6 +13,8 @@ public sealed class ConfigStoreTests
 
         Assert.True(store.CreatedNew);
         Assert.True(TokenGenerator.IsWellFormed(cfg.Token));
+        Assert.True(RelayCrypto.TryDecodeSecret(cfg.RelayDeviceSecret, out _));
+        Assert.Matches("^hmac:[0-9a-f]{64}$", RelayCrypto.DeviceId(cfg.RelayDeviceSecret));
         Assert.Equal(8737, cfg.Port);
         Assert.True(Directory.Exists(cfg.InDir));
         Assert.True(Directory.Exists(cfg.OutDir));
@@ -113,5 +115,81 @@ public sealed class ConfigStoreTests
         var loaded = store.Load();
 
         Assert.NotEqual(loaded.InDir, loaded.OutDir, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void OldConfig_IsMigrated_WithRelayDefaults()
+    {
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        cfg.Version = 1;
+        cfg.RelayUrl = "";
+        cfg.RelayEnabled = false;
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        Assert.Equal(2, loaded.Version);
+        Assert.Equal(RelayDefaults.Url, loaded.RelayUrl);
+        Assert.False(loaded.RelayEnabled);
+        Assert.Null(loaded.RelaySession);
+        Assert.Contains(store.Warnings, w => w.Contains("версии 2", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void BrokenRelaySession_IsCleared()
+    {
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        cfg.RelaySession = new RelaySession
+        {
+            Sid = new string('a', 32),
+            Token = "v2." + new string('a', 32) + "." + new string('B', 43),
+            PublicKey = "AAAA",
+            PrivateKey = "AAAA",
+        };
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        Assert.Null(loaded.RelaySession);
+        Assert.Contains(store.Warnings, w => w.Contains("relay-сессия", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void ValidRelaySession_RoundTrips()
+    {
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        var pair = RelayCrypto.CreateKeyPair();
+        var sid = new string('a', 32);
+        cfg.RelayUrl = "https://relay.example.com";
+        cfg.RelayEnabled = true;
+        cfg.RelaySession = new RelaySession
+        {
+            Sid = sid,
+            Token = "v2." + sid + "." + new string('B', 43),
+            ShortCode = "k7m2-q9xa",
+            Sas = "Q9X",
+            PublicKey = pair.PublicKey,
+            PrivateKey = pair.PrivateKey,
+            Fingerprint = RelayCrypto.Fingerprint(pair.PublicKey),
+            CreatedAt = DateTimeOffset.UtcNow,
+            ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+        };
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        Assert.NotNull(loaded.RelaySession);
+        Assert.Equal("K7M2Q9XA", loaded.RelaySession!.ShortCode);
+        Assert.Equal(pair.PublicKey, loaded.RelaySession.PublicKey);
+        Assert.Equal("https://relay.example.com", loaded.RelayUrl);
     }
 }

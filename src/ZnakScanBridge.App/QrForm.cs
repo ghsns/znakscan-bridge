@@ -100,7 +100,7 @@ internal sealed class QrForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0, 0, 0, 8),
         };
-        var copy = new Button { Text = "Копировать ссылку", AutoSize = true, Height = 32 };
+        var copy = new Button { Text = "Скопировать код", AutoSize = true, Height = 32 };
         copy.Click += (_, _) => CopyUrl();
         var openIn = new Button { Text = "Открыть папку In", AutoSize = true, Height = 32 };
         openIn.Click += (_, _) => OpenFolder(_app.Config.Current.InDir);

@@ -16,6 +16,7 @@ try {
 $bridge = $PSScriptRoot
 $app = Join-Path $bridge 'src\ZnakScanBridge.App\ZnakScanBridge.csproj'
 $tests = Join-Path $bridge 'tests\ZnakScanBridge.Core.Tests\ZnakScanBridge.Core.Tests.csproj'
+$appTests = Join-Path $bridge 'tests\ZnakScanBridge.App.Tests\ZnakScanBridge.App.Tests.csproj'
 $dist = Join-Path $bridge 'dist'
 $exe = Join-Path $dist 'ZnakScanBridge.exe'
 
@@ -55,9 +56,13 @@ try {
     New-Item -ItemType Directory -Force $dist | Out-Null
 
     if (-not $SkipTests) {
-        Write-Host "`n== Тесты ==" -ForegroundColor Cyan
+        Write-Host "`n== Тесты Core ==" -ForegroundColor Cyan
         & $dotnet test $tests -c Release --nologo -v:m
-        if ($LASTEXITCODE -ne 0) { throw "Тесты не прошли (exit $LASTEXITCODE)." }
+        if ($LASTEXITCODE -ne 0) { throw "Тесты Core не прошли (exit $LASTEXITCODE)." }
+
+        Write-Host "`n== Тесты UI (STA, буфер обмена) ==" -ForegroundColor Cyan
+        & $dotnet test $appTests -c Release --nologo -v:m
+        if ($LASTEXITCODE -ne 0) { throw "Тесты UI не прошли (exit $LASTEXITCODE)." }
     }
 
     Write-Host "`n== Публикация ==" -ForegroundColor Cyan

@@ -14,6 +14,9 @@ public sealed class BridgeServerOptions
     public TimeSpan AuthBlockDuration { get; init; } = TimeSpan.FromMinutes(1);
     public TimeSpan DefaultLongPoll { get; init; } = TimeSpan.FromSeconds(25);
     public TimeSpan MaxLongPoll { get; init; } = TimeSpan.FromSeconds(60);
+    /// <summary>Wrong 6-digit code attempts per IP inside the window.</summary>
+    public int PairCodeAttemptLimit { get; init; } = 5;
+    public TimeSpan PairCodeWindow { get; init; } = TimeSpan.FromMinutes(1);
     public string Version { get; init; } = BridgeInfo.DefaultVersion;
 }
 
@@ -26,6 +29,9 @@ public sealed class BridgeServer : IDisposable
     private readonly OperationLog _ops;
     private readonly BridgeServerOptions _options;
     private readonly AuthThrottle _auth;
+    private readonly AuthThrottle _pairCodeAuth;
+    private readonly PairingCode _pairingCode;
+    private readonly bool _ownsPairingCode;
     private readonly TransferActivity _activity;
 
     private HttpListener? _listener;
@@ -41,7 +47,8 @@ public sealed class BridgeServer : IDisposable
         BridgeLog log,
         OperationLog ops,
         BridgeServerOptions? options = null,
-        TransferActivity? activity = null)
+        TransferActivity? activity = null,
+        PairingCode? pairingCode = null)
     {
         _config = config;
         _tasks = tasks;
@@ -53,9 +60,18 @@ public sealed class BridgeServer : IDisposable
             _options.AuthFailureLimit,
             _options.AuthFailureWindow,
             _options.AuthBlockDuration);
+        _pairCodeAuth = new AuthThrottle(
+            _options.PairCodeAttemptLimit,
+            _options.PairCodeWindow,
+            TimeSpan.FromMinutes(1));
+        _pairingCode = pairingCode ?? new PairingCode();
+        _ownsPairingCode = pairingCode is null;
     }
 
     public event Action? StateChanged;
+
+    /// <summary>Six-digit code shown in the window and accepted by POST /pair.</summary>
+    public PairingCode PairCode => _pairingCode;
 
     public bool IsRunning { get { lock (_gate) return _running; } }
     public bool LanMode { get; private set; }
@@ -459,13 +475,8 @@ public sealed class BridgeServer : IDisposable
 
     private async Task HandlePairPostAsync(HttpListenerContext context, string ip)
     {
-        if (_auth.IsBlocked(ip))
-        {
-            await WriteJsonAsync(context, 429, new { ok = false, error = "rate_limited", detail = "too many failed attempts" }).ConfigureAwait(false);
-            return;
-        }
-
         string? token = context.Request.QueryString["token"];
+        string? code = context.Request.QueryString["code"];
         string? device = null;
         string? platform = null;
 
@@ -483,6 +494,8 @@ public sealed class BridgeServer : IDisposable
                 {
                     if (doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String)
                         token = t.GetString();
+                    if (doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String)
+                        code = c.GetString();
                     if (doc.RootElement.TryGetProperty("device", out var d) && d.ValueKind == JsonValueKind.String)
                         device = d.GetString();
                     if (doc.RootElement.TryGetProperty("platform", out var p) && p.ValueKind == JsonValueKind.String)
@@ -494,6 +507,66 @@ public sealed class BridgeServer : IDisposable
                 await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
                 return;
             }
+        }
+
+        // Short 6-digit code (manual pairing). Separate throttle: 5 failures/min/IP.
+        if (!string.IsNullOrWhiteSpace(code))
+        {
+            if (_pairCodeAuth.IsBlocked(ip))
+            {
+                await WriteJsonAsync(context, 429, new
+                {
+                    ok = false,
+                    error = "rate_limited",
+                    detail = "too many failed pairing codes",
+                }).ConfigureAwait(false);
+                return;
+            }
+
+            if (!_pairingCode.Matches(code))
+            {
+                _pairCodeAuth.RegisterFailure(ip);
+                _ops.Add("pair", "неверный код сопряжения", ip, false);
+                _log.Warn($"Неудачная попытка сопряжения по коду с {ip}.");
+                await WriteJsonAsync(context, 403, new { ok = false, error = "invalid_code" }).ConfigureAwait(false);
+                return;
+            }
+
+            _pairCodeAuth.Reset(ip);
+            _auth.Reset(ip);
+            var codeName = CleanDeviceName(device ?? GuessDeviceName(context.Request.UserAgent));
+            var codePlatform = CleanDeviceName(platform ?? GuessPlatform(context.Request.UserAgent), 24);
+            _config.AddPair(codeName, ip, context.Request.UserAgent, codePlatform);
+            _ops.Add("pair", $"{codeName} сопряжено по коду", ip, true, codeName);
+            _log.Info($"Сопряжено устройство «{codeName}» по коду ({ip}).");
+
+            await WriteJsonAsync(context, 200, new
+            {
+                ok = true,
+                token = _config.Current.Token,
+                device = new
+                {
+                    name = codeName,
+                    ip,
+                    platform = codePlatform,
+                    paired_at = DateTimeOffset.UtcNow,
+                },
+                server = new
+                {
+                    name = BridgeInfo.ProductName,
+                    version = _options.Version,
+                    port = _config.Current.Port,
+                    api = 1,
+                },
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // Legacy token pairing (QR link / Bearer) stays fully compatible.
+        if (_auth.IsBlocked(ip))
+        {
+            await WriteJsonAsync(context, 429, new { ok = false, error = "rate_limited", detail = "too many failed attempts" }).ConfigureAwait(false);
+            return;
         }
 
         if (!TokenGenerator.FixedTimeEquals(_config.Current.Token, token))
@@ -1429,5 +1502,7 @@ public sealed class BridgeServer : IDisposable
             return;
         _disposed = true;
         Stop();
+        if (_ownsPairingCode)
+            _pairingCode.Dispose();
     }
 }

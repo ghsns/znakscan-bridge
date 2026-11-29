@@ -138,6 +138,113 @@ public sealed class BridgeServerTests : IDisposable
     }
 
     [Fact]
+    public async Task ReissuedCode_InvalidatesOldQrAndToken()
+    {
+        var oldToken = _config.Current.Token;
+        var oldPair = await _anon.GetAsync(
+            $"pair?token={Uri.EscapeDataString(oldToken)}&format=json&device=OldPhone");
+        Assert.Equal(HttpStatusCode.OK, oldPair.StatusCode);
+        Assert.Contains(_config.Current.PairedDevices, d => d.Name == "OldPhone");
+
+        _config.ResetPairing();
+
+        var oldQr = await _anon.GetAsync($"pair?token={Uri.EscapeDataString(oldToken)}&format=json");
+        Assert.Equal(HttpStatusCode.Forbidden, oldQr.StatusCode);
+
+        // _client still carries the old bearer token.
+        var oldApi = await _client.GetAsync("status");
+        Assert.Equal(HttpStatusCode.Unauthorized, oldApi.StatusCode);
+
+        var newPair = await _anon.GetAsync(
+            $"pair?token={Uri.EscapeDataString(_config.Current.Token)}&format=json&device=NewPhone");
+        Assert.Equal(HttpStatusCode.OK, newPair.StatusCode);
+        Assert.Contains(_config.Current.PairedDevices, d => d.Name == "NewPhone");
+        Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "OldPhone");
+    }
+
+    [Fact]
+    public async Task PairByCode_ReturnsTokenAndRegistersDevice()
+    {
+        var code = _server.PairCode.Current;
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { code, device = "CodePhone", platform = "android" }),
+            Encoding.UTF8, "application/json");
+
+        var response = await _anon.PostAsync("pair", content);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var doc = await JsonAsync(response);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        var token = doc.RootElement.GetProperty("token").GetString();
+        Assert.Equal(_config.Current.Token, token);
+        Assert.Contains(_config.Current.PairedDevices, d => d.Name == "CodePhone");
+
+        var statusRequest = new HttpRequestMessage(HttpMethod.Get, "status");
+        statusRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var status = await _anon.SendAsync(statusRequest);
+        Assert.Equal(HttpStatusCode.OK, status.StatusCode);
+    }
+
+    [Fact]
+    public async Task PairByCode_WrongCode_IsRejected()
+    {
+        var wrong = _server.PairCode.Current == "000000" ? "111111" : "000000";
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { code = wrong, device = "WrongPhone" }),
+            Encoding.UTF8, "application/json");
+
+        var response = await _anon.PostAsync("pair", content);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("invalid_code", doc.RootElement.GetProperty("error").GetString());
+        Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "WrongPhone");
+    }
+
+    [Fact]
+    public async Task PairByCode_IsRateLimitedAfterFiveFailures()
+    {
+        var wrong = _server.PairCode.Current == "000000" ? "111111" : "000000";
+        for (var i = 0; i < 5; i++)
+        {
+            using var content = new StringContent(
+                JsonSerializer.Serialize(new { code = wrong }),
+                Encoding.UTF8, "application/json");
+            var response = await _anon.PostAsync("pair", content);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        }
+
+        using var blockedContent = new StringContent(
+            JsonSerializer.Serialize(new { code = _server.PairCode.Current }),
+            Encoding.UTF8, "application/json");
+        var blocked = await _anon.PostAsync("pair", blockedContent);
+        Assert.Equal((HttpStatusCode)429, blocked.StatusCode);
+    }
+
+    [Fact]
+    public async Task PairByCode_RotationInvalidatesOldCode()
+    {
+        var oldCode = _server.PairCode.Current;
+        using var first = new StringContent(
+            JsonSerializer.Serialize(new { code = oldCode, device = "OldCodePhone" }),
+            Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await _anon.PostAsync("pair", first)).StatusCode);
+
+        var newCode = _server.PairCode.Rotate();
+        Assert.NotEqual(oldCode, newCode);
+
+        using var oldContent = new StringContent(
+            JsonSerializer.Serialize(new { code = oldCode, device = "OldCodePhone2" }),
+            Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.Forbidden, (await _anon.PostAsync("pair", oldContent)).StatusCode);
+
+        using var newContent = new StringContent(
+            JsonSerializer.Serialize(new { code = newCode, device = "NewCodePhone" }),
+            Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await _anon.PostAsync("pair", newContent)).StatusCode);
+        Assert.Contains(_config.Current.PairedDevices, d => d.Name == "NewCodePhone");
+    }
+
+    [Fact]
     public async Task FullQueueFlow_ClaimResultAck_AndNoReprocessing()
     {
         var content = "code,value\r\n111,ok\r\n";

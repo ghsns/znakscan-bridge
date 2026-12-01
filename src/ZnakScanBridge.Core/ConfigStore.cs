@@ -72,6 +72,7 @@ public sealed class ConfigStore
                 }
             }
 
+            UnprotectSecrets(config);
             Normalize(config);
             _config = config;
             _loaded = true;
@@ -173,10 +174,88 @@ public sealed class ConfigStore
     private void SaveLocked()
     {
         Directory.CreateDirectory(BaseDir);
-        var json = JsonSerializer.Serialize(_config, JsonDefaults.Config);
+        // Secrets are encrypted on disk (DPAPI CurrentUser) but stay plain in memory.
+        var stored = _config.Clone();
+        ProtectSecrets(stored);
+        var json = JsonSerializer.Serialize(stored, JsonDefaults.Config);
         var tmp = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
         File.WriteAllText(tmp, json);
         File.Move(tmp, ConfigPath, overwrite: true);
+    }
+
+    private static void ProtectSecrets(AppConfig c)
+    {
+        c.Token = SecretProtector.Protect(c.Token);
+        c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret);
+        if (c.RelaySession is { } session)
+        {
+            session.Token = SecretProtector.Protect(session.Token);
+            session.PrivateKey = SecretProtector.Protect(session.PrivateKey);
+        }
+    }
+
+    /// <summary>
+    /// Decrypts DPAPI values. Plain legacy values pass through, so an old config is
+    /// read as is and encrypted on the next save. A secret from another machine or
+    /// user cannot be decrypted: it is cleared with a clear warning and regenerated.
+    /// </summary>
+    private void UnprotectSecrets(AppConfig c)
+    {
+        if (SecretProtector.IsProtected(c.Token))
+        {
+            if (SecretProtector.TryUnprotect(c.Token, out var token, out var error))
+            {
+                c.Token = token;
+            }
+            else
+            {
+                c.Token = "";
+                _warnings.Add($"Токен в config.json зашифрован для другого пользователя или компьютера ({error}). " +
+                              "Сгенерирован новый токен — телефон нужно сопрячь заново.");
+            }
+        }
+
+        if (SecretProtector.IsProtected(c.RelayDeviceSecret))
+        {
+            if (SecretProtector.TryUnprotect(c.RelayDeviceSecret, out var secret, out var error))
+            {
+                c.RelayDeviceSecret = secret;
+            }
+            else
+            {
+                c.RelayDeviceSecret = "";
+                _warnings.Add($"Секрет relay зашифрован для другого пользователя или компьютера ({error}). " +
+                              "Будет создан новый при включении интернет-режима.");
+            }
+        }
+
+        if (c.RelaySession is not { } session)
+            return;
+
+        var broken = false;
+        if (SecretProtector.IsProtected(session.Token))
+        {
+            if (SecretProtector.TryUnprotect(session.Token, out var token, out _))
+                session.Token = token;
+            else
+                broken = true;
+        }
+
+        if (SecretProtector.IsProtected(session.PrivateKey))
+        {
+            if (SecretProtector.TryUnprotect(session.PrivateKey, out var key, out _))
+                session.PrivateKey = key;
+            else
+                broken = true;
+        }
+
+        if (broken)
+        {
+            session.Token = "";
+            session.PrivateKey = "";
+            _warnings.Add("Ключи relay-сессии зашифрованы для другого пользователя или компьютера; " +
+                          "сессия будет создана новая (нужно сопряжение телефона).");
+        }
     }
 
     private void Normalize(AppConfig c)
@@ -218,6 +297,15 @@ public sealed class ConfigStore
         }
 
         c.ProcessedRetentionDays = Math.Clamp(c.ProcessedRetentionDays, 0, 3650);
+        c.OutRetentionDays = Math.Clamp(c.OutRetentionDays, 0, 3650);
+        c.OneCGroup = (c.OneCGroup ?? "").Trim();
+        c.SecuredExtraDirs = (c.SecuredExtraDirs ?? new List<string>())
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Select(NormalizeOptionalPath)
+            .Where(d => d.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(16)
+            .ToList();
 
         if (!TokenGenerator.IsWellFormed(c.Token))
         {
@@ -316,9 +404,23 @@ public sealed class ConfigStore
         }
     }
 
-    private static string NormalizePath(string? value, string fallback)
+    /// <summary>Expands and canonicalizes a path; returns "" instead of throwing.</summary>
+    private static string NormalizeOptionalPath(string? value)
     {
-        var path = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(value))
+            return "";
+        try
+        {
+            return Path.GetFullPath(Environment.ExpandEnvironmentVariables(value.Trim().Trim('"')));
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string NormalizePath(string? value, string fallback)
+    {        var path = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim().Trim('"');
         try
         {
             path = Environment.ExpandEnvironmentVariables(path);

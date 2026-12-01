@@ -294,7 +294,11 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal(id, resultDoc.RootElement.GetProperty("task_id").GetString());
         var savedPath = resultDoc.RootElement.GetProperty("path").GetString()!;
         Assert.True(File.Exists(savedPath));
-        Assert.Equal(resultBytes, await File.ReadAllBytesAsync(savedPath));
+        // The result contract adds `# task;` (and `# doc;` when the task has one);
+        // the phone's data rows are kept as they are.
+        var savedText = await File.ReadAllTextAsync(savedPath);
+        Assert.StartsWith("# task;task001.csv", savedText);
+        Assert.Contains("code,result\r\n123,ok\r\n", savedText);
 
         // Status includes result
         var statusResponse = await _client.GetAsync($"tasks/{id}/status");

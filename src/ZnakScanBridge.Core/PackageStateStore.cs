@@ -26,6 +26,8 @@ public sealed class PackageState
     public string? ResultPath { get; set; }
     public string? ResultSha256 { get; set; }
     public long? ResultSize { get; set; }
+    /// <summary>Document number from the task (`doc` column or `task_&lt;doc&gt;_&lt;ts&gt;` name).</summary>
+    public string? Doc { get; set; }
     public DateTimeOffset? DoneAt { get; set; }
     public string? ProcessedPath { get; set; }
     public bool DeletedAfterProcess { get; set; }

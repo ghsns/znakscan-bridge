@@ -15,6 +15,21 @@ public sealed class AppConfig
     public bool MinimizeToTrayOnClose { get; set; } = true;
     /// <summary>Delete files from Processed after N days; 0 keeps them forever.</summary>
     public int ProcessedRetentionDays { get; set; } = 30;
+    /// <summary>Delete files from Out after N days; 0 keeps them forever (not recommended: Out holds real codes).</summary>
+    public int OutRetentionDays { get; set; } = 30;
+    /// <summary>
+    /// 1С compatibility mode: after ack the last result is copied to <c>Out\result.csv</c>,
+    /// because the processing reads exactly that name. On by default for the pilot.
+    /// </summary>
+    public bool CopyResultCsvFor1C { get; set; } = true;
+    /// <summary>Restrict Out/Processed (and <see cref="SecuredExtraDirs"/>) to the current user and SYSTEM.</summary>
+    public bool SecureFolders { get; set; } = true;
+    /// <summary>Optional 1С service group granted modify on the secured folders («DOMAIN\Group»).</summary>
+    public string OneCGroup { get; set; } = "";
+    /// <summary>Extra folders to secure, e.g. the exchange root that holds report.txt.</summary>
+    public List<string> SecuredExtraDirs { get; set; } = new();
+    /// <summary>Show «Отправить → ZnakScan» in the Explorer SendTo menu.</summary>
+    public bool ExplorerSendTo { get; set; } = true;
     public bool AllowCgnat { get; set; } = true;
     public List<PairedDevice> PairedDevices { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -57,6 +72,7 @@ public sealed class AppConfig
             .Select(d => d.Clone())
             .ToList() ?? new List<PairedDevice>();
         clone.RelaySession = RelaySession?.Clone();
+        clone.SecuredExtraDirs = SecuredExtraDirs?.ToList() ?? new List<string>();
         return clone;
     }
 }

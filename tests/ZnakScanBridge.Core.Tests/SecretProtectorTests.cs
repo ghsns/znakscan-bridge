@@ -1,0 +1,173 @@
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace ZnakScanBridge.Core.Tests;
+
+public sealed class SecretProtectorTests
+{
+    [Fact]
+    public void RoundTrip_RestoresOriginalValue()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var plain = "v2." + new string('a', 32) + "." + new string('B', 43);
+
+        var stored = SecretProtector.Protect(plain);
+
+        Assert.StartsWith(SecretProtector.Prefix, stored);
+        Assert.DoesNotContain(plain, stored);
+        Assert.True(SecretProtector.TryUnprotect(stored, out var restored, out var error), error);
+        Assert.Equal(plain, restored);
+    }
+
+    [Fact]
+    public void Protect_IsIdempotent_AndEmptyStaysEmpty()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var once = SecretProtector.Protect("secret");
+        Assert.Equal(once, SecretProtector.Protect(once));
+        Assert.Equal("", SecretProtector.Protect(""));
+        Assert.Equal("", SecretProtector.Protect(null));
+    }
+
+    [Fact]
+    public void PlainLegacyValue_PassesThrough()
+    {
+        Assert.True(SecretProtector.TryUnprotect("plain-token", out var plain, out _));
+        Assert.Equal("plain-token", plain);
+    }
+
+    [Fact]
+    public void ForeignOrBrokenValue_ReportsClearError()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var broken = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("not dpapi"));
+
+        Assert.False(SecretProtector.TryUnprotect(broken, out _, out var error));
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+}
+
+public sealed class ConfigSecretTests
+{
+    private static string ReadRaw(string path) => File.ReadAllText(path);
+
+    [Fact]
+    public void Secrets_AreEncryptedAtRest_AndReadBack()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var store = new ConfigStore(temp.Combine("config.json"), temp.Path);
+        var created = store.Load();
+
+        store.Update(c =>
+        {
+            c.RelayEnabled = true;
+            c.RelaySession = new RelaySession
+            {
+                Sid = new string('a', 32),
+                Token = "v2." + new string('a', 32) + "." + new string('B', 43),
+                PublicKey = RelayCrypto.CreateKeyPair().PublicKey,
+                PrivateKey = RelayCrypto.CreateKeyPair().PrivateKey,
+            };
+        });
+        var expected = store.Current;
+
+        var raw = ReadRaw(store.ConfigPath);
+        Assert.DoesNotContain(created.Token, raw);
+        Assert.Contains(SecretProtector.Prefix, raw);
+        Assert.DoesNotContain(expected.RelaySession!.PrivateKey, raw);
+        Assert.DoesNotContain(expected.RelaySession.Token, raw);
+
+        var reloaded = new ConfigStore(store.ConfigPath, temp.Path);
+        var config = reloaded.Load();
+
+        Assert.Equal(expected.Token, config.Token);
+        Assert.Equal(expected.RelayDeviceSecret, config.RelayDeviceSecret);
+        Assert.NotNull(config.RelaySession);
+        Assert.Equal(expected.RelaySession.PrivateKey, config.RelaySession!.PrivateKey);
+        Assert.Equal(expected.RelaySession.Token, config.RelaySession.Token);
+        Assert.Empty(reloaded.Warnings);
+    }
+
+    [Fact]
+    public void LegacyPlainConfig_IsReadAndEncryptedOnSave()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        var token = TokenGenerator.Create();
+        cfg.Token = token;
+        cfg.RelayDeviceSecret = RelayCrypto.CreateDeviceSecret();
+        File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        Assert.Equal(token, loaded.Token);
+
+        // Load() saves the normalized config, so the token must now be encrypted on disk.
+        var raw = ReadRaw(path);
+        Assert.DoesNotContain(token, raw);
+        Assert.Contains(SecretProtector.Prefix, raw);
+    }
+
+    [Fact]
+    public void ForeignToken_ProducesClearWarningAndNewToken()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        // Valid DPAPI structure of another user cannot be simulated, but a value that
+        // looks encrypted and fails to decrypt must not be silently accepted.
+        cfg.Token = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("foreign-machine"));
+        File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        Assert.NotEqual(cfg.Token, loaded.Token);
+        Assert.True(TokenGenerator.IsWellFormed(loaded.Token));
+        Assert.Contains(store.Warnings, w => w.Contains("другого пользователя или компьютера", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void ForeignRelaySessionKeys_ClearSessionWithWarning()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var pair = RelayCrypto.CreateKeyPair();
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        cfg.RelaySession = new RelaySession
+        {
+            Sid = new string('a', 32),
+            Token = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("x")),
+            PublicKey = pair.PublicKey,
+            PrivateKey = pair.PrivateKey,
+        };
+        File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        Assert.Null(loaded.RelaySession);
+        Assert.Contains(store.Warnings, w => w.Contains("relay-сессии зашифрованы", StringComparison.OrdinalIgnoreCase));
+    }
+}

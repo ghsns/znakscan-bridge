@@ -14,7 +14,7 @@ namespace ZnakScanBridge.App;
 /// </summary>
 internal static class Diagnostics
 {
-    public const string SupportEmail = "sensor.ru+addon@gmail.com";
+    public const string SupportEmail = "ZnakScan@mail.ru";
 
     private const long MaxLogBytes = 4 * 1024 * 1024;
 

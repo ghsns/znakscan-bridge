@@ -484,6 +484,20 @@ public sealed class TaskStoreTests
     }
 
     [Fact]
+    public void SaveUpload_KeepsAResultNameForOneC()
+    {
+        using var f = new Fixture();
+        var data = Encoding.UTF8.GetBytes("code;name\n0104600000000015;тест\n");
+
+        var file = f.Store.SaveUpload("result_task040_20261130-180001.csv", data);
+
+        Assert.Equal("result_task040_20261130-180001.csv", file.Name);
+        Assert.Equal(f.Out, Path.GetDirectoryName(file.FullPath));
+        Assert.True(File.Exists(file.FullPath));
+        Assert.Equal(data, File.ReadAllBytes(file.FullPath));
+    }
+
+    [Fact]
     public void Configure_SwitchesFolders()
     {        using var f = new Fixture();
         f.WriteTask("taskA.csv");

@@ -31,6 +31,8 @@ public sealed class TaskStore
     private bool _firstSnapshot = true;
     private long _version;
     private DateTimeOffset _lastPrune = DateTimeOffset.MinValue;
+    private readonly HashSet<string> _unstableLogged = new(StringComparer.OrdinalIgnoreCase);
+    private bool _publishResultAlias;
 
     public TaskStore(
         string inDir,
@@ -47,6 +49,7 @@ public sealed class TaskStore
         _options = options ?? new TaskStoreOptions();
         _time = time ?? TimeProvider.System;
         _log = log;
+        _publishResultAlias = _options.PublishResultAlias;
         _states = new PackageStateStore(statePath);
         if (_states.LoadWarning is { } warning)
             _log?.Warn(warning);
@@ -60,6 +63,18 @@ public sealed class TaskStore
     public string ProcessedDir { get { lock (_gate) return _processedDir; } }
     public bool DeleteAfterProcess { get { lock (_gate) return _deleteAfterProcess; } }
     public TimeSpan ClaimTtl => _options.ClaimTtl;
+
+    /// <summary>
+    /// 1С compatibility: after ack the last result is copied to
+    /// <c>Out\result.csv</c>. Changeable at runtime (config window).
+    /// </summary>
+    public bool PublishResultAlias
+    {
+        get { lock (_gate) return _publishResultAlias; }
+        set { lock (_gate) _publishResultAlias = value; }
+    }
+
+    public string ResultAliasName => _options.ResultAliasName;
 
     public void Configure(string inDir, string outDir, string processedDir, bool deleteAfterProcess)
     {
@@ -299,6 +314,8 @@ public sealed class TaskStore
             else if (state.Status == PackageStatus.Done)
             {
                 outcome = new AckOutcome(AckStatus.AlreadyDone, ToView(state), state.ProcessedPath, state.DeletedAfterProcess);
+                if (_publishResultAlias)
+                    PublishResultAliasLocked(state);
             }
             else
             {
@@ -336,6 +353,9 @@ public sealed class TaskStore
                     _hashCache.Remove(source ?? "");
                     outcome = new AckOutcome(AckStatus.Ok, ToView(state), processedPath, deleted);
                     _log?.Info($"Задание {state.FileName} обработано ({(deleted ? "удалено" : "перемещено в Processed")}).");
+
+                    if (_publishResultAlias)
+                        PublishResultAliasLocked(state);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -380,7 +400,12 @@ public sealed class TaskStore
                 return outcome;
             }
 
-            var sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+            var ext = FileNames.ExtensionFor(uploadFileName, contentType);
+            // The result must carry the task name and the document number in its
+            // header, even if the phone did not know them. The hash/idempotency check
+            // below works on exactly the bytes that are written to Out.
+            var payload = ResultContract.ApplyHeader(data, state.FileName, state.Doc, ext);
+            var sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
 
             if (state.ResultReceivedAt is not null &&
                 string.Equals(state.ResultSha256, sha, StringComparison.OrdinalIgnoreCase) &&
@@ -391,7 +416,7 @@ public sealed class TaskStore
                     state.FileName,
                     state.ResultName ?? Path.GetFileName(existing),
                     existing,
-                    state.ResultSize ?? data.LongLength,
+                    state.ResultSize ?? payload.LongLength,
                     sha,
                     new DateTimeOffset(File.GetLastWriteTimeUtc(existing), TimeSpan.Zero),
                     Duplicate: true));
@@ -420,14 +445,13 @@ public sealed class TaskStore
             try
             {
                 Directory.CreateDirectory(_outDir);
-                var ext = FileNames.ExtensionFor(uploadFileName, contentType);
                 var baseName = FileNames.BuildResultBaseName(state.FileName, now);
                 var finalPath = FileNames.UniquePath(_outDir, baseName + ext);
                 var tempPath = Path.Combine(_outDir, $".tmp-{Guid.NewGuid():N}{ext}");
 
                 try
                 {
-                    File.WriteAllBytes(tempPath, data);
+                    File.WriteAllBytes(tempPath, payload);
                     File.Move(tempPath, finalPath);
                 }
                 catch
@@ -440,7 +464,7 @@ public sealed class TaskStore
                 state.ResultName = Path.GetFileName(finalPath);
                 state.ResultPath = finalPath;
                 state.ResultSha256 = sha;
-                state.ResultSize = data.LongLength;
+                state.ResultSize = payload.LongLength;
 
                 if (state.Status == PackageStatus.Pending || state.Status == PackageStatus.Missing)
                 {
@@ -463,10 +487,11 @@ public sealed class TaskStore
                     state.FileName,
                     state.ResultName,
                     finalPath,
-                    data.LongLength,
+                    payload.LongLength,
                     sha,
                     now));
-                _log?.Info($"Результат сохранён: {state.ResultName} ({data.LongLength} Б).");
+                _log?.Info($"Результат сохранён: {state.ResultName} ({payload.LongLength} Б)." +
+                           (state.Doc is { Length: > 0 } doc ? $" Документ: {doc}." : ""));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -493,7 +518,11 @@ public sealed class TaskStore
                 safe = "file";
 
             var now = _time.GetUtcNow();
-            var baseName = $"upload_{now.ToLocalTime():yyyyMMdd_HHmmss}_{safe}";
+            // A result file keeps its name: 1С watches `result_*` in Out, and a
+            // manual «Отправить на ПК» must look like an automatic result.
+            var baseName = safe.StartsWith("result_", StringComparison.OrdinalIgnoreCase)
+                ? safe
+                : $"upload_{now.ToLocalTime():yyyyMMdd_HHmmss}_{safe}";
             Directory.CreateDirectory(_outDir);
             var finalPath = FileNames.UniquePath(_outDir, baseName);
             var tempPath = Path.Combine(_outDir, $".tmp-{Guid.NewGuid():N}");
@@ -576,9 +605,31 @@ public sealed class TaskStore
                 if (fi.Length <= 0)
                     continue;
 
+                var lengthBefore = fi.Length;
+                var ticksBefore = fi.LastWriteTimeUtc.Ticks;
                 var sha = TryHash(path, fi);
                 if (sha is null)
                     continue;
+
+                _options.AfterHashForTests?.Invoke(path);
+
+                // 1С may have rewritten the file while we were reading it (a plain
+                // overwrite of task.csv). Re-check length and mtime: a changed file
+                // is skipped and picked up by the next scan with a new id.
+                fi.Refresh();
+                if (!fi.Exists || fi.Length != lengthBefore ||
+                    fi.LastWriteTimeUtc.Ticks != ticksBefore)
+                {
+                    _hashCache.Remove(path);
+                    if (_unstableLogged.Add(path))
+                        _log?.Warn($"Файл {fi.Name} изменяется во время чтения; задание взято не будет, ждём стабильной копии.");
+                    continue;
+                }
+
+                if (_unstableLogged.Remove(path))
+                    _log?.Info($"Файл {fi.Name} стабилен, задание добавлено в очередь.");
+
+                var doc = TaskDocument.ReadFromTaskFile(path) ?? TaskDocument.FromFileName(fi.Name);
 
                 var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
                 var state = _states.Get(id);
@@ -591,6 +642,7 @@ public sealed class TaskStore
                         FileName = fi.Name,
                         Size = fi.Length,
                         Sha256 = sha,
+                        Doc = doc,
                         CreatedAt = SafeCreatedAt(fi, now),
                         FirstSeenAt = now,
                         Status = PackageStatus.Pending,
@@ -615,6 +667,12 @@ public sealed class TaskStore
                         state.FileName = fi.Name;
                         state.Size = fi.Length;
                         state.Sha256 = sha;
+                        dirty = true;
+                    }
+
+                    if (!string.Equals(state.Doc, doc, StringComparison.Ordinal))
+                    {
+                        state.Doc = doc;
                         dirty = true;
                     }
 
@@ -818,7 +876,46 @@ public sealed class TaskStore
         s.ResultReceivedAt is not null,
         s.ResultName,
         s.DoneAt,
-        s.ProcessedPath is null ? null : Path.GetFileName(s.ProcessedPath));
+        s.ProcessedPath is null ? null : Path.GetFileName(s.ProcessedPath),
+        s.Doc);
+
+    /// <summary>
+    /// 1С compatibility: publishes the last result under the fixed name
+    /// <c>Out\result.csv</c> (write to a temp file, then rename). The timestamped
+    /// file stays in Out as history.
+    /// </summary>
+    private void PublishResultAliasLocked(PackageState state)
+    {
+        string? temp = null;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(state.ResultPath) || !File.Exists(state.ResultPath))
+                return;
+
+            var alias = Path.GetFileName(_options.ResultAliasName);
+            if (alias.Length == 0)
+                alias = OutRetention.ResultAliasName;
+
+            Directory.CreateDirectory(_outDir);
+            var destination = Path.Combine(_outDir, alias);
+            temp = Path.Combine(_outDir, ".tmp-" + Guid.NewGuid().ToString("N") + Path.GetExtension(alias));
+            File.Copy(state.ResultPath, temp, overwrite: true);
+            File.Move(temp, destination, overwrite: true);
+            temp = null;
+            _log?.Info($"Результат для 1С: {Path.GetFileName(state.ResultPath)} → Out\\{alias}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log?.Warn($"Не удалось опубликовать {_options.ResultAliasName} для 1С: {ex.Message}");
+        }
+        finally
+        {
+            if (temp is not null)
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { /* ignore */ }
+            }
+        }
+    }
 
     private static bool SameDevice(string? claimedBy, string device) =>
         !string.IsNullOrWhiteSpace(claimedBy) &&

@@ -11,10 +11,14 @@
     <RootNamespace>ZnakScanBridge.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.2.6</Version>
-    <FileVersion>1.2.6.0</FileVersion>
-    <AssemblyVersion>1.2.6.0</AssemblyVersion>
-    <InformationalVersion>1.2.6</InformationalVersion>
+    <Version>1.2.7</Version>
+    <FileVersion>1.2.7.0</FileVersion>
+    <AssemblyVersion>1.2.7.0</AssemblyVersion>
+    <InformationalVersion>1.2.7</InformationalVersion>
+    <!-- Reproducible release: the commit sha must not change the exe hash, otherwise
+         README/SHA256SUMS cannot describe the tagged source. The sha is recorded in
+         the GitHub release instead. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <SatelliteResourceLanguages>en;ru</SatelliteResourceLanguages>
@@ -39,3 +43,4 @@
   </ItemGroup>
 
 </Project>
+

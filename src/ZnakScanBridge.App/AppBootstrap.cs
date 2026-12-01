@@ -15,6 +15,8 @@ internal sealed class AppBootstrap : IDisposable
     private bool? _lastAutostart;
     private (string In, string Out, string Processed, bool Delete)? _lastFolders;
     private (string Dir, bool Delete, int Days)? _lastArchive;
+    private (string Dir, int Days)? _lastOutRetention;
+    private string? _lastAcl;
 
     public AppBootstrap(CliOptions cli)
     {
@@ -55,7 +57,11 @@ internal sealed class AppBootstrap : IDisposable
             cfg.OutDir,
             cfg.ProcessedDir,
             Config.StatePath,
-            new TaskStoreOptions { StableAge = TimeSpan.FromMilliseconds(800) },
+            new TaskStoreOptions
+            {
+                StableAge = TimeSpan.FromMilliseconds(800),
+                PublishResultAlias = cfg.CopyResultCsvFor1C,
+            },
             log: Log);
         Transfers = new TransferActivity();
         Server = new BridgeServer(
@@ -92,6 +98,8 @@ internal sealed class AppBootstrap : IDisposable
         Updates.StateChanged += () => UpdateStateChanged?.Invoke();
         _lastFolders = (cfg.InDir, cfg.OutDir, cfg.ProcessedDir, cfg.DeleteAfterProcess);
         _lastArchive = (cfg.ProcessedDir, cfg.DeleteAfterProcess, cfg.ProcessedRetentionDays);
+        _lastOutRetention = (cfg.OutDir, cfg.OutRetentionDays);
+        _lastAcl = AclSignature(cfg);
     }
 
     public ConfigStore Config { get; }
@@ -127,16 +135,18 @@ internal sealed class AppBootstrap : IDisposable
         _discovery.Start();
         Relay.Start();
         Updates.Start();
+        var cfg = Config.Current;
         _rescanTimer = new System.Threading.Timer(_ => SafeRefresh(), null, 1200, 1200);
         CleanupArchive();
-        _archiveTimer = new System.Threading.Timer(_ => CleanupArchive(), null,
+        CleanupOut();
+        _archiveTimer = new System.Threading.Timer(_ => CleanupMaintenance(), null,
             TimeSpan.FromHours(24), TimeSpan.FromHours(24));
+        SecureFolders(cfg);
 
         Log.Info(Server.IsRunning
             ? $"HTTP: {Server.BoundPrefix} ({(Server.LanMode ? "LAN" : "только localhost")})."
             : $"HTTP не запущен: {Server.LastError}");
 
-        var cfg = Config.Current;
         if (cfg.Autostart)
             SyncAutostart(true);
 
@@ -226,6 +236,22 @@ internal sealed class AppBootstrap : IDisposable
             CleanupArchive();
         }
 
+        var outRetention = (cfg.OutDir, cfg.OutRetentionDays);
+        if (_lastOutRetention != outRetention)
+        {
+            _lastOutRetention = outRetention;
+            CleanupOut();
+        }
+
+        Tasks.PublishResultAlias = cfg.CopyResultCsvFor1C;
+
+        var acl = AclSignature(cfg);
+        if (!string.Equals(_lastAcl, acl, StringComparison.Ordinal))
+        {
+            _lastAcl = acl;
+            SecureFolders(cfg);
+        }
+
         ConfigChanged?.Invoke();
     }
 
@@ -273,6 +299,81 @@ internal sealed class AppBootstrap : IDisposable
             Log.Warn($"Архив Processed: очистка не удалась — {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// Out holds real marking codes; it is pruned by age so they do not pile up.
+    /// result.csv/report.txt younger than a day are kept for 1С.
+    /// </summary>
+    private void CleanupOut()
+    {
+        if (_disposed)
+            return;
+
+        try
+        {
+            var cfg = Config.Current;
+            if (cfg.OutRetentionDays <= 0)
+                return;
+
+            var removed = OutRetention.Cleanup(cfg.OutDir, cfg.OutRetentionDays, DateTimeOffset.UtcNow);
+            if (removed > 0)
+                Log.Info($"Out: удалено {removed} файлов старше {cfg.OutRetentionDays} дн.");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Out: очистка не удалась — {ex.Message}");
+        }
+    }
+
+    private void CleanupMaintenance()
+    {
+        CleanupArchive();
+        CleanupOut();
+    }
+
+    /// <summary>
+    /// Restricts Out/Processed (and configured extra folders) to the current user and
+    /// SYSTEM, plus the 1С group when set. Runs in the background: on a big Out the
+    /// recursive pass takes a moment.
+    /// </summary>
+    private void SecureFolders(AppConfig cfg)
+    {
+        if (!cfg.SecureFolders)
+            return;
+
+        var folders = new[] { cfg.OutDir, cfg.ProcessedDir }
+            .Concat(cfg.SecuredExtraDirs ?? new List<string>())
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (folders.Length == 0)
+            return;
+
+        var group = cfg.OneCGroup;
+        _ = Task.Run(() =>
+        {
+            foreach (var folder in folders)
+            {
+                try
+                {
+                    var outcome = FolderAcl.Apply(folder, group);
+                    if (outcome.Ok)
+                        Log.Info("ACL: " + outcome.Message);
+                    else
+                        Log.Warn($"ACL: {folder} — {outcome.Message}");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"ACL: {folder} — {ex.Message}");
+                }
+            }
+        });
+    }
+
+    private static string AclSignature(AppConfig cfg) =>
+        cfg.SecureFolders + "|" + cfg.OneCGroup + "|" + string.Join(";", cfg.SecuredExtraDirs ?? new List<string>()) +
+        "|" + cfg.OutDir + "|" + cfg.ProcessedDir;
 
     private void SyncAutostart(bool enabled)
     {

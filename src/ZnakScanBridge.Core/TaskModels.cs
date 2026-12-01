@@ -14,7 +14,8 @@ public sealed record PackageView(
     bool ResultReceived,
     string? ResultName,
     DateTimeOffset? DoneAt,
-    string? ProcessedName);
+    string? ProcessedName,
+    string? Doc = null);
 
 public sealed record PackageChange(
     IReadOnlyList<string> AddedPending,
@@ -106,4 +107,12 @@ public sealed class TaskStoreOptions
     public TimeSpan ClaimTtl { get; init; } = TimeSpan.FromMinutes(10);
     public int MaxListed { get; init; } = 200;
     public int HashCacheLimit { get; init; } = 2000;
+    /// <summary>
+    /// 1С compatibility: after ack copy the last result to <c>Out\result.csv</c>.
+    /// The task store also exposes a mutable <see cref="TaskStore.PublishResultAlias"/>.
+    /// </summary>
+    public bool PublishResultAlias { get; init; }
+    public string ResultAliasName { get; init; } = OutRetention.ResultAliasName;
+    /// <summary>Test seam: runs after a task file is hashed, before it is re-checked for stability.</summary>
+    public Action<string>? AfterHashForTests { get; init; }
 }

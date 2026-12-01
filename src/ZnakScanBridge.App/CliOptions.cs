@@ -15,6 +15,9 @@ internal sealed class CliOptions
     public bool ShowHelp { get; private set; }
     public string? Error { get; private set; }
 
+    /// <summary>Files passed by «Отправить → ZnakScan» (one or many selected).</summary>
+    public List<string> TaskFiles { get; } = new();
+
     public static CliOptions Parse(string[] args)
     {
         var result = new CliOptions();
@@ -80,6 +83,19 @@ internal sealed class CliOptions
                     else
                         result.Error = "Некорректный --run-seconds";
                     break;
+                case "--send-task":
+                    var first = NextValue();
+                    if (string.IsNullOrWhiteSpace(first))
+                    {
+                        result.Error ??= "Не указан файл для --send-task";
+                        break;
+                    }
+                    result.TaskFiles.Add(first);
+                    // Explorer appends every selected file after the flag.
+                    while (i + 1 < args.Length &&
+                           !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                        result.TaskFiles.Add(args[++i]);
+                    break;
                 case "--help":
                 case "-h":
                 case "/?":
@@ -110,6 +126,7 @@ internal sealed class CliOptions
           --headless             запуск без окна и трея (для тестов/сервиса)
           --minimized            запуск свёрнутым в трей
           --run-seconds <число>  выйти автоматически через N секунд (headless и GUI)
+          --send-task <файл>     отправить CSV/JSON в очередь заданий и выйти
           --reset-token          сгенерировать новый токен при запуске
           --help                 эта справка
         """;

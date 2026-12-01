@@ -118,6 +118,10 @@ internal static class Diagnostics
         sb.AppendLine("  lan: " + config.AllowCgnat);
         sb.AppendLine("  deleteAfterProcess: " + config.DeleteAfterProcess);
         sb.AppendLine("  processedRetentionDays: " + config.ProcessedRetentionDays);
+        sb.AppendLine("  outRetentionDays: " + config.OutRetentionDays);
+        sb.AppendLine("  copyResultCsvFor1C: " + config.CopyResultCsvFor1C);
+        sb.AppendLine("  secureFolders: " + config.SecureFolders);
+        sb.AppendLine("  oneCGroup: " + (string.IsNullOrWhiteSpace(config.OneCGroup) ? "—" : config.OneCGroup));
         sb.AppendLine("  relayEnabled: " + config.RelayEnabled);
         sb.AppendLine("  relayUrl: " + config.RelayUrl);
         sb.AppendLine("  pairedDevices: " + config.PairedDevices.Count);

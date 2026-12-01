@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using ZnakScanBridge.Core;
 
 namespace ZnakScanBridge.App;
 
@@ -25,10 +26,102 @@ internal static class Program
             return 2;
         }
 
+        if (cli.TaskFiles.Count > 0)
+            return RunSendTask(cli);
+
         if (cli.Headless)
             return RunHeadless(cli);
 
         return RunGui(cli);
+    }
+
+    /// <summary>
+    /// «Отправить → ZnakScan» from Explorer: put the files into the inbox, then
+    /// make sure an instance is running so the phone can pick them up.
+    /// </summary>
+    private static int RunSendTask(CliOptions cli)
+    {
+        AppConfig config;
+        try
+        {
+            config = new ConfigStore(cli.ConfigPath).Load();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Не удалось прочитать настройки ZnakScan Bridge:\n\n" + ex.Message,
+                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 2;
+        }
+
+        var added = 0;
+        var problems = new List<string>();
+        foreach (var file in cli.TaskFiles.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var result = TaskInbox.Send(file, config.InDir);
+                if (result.Status == TaskInboxStatus.Added)
+                    added++;
+                else if (result.Status == TaskInboxStatus.Rejected)
+                    problems.Add(result.Message);
+                // AlreadyQueued: the same task is waiting, nothing to do.
+            }
+            catch (Exception ex)
+            {
+                problems.Add($"{Path.GetFileName(file)}: {ex.Message}");
+            }
+        }
+
+        if (problems.Count > 0)
+        {
+            MessageBox.Show(string.Join("\n", problems), "ZnakScan Bridge",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        if (added == 0)
+            return problems.Count > 0 ? 1 : 0;
+
+        if (!IsInstanceRunning())
+            StartBridge(cli);
+
+        return 0;
+    }
+
+    private static bool IsInstanceRunning()
+    {
+        try
+        {
+            using var existing = Mutex.OpenExisting(AppInfo.MutexName);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void StartBridge(CliOptions cli)
+    {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exe))
+                return;
+
+            var info = new ProcessStartInfo
+            {
+                FileName = exe,
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory,
+            };
+            if (!string.IsNullOrWhiteSpace(cli.ConfigPath))
+                info.Arguments = $"--config \"{cli.ConfigPath}\"";
+            Process.Start(info);
+        }
+        catch
+        {
+            // The task is already in the inbox; the user can start the app manually.
+        }
     }
 
     private static int RunHeadless(CliOptions cli)

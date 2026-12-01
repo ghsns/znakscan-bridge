@@ -70,6 +70,8 @@ internal sealed class TrayAppContext : ApplicationContext
 
         UpdateTray();
         StartShowListener();
+        SendToIntegration.Ensure(_app.Config.Current.ExplorerSendTo,
+            Environment.ProcessPath ?? Application.ExecutablePath, _app.Log);
 
         var showOnStart = !cli.Minimized &&
                           (_app.Config.Current.ShowWindowOnStart || app.FirstRun);
@@ -489,8 +491,50 @@ internal sealed class TrayAppContext : ApplicationContext
         _menu.Items.Add(new ToolStripMenuItem("Проверить обновления", null, (_, _) => CheckUpdates()));
         _menu.Items.Add(new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain()));
         _menu.Items.Add(new ToolStripMenuItem("Показать QR", null, (_, _) => ShowQr()));
+
+        var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+        var sendToReady = SendToIntegration.PointsTo(exe);
+        var sendTo = new ToolStripMenuItem(
+            sendToReady ? "«Отправить» в Проводнике: вкл" : "«Отправить» в Проводнике: выкл")
+        {
+            Checked = sendToReady,
+            ToolTipText = "ПКМ по CSV/JSON → Отправить → ZnakScan",
+        };
+        sendTo.Click += (_, _) => ToggleSendTo();
+        _menu.Items.Add(sendTo);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Выход", null, (_, _) => ExitApp()));
+    }
+
+    /// <summary>Adds or removes «Отправить → ZnakScan» in the Explorer SendTo menu.</summary>
+    private void ToggleSendTo()
+    {
+        var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+
+        if (SendToIntegration.IsInstalled)
+        {
+            if (SendToIntegration.Remove(out var error))
+            {
+                _app.Config.Update(c => c.ExplorerSendTo = false);
+                ShowBalloon("Проводник", "Пункт «Отправить → ZnakScan» убран.", ToolTipIcon.Info);
+            }
+            else
+            {
+                ShowBalloon("Проводник", "Не удалось убрать пункт: " + error, ToolTipIcon.Warning);
+            }
+            return;
+        }
+
+        if (SendToIntegration.Install(exe, out var installError))
+        {
+            _app.Config.Update(c => c.ExplorerSendTo = true);
+            ShowBalloon("Проводник",
+                "Готово: правый клик по CSV/JSON → «Отправить» → ZnakScan.", ToolTipIcon.Info);
+        }
+        else
+        {
+            ShowBalloon("Проводник", "Не удалось добавить пункт: " + installError, ToolTipIcon.Warning);
+        }
     }
 
     /// <summary>One balloon per launch when the previous run left a crash record.</summary>

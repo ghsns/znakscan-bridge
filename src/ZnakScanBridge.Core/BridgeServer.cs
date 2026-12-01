@@ -17,6 +17,10 @@ public sealed class BridgeServerOptions
     /// <summary>Wrong 6-digit code attempts per IP inside the window.</summary>
     public int PairCodeAttemptLimit { get; init; } = 5;
     public TimeSpan PairCodeWindow { get; init; } = TimeSpan.FromMinutes(1);
+    /// <summary>First delay before the HTTP listener is restarted after a failure.</summary>
+    public TimeSpan RestartDelay { get; init; } = TimeSpan.FromSeconds(1);
+    /// <summary>Upper bound for the restart backoff (network change, sleep, port in use).</summary>
+    public TimeSpan RestartDelayMax { get; init; } = TimeSpan.FromSeconds(30);
     public string Version { get; init; } = BridgeInfo.DefaultVersion;
 }
 
@@ -40,6 +44,7 @@ public sealed class BridgeServer : IDisposable
     private string? _prefix;
     private bool _running;
     private bool _disposed;
+    private int _restartCount;
 
     public BridgeServer(
         ConfigStore config,
@@ -77,6 +82,8 @@ public sealed class BridgeServer : IDisposable
     public bool LanMode { get; private set; }
     public string? BoundPrefix { get { lock (_gate) return _prefix; } }
     public string? LastError { get; private set; }
+    /// <summary>How many times the listener was restarted by the watchdog.</summary>
+    public int RestartCount { get { lock (_gate) return _restartCount; } }
 
     public IReadOnlyList<string> Urls
     {
@@ -210,6 +217,8 @@ public sealed class BridgeServer : IDisposable
 
     private async Task AcceptLoopAsync(HttpListener listener, CancellationToken cancellationToken)
     {
+        string? failure = null;
+
         while (!cancellationToken.IsCancellationRequested)
         {
             HttpListenerContext context;
@@ -217,12 +226,106 @@ public sealed class BridgeServer : IDisposable
             {
                 context = await listener.GetContextAsync().ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
+                // Sleep/Wi-Fi change or a listener abort: the socket dies while
+                // _running stays true. Remember the reason and let the watchdog
+                // rebind; a normal Stop() cancels the token instead.
+                if (!cancellationToken.IsCancellationRequested)
+                    failure = ex.Message;
                 break;
             }
 
             _ = Task.Run(() => HandleAsync(context), CancellationToken.None);
+        }
+
+        if (failure is not null)
+            OnAcceptLoopFailed(listener, failure);
+    }
+
+    /// <summary>
+    /// The listener died unexpectedly: mark the server as not running, tell the UI
+    /// and rebind with exponential backoff until it succeeds or the app stops.
+    /// </summary>
+    private void OnAcceptLoopFailed(HttpListener listener, string message)
+    {
+        lock (_gate)
+        {
+            if (_disposed || !ReferenceEquals(_listener, listener))
+                return;
+            _running = false;
+            LastError = "HTTP-сервер остановился: " + message;
+            _restartCount++;
+        }
+
+        _log?.Warn(LastError + ". Перезапуск с задержкой.");
+        RaiseStateChanged();
+
+        _ = Task.Run(() => RestartLoopAsync(listener));
+    }
+
+    private async Task RestartLoopAsync(HttpListener failed)
+    {
+        var attempt = 0;
+        while (true)
+        {
+            var delay = NextRestartDelay(attempt++);
+            try
+            {
+                await Task.Delay(delay).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            var shouldRestart = false;
+            lock (_gate)
+            {
+                // Stop()/Dispose() clears _listener; a successful manual Start()
+                // sets _running back without touching _listener identity.
+                shouldRestart = !_disposed && ReferenceEquals(_listener, failed) && !_running;
+            }
+
+            if (!shouldRestart)
+                return;
+
+            bool started;
+            try
+            {
+                Stop();
+                started = Start();
+            }
+            catch (Exception ex)
+            {
+                _log?.Error("Watchdog: не удалось перезапустить HTTP-сервер", ex);
+                started = false;
+            }
+
+            if (started)
+            {
+                _log?.Info($"HTTP-сервер перезапущен (попытка {attempt}).");
+                RaiseStateChanged();
+                return;
+            }
+        }
+    }
+
+    private TimeSpan NextRestartDelay(int attempt)
+    {
+        var initial = _options.RestartDelay <= TimeSpan.Zero ? TimeSpan.FromSeconds(1) : _options.RestartDelay;
+        var max = _options.RestartDelayMax < initial ? initial : _options.RestartDelayMax;
+        var shift = Math.Min(attempt, 10);
+        var ticks = (long)initial.Ticks << shift;
+        return ticks >= max.Ticks || ticks <= 0 ? max : TimeSpan.FromTicks(ticks);
+    }
+
+    /// <summary>Test seam: kills the listener as a network change would.</summary>
+    internal void AbortListenerForTests()
+    {
+        lock (_gate)
+        {
+            try { _listener?.Abort(); } catch { /* ignore */ }
         }
     }
 
@@ -1179,6 +1282,7 @@ public sealed class BridgeServer : IDisposable
             version = _options.Version,
             port = cfg.Port,
             lan_mode = LanMode,
+            restart_count = RestartCount,
             urls = Urls,
             in_dir = cfg.InDir,
             out_dir = cfg.OutDir,
@@ -1274,6 +1378,7 @@ public sealed class BridgeServer : IDisposable
         claim_expires_at = v.ClaimExpiresAt,
         result_received = v.ResultReceived,
         result_name = v.ResultName,
+        doc = v.Doc,
     };
 
     private static IReadOnlyList<object> SafeListFiles(string directory, int max)

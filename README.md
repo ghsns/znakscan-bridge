@@ -855,8 +855,8 @@ Get-Content .\SHA256SUMS.txt
 Ожидаемые SHA-256 для **1.2.7** (файл `SHA256SUMS.txt` лежит рядом с exe):
 
 ```
-116d28fdb774a3c5bd1bc4f1cc64f47a8b29a815791487d49f149d7ee4de4ee3  ZnakScanBridge.exe
-8d359b8d63c16f480b99547ed07573adb9e09ea8e8a15ab49ab8f42e6f4543c7  ZnakScanBridge-lite.exe
+46779e43853feb93a67995a339dc6a68d168c644cd42bb470ff24809396bd8f7  ZnakScanBridge.exe
+067480f24e4b6d0b9a3f39e6ea9bdbc2660335c7b597bf58d751b78484298550  ZnakScanBridge-lite.exe
 ```
 
 Сравнивайте хэш **до** запуска. Установленный Bridge сверяет SHA-256 скачанного

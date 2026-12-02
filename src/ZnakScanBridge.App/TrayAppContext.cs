@@ -40,7 +40,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _tray = new NotifyIcon
         {
             Icon = AppIcon.Load(),
-            Text = "ZnakScan Bridge",
+            Text = AppInfo.Title,
             Visible = true,
         };
         _menu = new ContextMenuStrip { ShowImageMargin = false };
@@ -63,9 +63,9 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _app.Log.Error("Не удалось запустить Bridge", ex);
             MessageBox.Show(
-                "Не удалось запустить ZnakScan Bridge:\n\n" + ex.Message +
+                "Не удалось запустить " + AppInfo.Title + ":\n\n" + ex.Message +
                 "\n\nПодробности: " + Path.Combine(_app.Config.LogDir, "bridge-*.log"),
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         UpdateTray();
@@ -174,31 +174,31 @@ internal sealed class TrayAppContext : ApplicationContext
 
         if (!_app.Server.IsRunning)
         {
-            _tray.ShowBalloonTip(8000, "ZnakScan Bridge",
-                "Сервер не запущен. Откройте окно Bridge и проверьте журнал.",
-                ToolTipIcon.Error);
+            ShowBalloon(AppInfo.Title,
+                "Сервер не запущен. Откройте окно программы и проверьте журнал.",
+                ToolTipIcon.Error, NotificationKind.Errors);
             return;
         }
 
         if (!_app.Server.LanMode)
         {
-            _tray.ShowBalloonTip(8000, "Телефон не подключится",
-                "Разрешите доступ по локальной сети в окне Bridge (один раз, нужны права администратора).",
-                ToolTipIcon.Warning);
+            ShowBalloon("Телефон не подключится",
+                "Разрешите доступ по локальной сети в окне программы (один раз, нужны права администратора).",
+                ToolTipIcon.Warning, NotificationKind.PhoneConnection);
         }
         else if (cfg.PairedDevices.Count == 0)
         {
-            _tray.ShowBalloonTip(6000, "Сопрягите телефон",
+            ShowBalloon("Сопрягите телефон",
                 "Откройте «Показать QR» и отсканируйте код камерой телефона.",
-                ToolTipIcon.Info);
+                ToolTipIcon.Info, NotificationKind.PhoneConnection);
         }
 
         var pending = _app.Tasks.GetTasks(PackageStatus.Pending);
         if (pending.Count > 0)
         {
-            _tray.ShowBalloonTip(6000, "В очереди задания",
-                $"Ожидают обработки: {pending.Count}. Откройте окно Bridge, чтобы увидеть список.",
-                ToolTipIcon.Info);
+            ShowBalloon("В очереди задания",
+                $"Ожидают обработки: {pending.Count}. Откройте окно программы, чтобы увидеть список.",
+                ToolTipIcon.Info, NotificationKind.NewTasks);
         }
     }
 
@@ -222,60 +222,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         _announcedUpdateVersion = state.Version;
         ShowBalloon($"Доступно обновление {state.Version}",
-            "Установится при закрытии ZnakScan Bridge.", ToolTipIcon.Info);
-    }
-
-    private void CheckUpdates()
-    {
-        if (_exiting)
-            return;
-
-        var pending = _app.Updates.State;
-        if (pending.Status == UpdateStatus.Ready)
-        {
-            ShowBalloon($"Доступно обновление {pending.Version}",
-                "Уже скачано, установится при закрытии ZnakScan Bridge.", ToolTipIcon.Info);
-            return;
-        }
-
-        ShowBalloon("Обновления", "Проверяю новую версию…", ToolTipIcon.Info);
-        _ = Task.Run(async () =>
-        {
-            UpdateState state;
-            try
-            {
-                state = await _app.Updates.CheckNowAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                return;
-            }
-
-            if (_exiting)
-                return;
-            try
-            {
-                _invoker.BeginInvoke(() =>
-                {
-                    UpdateTray();
-                    switch (state.Status)
-                    {
-                        case UpdateStatus.Ready:
-                            AnnounceUpdateIfReady();
-                            break;
-                        case UpdateStatus.Idle:
-                            ShowBalloon("Обновления",
-                                $"Установлена последняя версия {state.Version ?? AppInfo.Version}.", ToolTipIcon.Info);
-                            break;
-                        case UpdateStatus.Failed:
-                            ShowBalloon("Обновления", "Не удалось проверить обновления. Подробности в журнале.",
-                                ToolTipIcon.Warning);
-                            break;
-                    }
-                });
-            }
-            catch { /* shutting down */ }
-        });
+            $"Установится при закрытии {AppInfo.Title}.", ToolTipIcon.Info, NotificationKind.Updates);
     }
 
     private void OnPackagesChanged(PackageChange change)
@@ -308,23 +255,27 @@ internal sealed class TrayAppContext : ApplicationContext
                     case "pair":
                         ShowBalloon("Телефон подключён",
                             string.IsNullOrWhiteSpace(entry.Device) ? entry.Detail : entry.Device!,
-                            ToolTipIcon.Info);
+                            ToolTipIcon.Info, NotificationKind.PhoneConnection);
                         break;
 
                     case "result.save":
-                        ShowBalloon("Результат сохранён", entry.Detail, ToolTipIcon.Info, entry.Path);
+                        ShowBalloon("Результат сохранён", entry.Detail, ToolTipIcon.Info,
+                            NotificationKind.ResultsAndFiles, entry.Path);
                         break;
 
                     case "upload":
-                        ShowBalloon("Файл с телефона", entry.Detail, ToolTipIcon.Info, entry.Path);
+                        ShowBalloon("Файл с телефона", entry.Detail, ToolTipIcon.Info,
+                            NotificationKind.ResultsAndFiles, entry.Path);
                         break;
 
                     case "relay.result":
-                        ShowBalloon("Результат из интернета", entry.Detail, ToolTipIcon.Info, entry.Path);
+                        ShowBalloon("Результат из интернета", entry.Detail, ToolTipIcon.Info,
+                            NotificationKind.ResultsAndFiles, entry.Path);
                         break;
 
                     case "relay.error":
-                        ShowBalloon("Интернет-режим", entry.Detail, ToolTipIcon.Warning);
+                        ShowBalloon("Интернет-режим", entry.Detail, ToolTipIcon.Warning,
+                            NotificationKind.Errors);
                         break;
 
                     case "task.release":
@@ -332,7 +283,7 @@ internal sealed class TrayAppContext : ApplicationContext
                             string.IsNullOrWhiteSpace(entry.Device)
                                 ? entry.Detail
                                 : $"{entry.Detail} · {entry.Device}",
-                            ToolTipIcon.Info);
+                            ToolTipIcon.Info, NotificationKind.Queue);
                         break;
                 }
             });
@@ -364,7 +315,8 @@ internal sealed class TrayAppContext : ApplicationContext
         var text = latest?.File ?? $"В очереди: {change.PendingCount}";
         if (change.PendingCount > 1)
             text += $" · в очереди {change.PendingCount}";
-        ShowBalloon(title, text, ToolTipIcon.Info, _app.Config.Current.InDir);
+        ShowBalloon(title, text, ToolTipIcon.Info, NotificationKind.NewTasks,
+            _app.Config.Current.InDir);
     }
 
     private void OnBalloonClicked()
@@ -381,10 +333,18 @@ internal sealed class TrayAppContext : ApplicationContext
         ShowMain();
     }
 
-    private void ShowBalloon(string title, string text, ToolTipIcon icon, string? targetPath = null)
+    private void ShowBalloon(string title, string text, ToolTipIcon icon, NotificationKind kind,
+        string? targetPath = null)
     {
         if (_exiting)
             return;
+        // User settings switch off popups only: the journal, tray counters and the
+        // menu are updated by the callers regardless of this decision.
+        if (!_app.Config.Current.Notifications.Allows(kind))
+        {
+            _app.Log.Info($"Всплывающее уведомление «{title}» пропущено: тип {kind} отключён в настройках.");
+            return;
+        }
         _balloonTarget = targetPath;
         try
         {
@@ -420,19 +380,14 @@ internal sealed class TrayAppContext : ApplicationContext
                 ? " · обновление"
                 : "";
 
-            string text;
-            if (!_app.Server.IsRunning)
-                text = $"ZnakScan Bridge · порт {cfg.Port} · остановлен{relaySuffix}{updateSuffix}";
-            else if (_app.Server.LanMode)
-                text = $"ZnakScan Bridge · порт {cfg.Port} · {primary ?? "LAN"} · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
-            else
-                text = $"ZnakScan Bridge · порт {cfg.Port} · localhost · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
-
-            if (text.Length > 63)
-                text = $"порт {cfg.Port} · {primary ?? "localhost"} · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
-            if (text.Length > 63)
-                text = text[..63];
-            _tray.Text = text;
+            _tray.Text = BuildTrayText(
+                _app.Server.IsRunning,
+                _app.Server.LanMode,
+                cfg.Port,
+                primary,
+                pendingCount,
+                relaySuffix,
+                updateSuffix);
 
             if (_menu.Visible)
                 BuildMenu();
@@ -440,26 +395,36 @@ internal sealed class TrayAppContext : ApplicationContext
         catch { /* tray must not throw */ }
     }
 
+    /// <summary>
+    /// Tray tooltip. Windows shows ~63 characters, so the address (and then the
+    /// update hint) is dropped before the program name would be cut.
+    /// </summary>
+    internal static string BuildTrayText(bool running, bool lanMode, int port, string? primary,
+        int pendingCount, string relaySuffix, string updateSuffix)
+    {
+        string text;
+        if (!running)
+            text = $"{AppInfo.Title} · порт {port} · остановлен{relaySuffix}{updateSuffix}";
+        else if (lanMode)
+            text = $"{AppInfo.Title} · порт {port} · {primary ?? "LAN"} · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
+        else
+            text = $"{AppInfo.Title} · порт {port} · localhost · ожидают {pendingCount}{relaySuffix}{updateSuffix}";
+
+        if (text.Length > 63)
+            text = running
+                ? $"{AppInfo.Title} · порт {port} · ожидают {pendingCount}{relaySuffix}"
+                : $"{AppInfo.Title} · порт {port} · остановлен{relaySuffix}";
+        if (text.Length > 63)
+            text = text[..63];
+        return text;
+    }
+
     private void BuildMenu()
     {
         _menu.Items.Clear();
-        var cfg = _app.Config.Current;
         var tasks = _app.Tasks.GetTasks();
         var pendingCount = tasks.Count(t => t.Status == PackageStatus.Pending && !t.ResultReceived);
         var claimedCount = tasks.Count(t => t.Status == PackageStatus.Claimed);
-        var primary = LanAddresses.GetLanAddresses().FirstOrDefault()?.Address;
-
-        var status = new ToolStripMenuItem
-        {
-            Text = !_app.Server.IsRunning
-                ? "● Сервер остановлен"
-                : _app.Server.LanMode
-                    ? $"● Работает · {primary ?? "LAN"}:{cfg.Port} · LAN"
-                    : $"● Работает · localhost:{cfg.Port} · только этот ПК",
-            Enabled = false,
-            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-        };
-        _menu.Items.Add(status);
 
         var queue = new ToolStripMenuItem
         {
@@ -483,58 +448,9 @@ internal sealed class TrayAppContext : ApplicationContext
             _ => "Интернет-режим: нет связи",
         };
         _menu.Items.Add(new ToolStripMenuItem { Text = relayText, Enabled = false });
-        var crash = Diagnostics.RecentCrash(_app.Config.LogDir) is not null;
-        _menu.Items.Add(new ToolStripMenuItem(
-            crash ? "Отчёт об ошибке… (есть сбой)" : "Отчёт об ошибке…",
-            null,
-            (_, _) => SendReport()));
-        _menu.Items.Add(new ToolStripMenuItem("Проверить обновления", null, (_, _) => CheckUpdates()));
         _menu.Items.Add(new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain()));
-        _menu.Items.Add(new ToolStripMenuItem("Показать QR", null, (_, _) => ShowQr()));
-
-        var exe = Environment.ProcessPath ?? Application.ExecutablePath;
-        var sendToReady = SendToIntegration.PointsTo(exe);
-        var sendTo = new ToolStripMenuItem(
-            sendToReady ? "«Отправить» в Проводнике: вкл" : "«Отправить» в Проводнике: выкл")
-        {
-            Checked = sendToReady,
-            ToolTipText = "ПКМ по CSV/JSON → Отправить → ZnakScan",
-        };
-        sendTo.Click += (_, _) => ToggleSendTo();
-        _menu.Items.Add(sendTo);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Выход", null, (_, _) => ExitApp()));
-    }
-
-    /// <summary>Adds or removes «Отправить → ZnakScan» in the Explorer SendTo menu.</summary>
-    private void ToggleSendTo()
-    {
-        var exe = Environment.ProcessPath ?? Application.ExecutablePath;
-
-        if (SendToIntegration.IsInstalled)
-        {
-            if (SendToIntegration.Remove(out var error))
-            {
-                _app.Config.Update(c => c.ExplorerSendTo = false);
-                ShowBalloon("Проводник", "Пункт «Отправить → ZnakScan» убран.", ToolTipIcon.Info);
-            }
-            else
-            {
-                ShowBalloon("Проводник", "Не удалось убрать пункт: " + error, ToolTipIcon.Warning);
-            }
-            return;
-        }
-
-        if (SendToIntegration.Install(exe, out var installError))
-        {
-            _app.Config.Update(c => c.ExplorerSendTo = true);
-            ShowBalloon("Проводник",
-                "Готово: правый клик по CSV/JSON → «Отправить» → ZnakScan.", ToolTipIcon.Info);
-        }
-        else
-        {
-            ShowBalloon("Проводник", "Не удалось добавить пункт: " + installError, ToolTipIcon.Warning);
-        }
     }
 
     /// <summary>One balloon per launch when the previous run left a crash record.</summary>
@@ -544,48 +460,14 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             if (Diagnostics.RecentCrash(_app.Config.LogDir, TimeSpan.FromHours(24)) is null)
                 return;
-            _tray.ShowBalloonTip(
-                6000,
-                "ZnakScan Bridge",
-                "Прошлый запуск завершился ошибкой. Меню → «Отчёт об ошибке».",
-                ToolTipIcon.Warning);
+            ShowBalloon(
+                AppInfo.Title,
+                "Прошлый запуск завершился ошибкой. Окно программы → «Настройки» → «Отчёт об ошибке…».",
+                ToolTipIcon.Warning, NotificationKind.Errors);
         }
         catch
         {
             // A balloon is a hint, never a reason to fail.
-        }
-    }
-
-    /// <summary>Builds the zip, shows it in Explorer and offers the mail client.</summary>
-    private void SendReport()
-    {
-        try
-        {
-            var path = Diagnostics.BuildReport(
-                _app.Config.Current,
-                _app.Config.LogDir,
-                _app.Config.ConfigPath);
-            _app.Log.Info("Отчёт об ошибке собран.");
-            Diagnostics.Reveal(path);
-
-            var send = MessageBox.Show(
-                "Отчёт готов:\n\n" + path +
-                "\n\nФайл выделен в Проводнике — прикрепите его к письму." +
-                "\n\nОткрыть почту?",
-                "ZnakScan Bridge",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Information);
-            if (send == DialogResult.Yes)
-                Diagnostics.ComposeMail(path);
-        }
-        catch (Exception ex)
-        {
-            _app.Log.Error("Не удалось собрать отчёт об ошибке", ex);
-            MessageBox.Show(
-                "Не удалось собрать отчёт: " + ex.Message,
-                "ZnakScan Bridge",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
         }
     }
 
@@ -600,7 +482,7 @@ internal sealed class TrayAppContext : ApplicationContext
         catch (Exception ex)
         {
             MessageBox.Show($"Не удалось изменить автозапуск: {ex.Message}",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         UpdateTray();
     }
@@ -620,7 +502,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         var answer = MessageBox.Show(
             $"Освободить задание «{task.File}»?\n\nЗахват будет снят, и пакет снова появится у телефонов.",
-            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (answer != DialogResult.Yes)
             return;
 
@@ -631,16 +513,16 @@ internal sealed class TrayAppContext : ApplicationContext
                 _app.Operations.Add("task.release", task.File, "ПК", true, outcome.PreviousClaim ?? "ПК");
                 break;
             case ReleaseStatus.AlreadyPending:
-                MessageBox.Show("Задание уже свободно.", "ZnakScan Bridge",
+                MessageBox.Show("Задание уже свободно.", AppInfo.Title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
             case ReleaseStatus.ResultReceived:
                 MessageBox.Show("По заданию уже получен результат. Завершите обработку (ack).",
-                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
             default:
                 MessageBox.Show(outcome.Message ?? "Не удалось освободить задание.",
-                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 break;
         }
         UpdateTray();
@@ -724,14 +606,10 @@ internal sealed class TrayAppContext : ApplicationContext
         if (_trayNoticeShown || _exiting)
             return;
         _trayNoticeShown = true;
-        ShowBalloon("Свёрнут в трей", "Продолжаю работать. Новые задания появятся в уведомлениях.",
-            ToolTipIcon.Info);
-    }
-
-    private void ShowQr()
-    {
-        ShowMain();
-        _main?.ShowQrWindow();
+        ShowBalloon(AppInfo.Title,
+            "Окно скрыто в область уведомлений. Программа продолжает работать в фоне; " +
+            "новые задания появятся в уведомлениях.",
+            ToolTipIcon.Info, NotificationKind.SystemHints);
     }
 
     private static void OpenFolder(string path)
@@ -814,8 +692,8 @@ internal sealed class TrayAppContext : ApplicationContext
                 {
                     MessageBox.Show(
                         $"Не удалось установить обновление {result.Version}:\n\n{result.Message}\n\n" +
-                        "Обновление останется до следующего раза: закройте Bridge и запустите снова.",
-                        "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        "Обновление останется до следующего раза: закройте программу и запустите снова.",
+                        AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 catch { /* exiting anyway */ }
                 break;

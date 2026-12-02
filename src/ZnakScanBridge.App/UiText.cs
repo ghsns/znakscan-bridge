@@ -40,6 +40,8 @@ internal static class UiText
         "result.save" => "Результат",
         "relay.session" => "Интернет-режим",
         "relay.join" => "Телефон онлайн",
+        "relay.license" => "Лицензия телефона",
+        "relay.release" => "Телефон освободил",
         "relay.task" => "Отправлено в интернет",
         "relay.result" => "Получено из интернета",
         "relay.error" => "Ошибка интернет-режима",

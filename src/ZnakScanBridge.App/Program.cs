@@ -14,17 +14,20 @@ internal static class Program
 
         if (cli.ShowHelp)
         {
-            MessageBox.Show(CliOptions.HelpText, "ZnakScan Bridge — параметры",
+            MessageBox.Show(CliOptions.HelpText, AppInfo.Title + " — параметры",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return 0;
         }
 
         if (cli.Error is not null)
         {
-            MessageBox.Show(cli.Error + "\n\n" + CliOptions.HelpText, "ZnakScan Bridge",
+            MessageBox.Show(cli.Error + "\n\n" + CliOptions.HelpText, AppInfo.Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 2;
         }
+
+        if (cli.ShowScanKey)
+            return ShowScanKey(cli);
 
         if (cli.TaskFiles.Count > 0)
             return RunSendTask(cli);
@@ -33,6 +36,28 @@ internal static class Program
             return RunHeadless(cli);
 
         return RunGui(cli);
+    }
+
+    private static int ShowScanKey(CliOptions cli)
+    {
+        try
+        {
+            var config = new ConfigStore(cli.ConfigPath).Load();
+            MessageBox.Show(
+                "Ключ для обработки 1С (заголовок X-Scan-Key):\n\n" + config.ScanApiKey +
+                "\n\nАдрес: http://127.0.0.1:" + config.Port +
+                "\nЭндпоинты: /scan, /scan/next, /scan/state (только с этого компьютера).",
+                AppInfo.Title + " — ключ скана",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Не удалось прочитать настройки " + AppInfo.Title + ":\n\n" + ex.Message,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 2;
+        }
     }
 
     /// <summary>
@@ -48,8 +73,8 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show("Не удалось прочитать настройки ZnakScan Bridge:\n\n" + ex.Message,
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("Не удалось прочитать настройки " + AppInfo.Title + ":\n\n" + ex.Message,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
 
@@ -74,7 +99,7 @@ internal static class Program
 
         if (problems.Count > 0)
         {
-            MessageBox.Show(string.Join("\n", problems), "ZnakScan Bridge",
+            MessageBox.Show(string.Join("\n", problems), AppInfo.Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
@@ -129,7 +154,7 @@ internal static class Program
         AttachToParentConsole();
         try
         {
-            Console.WriteLine($"ZnakScan Bridge {AppInfo.Version} — headless");
+            Console.WriteLine($"{AppInfo.Title} {AppInfo.Version} — headless");
             using var app = new AppBootstrap(cli);
             Console.WriteLine($"In: {app.Config.Current.InDir}");
             Console.WriteLine($"Out: {app.Config.Current.OutDir}");
@@ -185,7 +210,7 @@ internal static class Program
             TryLogCrash(e.Exception);
             MessageBox.Show("Непредвиденная ошибка:\n\n" + e.Exception.Message +
                             "\n\nПодробности записаны в журнал.",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
@@ -210,8 +235,8 @@ internal static class Program
         {
             LogLifecycle("RunGui: fatal", ex);
             TryLogCrash(ex);
-            MessageBox.Show("Не удалось запустить ZnakScan Bridge:\n\n" + ex.Message,
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("Не удалось запустить " + AppInfo.Title + ":\n\n" + ex.Message,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
     }

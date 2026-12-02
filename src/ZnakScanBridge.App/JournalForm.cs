@@ -16,7 +16,7 @@ internal sealed class JournalForm : DpiForm
     public JournalForm(AppBootstrap app)
     {
         _app = app;
-        Text = "Журнал · ZnakScan Bridge";
+        Text = $"Журнал · {AppInfo.Title}";
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;

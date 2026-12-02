@@ -1,5 +1,7 @@
 namespace ZnakScanBridge.Core;
 
+using System.Text.Json.Serialization;
+
 public sealed class AppConfig
 {
     public int Version { get; set; } = 2;
@@ -9,6 +11,12 @@ public sealed class AppConfig
     public bool DeleteAfterProcess { get; set; }
     public int Port { get; set; } = 8737;
     public string Token { get; set; } = "";
+    /// <summary>
+    /// Отдельный ключ для локального API очереди сканов (<c>X-Scan-Key</c>).
+    /// Генерируется при первом запуске/миграции и хранится как DPAPI-секрет.
+    /// Не совпадает с <see cref="Token"/> и не даёт доступа к заданиям.
+    /// </summary>
+    public string ScanApiKey { get; set; } = "";
     public bool Autostart { get; set; }
     public bool ShowWindowOnStart { get; set; } = true;
     /// <summary>Closing the window hides it to the tray instead of exiting.</summary>
@@ -31,6 +39,15 @@ public sealed class AppConfig
     /// <summary>Show «Отправить → ZnakScan» in the Explorer SendTo menu.</summary>
     public bool ExplorerSendTo { get; set; } = true;
     public bool AllowCgnat { get; set; } = true;
+    /// <summary>
+    /// Accept <c>/pair?token=&lt;shared token&gt;</c> (the QR of Bridge ≤ 1.2.8) and a
+    /// <c>POST /pair</c> with the shared token. Off by default: the master token in a
+    /// QR is a permanent password that survives a device revoke. Phones that already
+    /// have their own device token are not affected by this switch.
+    /// </summary>
+    public bool AllowLegacyPairToken { get; set; }
+    /// <summary>Tray balloon types. Missing in old configs: everything stays on.</summary>
+    public NotificationSettings Notifications { get; set; } = new();
     public List<PairedDevice> PairedDevices { get; set; } = new();
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public string? LastAddress { get; set; }
@@ -41,6 +58,13 @@ public sealed class AppConfig
     public string RelayBridgeKey { get; set; } = "";
     /// <summary>Local random secret used only to derive the relay pseudonym (never sent).</summary>
     public string RelayDeviceSecret { get; set; } = "";
+    /// <summary>
+    /// Internet-mode phones. Each entry is an independent relay v2 session with its
+    /// own code/QR and SAS, so several phones can work at once.
+    /// </summary>
+    public List<RelaySession> RelaySessions { get; set; } = new();
+    /// <summary>Legacy single session (Bridge ≤ 1.3.0). Read once, migrated into <see cref="RelaySessions"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public RelaySession? RelaySession { get; set; }
 
     public static string DefaultRoot =>
@@ -72,7 +96,12 @@ public sealed class AppConfig
             .Select(d => d.Clone())
             .ToList() ?? new List<PairedDevice>();
         clone.RelaySession = RelaySession?.Clone();
+        clone.RelaySessions = RelaySessions?
+            .Where(s => s is not null)
+            .Select(s => s.Clone())
+            .ToList() ?? new List<RelaySession>();
         clone.SecuredExtraDirs = SecuredExtraDirs?.ToList() ?? new List<string>();
+        clone.Notifications = Notifications?.Clone() ?? new NotificationSettings();
         return clone;
     }
 }
@@ -82,9 +111,11 @@ public static class RelayDefaults
     public const string Url = "https://relay.znakscan.vip";
     public const string ProductLabel = "ZnakScan Bridge";
     public const string UserAgent = "ZnakScanBridge/1.2";
+    /// <summary>Upper bound of simultaneously connected phones (one relay session each).</summary>
+    public const int MaxPhones = 8;
 }
 
-/// <summary>State of the one relay v2 session created by this Bridge installation.</summary>
+/// <summary>One relay v2 session of this Bridge: one phone in internet mode.</summary>
 public sealed class RelaySession
 {
     public string Sid { get; set; } = "";
@@ -97,6 +128,8 @@ public sealed class RelaySession
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
     public string Label { get; set; } = RelayDefaults.ProductLabel;
+    /// <summary>Operator-visible phone name, e.g. «Касса 1». Never sent to the relay.</summary>
+    public string Name { get; set; } = "";
 
     public RelaySession Clone() => new()
     {
@@ -110,23 +143,42 @@ public sealed class RelaySession
         CreatedAt = CreatedAt,
         ExpiresAt = ExpiresAt,
         Label = Label,
+        Name = Name,
     };
 }
 
 public sealed class PairedDevice
 {
+    /// <summary>Stable device id from <c>X-Device-Id</c>; empty for very old pairings.</summary>
+    public string Id { get; set; } = "";
     public string Name { get; set; } = "";
     public string Ip { get; set; } = "";
     public DateTimeOffset PairedAt { get; set; }
     public string? UserAgent { get; set; }
     public string? Platform { get; set; }
+    /// <summary>SHA-256 (hex) of this device's own bearer token. The token itself is never stored.</summary>
+    public string TokenHash { get; set; } = "";
+    /// <summary>Previous token hash, honoured for a day after a re-pair (race-safe rotation).</summary>
+    public string? PreviousTokenHash { get; set; }
+    public DateTimeOffset? PreviousTokenUntil { get; set; }
+    public DateTimeOffset? LastSeenAt { get; set; }
+    /// <summary>Record created before per-device tokens: only the shared token works.</summary>
+    public bool Legacy { get; set; }
+
+    public string ShortId => Id.Length <= 12 ? Id : Id[..12];
 
     public PairedDevice Clone() => new()
     {
+        Id = Id,
         Name = Name,
         Ip = Ip,
         PairedAt = PairedAt,
         UserAgent = UserAgent,
         Platform = Platform,
+        TokenHash = TokenHash,
+        PreviousTokenHash = PreviousTokenHash,
+        PreviousTokenUntil = PreviousTokenUntil,
+        LastSeenAt = LastSeenAt,
+        Legacy = Legacy,
     };
 }

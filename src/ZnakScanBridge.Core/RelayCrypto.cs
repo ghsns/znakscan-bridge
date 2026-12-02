@@ -182,6 +182,36 @@ public static class RelayCrypto
         });
     }
 
+    /// <summary>
+    /// SAS of a joined session: SHA-256(prefix || sid || bridge_pub || phone_pub),
+    /// first 15 bits as three Crockford chars. Both screens show it after the
+    /// phone joins; a relay that swaps keys produces different values.
+    /// </summary>
+    public static string PairSas(string sid, string bridgePublicKeyBase64, string phonePublicKeyBase64)
+    {
+        if (sid.Length != 32)
+            throw new CryptographicException("Relay session id must be 32 hex characters.");
+        var prefix = Encoding.UTF8.GetBytes(SasPrefix);
+        var sidBytes = Encoding.UTF8.GetBytes(sid);
+        var bridge = Encoding.UTF8.GetBytes(bridgePublicKeyBase64);
+        var phone = Encoding.UTF8.GetBytes(phonePublicKeyBase64);
+        var input = new byte[prefix.Length + sidBytes.Length + bridge.Length + phone.Length];
+        var offset = 0;
+        foreach (var part in new[] { prefix, sidBytes, bridge, phone })
+        {
+            part.CopyTo(input, offset);
+            offset += part.Length;
+        }
+        var digest = SHA256.HashData(input);
+        var value = (int)((((uint)digest[0] << 8) | digest[1]) >> 1) & 0x7fff;
+        return new string(new[]
+        {
+            Crockford[(value >> 10) & 31],
+            Crockford[(value >> 5) & 31],
+            Crockford[value & 31],
+        });
+    }
+
     public static string CreateDeviceSecret() =>
         Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
 

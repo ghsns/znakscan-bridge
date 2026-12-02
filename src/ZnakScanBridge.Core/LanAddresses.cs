@@ -132,6 +132,16 @@ public static class LanAddresses
         return $"http://{h}:{port}/pair?token={Uri.EscapeDataString(token)}";
     }
 
+    /// <summary>
+    /// QR link for the one-time pairing ticket. The master token never appears here:
+    /// <c>?c=</c> is a short-lived single-use secret (<see cref="PairingTicket"/>).
+    /// </summary>
+    public static string BuildTicketUrl(string host, int port, string ticket)
+    {
+        var h = host.Contains(':') && !host.StartsWith('[') ? $"[{host}]" : host;
+        return $"http://{h}:{port}/pair?{PairingTicket.QueryKey}={Uri.EscapeDataString(ticket)}";
+    }
+
     public static string BaseUrl(string host, int port)
     {
         var h = host.Contains(':') && !host.StartsWith('[') ? $"[{host}]" : host;

@@ -36,7 +36,10 @@ public sealed class BridgeServer : IDisposable
     private readonly AuthThrottle _pairCodeAuth;
     private readonly PairingCode _pairingCode;
     private readonly bool _ownsPairingCode;
+    private readonly PairingTicket _ticket;
+    private readonly bool _ownsTicket;
     private readonly TransferActivity _activity;
+    private readonly ScanQueueStore _scans;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _shutdown;
@@ -53,10 +56,15 @@ public sealed class BridgeServer : IDisposable
         OperationLog ops,
         BridgeServerOptions? options = null,
         TransferActivity? activity = null,
-        PairingCode? pairingCode = null)
+        PairingCode? pairingCode = null,
+        PairingTicket? pairingTicket = null,
+        ScanQueueStore? scanQueue = null)
     {
         _config = config;
         _tasks = tasks;
+        _scans = scanQueue ?? new ScanQueueStore(Path.Combine(config.BaseDir, "scan-queue.json"));
+        if (_scans.LoadWarning is { } scanWarning)
+            log.Warn(scanWarning);
         _log = log;
         _ops = ops;
         _options = options ?? new BridgeServerOptions();
@@ -71,6 +79,8 @@ public sealed class BridgeServer : IDisposable
             TimeSpan.FromMinutes(1));
         _pairingCode = pairingCode ?? new PairingCode();
         _ownsPairingCode = pairingCode is null;
+        _ticket = pairingTicket ?? new PairingTicket();
+        _ownsTicket = pairingTicket is null;
     }
 
     public event Action? StateChanged;
@@ -78,7 +88,11 @@ public sealed class BridgeServer : IDisposable
     /// <summary>Six-digit code shown in the window and accepted by POST /pair.</summary>
     public PairingCode PairCode => _pairingCode;
 
+    /// <summary>One-time secret in the QR; rotated after every successful pairing.</summary>
+    public PairingTicket Ticket => _ticket;
+
     public bool IsRunning { get { lock (_gate) return _running; } }
+    public ScanQueueStore ScanQueue => _scans;
     public bool LanMode { get; private set; }
     public string? BoundPrefix { get { lock (_gate) return _prefix; } }
     public string? LastError { get; private set; }
@@ -362,6 +376,50 @@ public sealed class BridgeServer : IDisposable
                 return;
             }
 
+            if (path is "/scan" or "/scan/next" or "/scan/state")
+            {
+                if (!IsLoopbackRequest(context))
+                {
+                    _ops.Add("scan", "запрос не с loopback", ip, false);
+                    await WriteJsonAsync(context, 403, new
+                    {
+                        ok = false,
+                        error = "loopback_only",
+                        detail = "scan queue API is available only on 127.0.0.1/::1",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                if (!await AuthorizeScanAsync(context, ip).ConfigureAwait(false))
+                    return;
+
+                if (path == "/scan")
+                {
+                    if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                    await HandleScanPostAsync(context, ip).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/scan/next")
+                {
+                    if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                    await HandleScanNextAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                var scanState = _scans.GetState();
+                await WriteJsonAsync(context, 200, new
+                {
+                    ok = true,
+                    count = scanState.Count,
+                    earliest_id = scanState.EarliestId,
+                    latest_id = scanState.LatestId,
+                    next_id = scanState.NextId,
+                }).ConfigureAwait(false);
+                return;
+            }
+
             if (path == "/health")
             {
                 if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
@@ -400,6 +458,7 @@ public sealed class BridgeServer : IDisposable
             }
 
             if (path == "/task" || path == "/task/file" || path == "/result" || path == "/status" ||
+                path == "/devices" || path.StartsWith("/devices/", StringComparison.Ordinal) ||
                 path == "/upload" || path == "/tasks" || path.StartsWith("/tasks/", StringComparison.Ordinal))
             {
                 if (!await AuthorizeAsync(context, ip).ConfigureAwait(false))
@@ -442,6 +501,31 @@ public sealed class BridgeServer : IDisposable
                 if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
                 await HandleStatusAsync(context, ip).ConfigureAwait(false);
                 return;
+            }
+
+            if (path == "/devices")
+            {
+                if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                await HandleDevicesAsync(context).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/devices/revoke-all")
+            {
+                if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                await HandleRevokeAllAsync(context, ip).ConfigureAwait(false);
+                return;
+            }
+
+            if (path.StartsWith("/devices/", StringComparison.Ordinal))
+            {
+                var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (segments.Length == 3 && segments[0] == "devices" && segments[2] == "revoke")
+                {
+                    if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                    await HandleRevokeDeviceAsync(context, ip, Uri.UnescapeDataString(segments[1])).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (path == "/tasks")
@@ -518,6 +602,215 @@ public sealed class BridgeServer : IDisposable
         }
     }
 
+    internal static bool IsLoopbackAddress(IPAddress? address)
+    {
+        var normalized = NormalizeAddress(address);
+        return normalized is not null && IPAddress.IsLoopback(normalized);
+    }
+
+    private static bool IsLoopbackRequest(HttpListenerContext context) =>
+        IsLoopbackAddress(context.Request.RemoteEndPoint?.Address);
+
+    private async Task<bool> AuthorizeScanAsync(HttpListenerContext context, string ip)
+    {
+        var expected = _config.Current.ScanApiKey;
+        var presented = context.Request.Headers["X-Scan-Key"];
+        if (!TokenGenerator.FixedTimeEquals(expected, presented))
+        {
+            _ops.Add("scan", "неверный ключ скана", ip, false);
+            _log.Warn($"Отклонён запрос к очереди сканов: неверный X-Scan-Key ({ip}).");
+            await WriteJsonAsync(context, 401, new
+            {
+                ok = false,
+                error = "unauthorized",
+                detail = "X-Scan-Key is required",
+            }).ConfigureAwait(false);
+            return false;
+        }
+
+        return true;
+    }
+
+    private async Task HandleScanPostAsync(HttpListenerContext context, string ip)
+    {
+        var body = await MultipartFormParser.ReadBodyAsync(
+            context.Request.InputStream,
+            context.Request.ContentLength64,
+            16 * 1024).ConfigureAwait(false);
+        if (body.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "empty_body" }).ConfigureAwait(false);
+            return;
+        }
+
+        string code;
+        DateTimeOffset? ts = null;
+        string? device = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(TrimBom(body));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (!doc.RootElement.TryGetProperty("code", out var codeElement) ||
+                codeElement.ValueKind != JsonValueKind.String)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "code_required" }).ConfigureAwait(false);
+                return;
+            }
+
+            code = codeElement.GetString() ?? "";
+            if (TryScanTimestamp(doc.RootElement, out var parsedTs, out var tsError))
+            {
+                ts = parsedTs;
+            }
+            else
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_ts", detail = tsError }).ConfigureAwait(false);
+                return;
+            }
+
+            if (doc.RootElement.TryGetProperty("device", out var deviceElement) &&
+                deviceElement.ValueKind == JsonValueKind.String)
+            {
+                device = deviceElement.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "code_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            var saved = _scans.Append(code, ts, device);
+            var state = _scans.GetState();
+            _ops.Add("scan.add", $"код #{saved.Id}", ip, true, saved.Device ?? "—");
+            _log.Info($"Скан #{saved.Id} добавлен в очередь 1С (устройство: {saved.Device ?? "—"}).");
+            await WriteJsonAsync(context, 200, new
+            {
+                ok = true,
+                id = saved.Id,
+                code = saved.Code,
+                ts = saved.Ts,
+                device = saved.Device,
+                count = state.Count,
+                earliest_id = state.EarliestId,
+                latest_id = state.LatestId,
+            }).ConfigureAwait(false);
+        }
+        catch (ArgumentException ex)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_code", detail = ex.Message }).ConfigureAwait(false);
+        }
+    }
+
+    private static bool TryScanTimestamp(JsonElement root, out DateTimeOffset? ts, out string? error)
+    {
+        ts = null;
+        error = null;
+        if (!root.TryGetProperty("ts", out var element) ||
+            element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return true;
+        }
+
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            var text = element.GetString();
+            if (string.IsNullOrWhiteSpace(text))
+                return true;
+            if (DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
+            {
+                ts = parsed;
+                return true;
+            }
+
+            error = "ts must be ISO 8601 (2026-12-01T12:00:00Z) or Unix time";
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt64(out var unix))
+        {
+            // Секунды и миллисекунды: 1e11 — граница между 1973 и 5138 годом в мс.
+            ts = unix >= 100_000_000_000
+                ? DateTimeOffset.FromUnixTimeMilliseconds(unix)
+                : DateTimeOffset.FromUnixTimeSeconds(unix);
+            return true;
+        }
+
+        error = "ts must be a string or a number";
+        return false;
+    }
+
+    private async Task HandleScanNextAsync(HttpListenerContext context)
+    {
+        if (!long.TryParse(context.Request.QueryString["after"] ?? "0",
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var after) || after < 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_after" }).ConfigureAwait(false);
+            return;
+        }
+
+        var waitSeconds = 0.0;
+        var waitRaw = context.Request.QueryString["wait"];
+        if (!string.IsNullOrWhiteSpace(waitRaw) &&
+            (!double.TryParse(waitRaw, System.Globalization.NumberStyles.Float,
+                 System.Globalization.CultureInfo.InvariantCulture, out waitSeconds) ||
+             waitSeconds < 0 || double.IsNaN(waitSeconds) || double.IsInfinity(waitSeconds)))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_wait" }).ConfigureAwait(false);
+            return;
+        }
+
+        var limit = 100;
+        var limitRaw = context.Request.QueryString["limit"];
+        if (!string.IsNullOrWhiteSpace(limitRaw) &&
+            (!int.TryParse(limitRaw, System.Globalization.NumberStyles.Integer,
+                 System.Globalization.CultureInfo.InvariantCulture, out limit) || limit <= 0))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_limit" }).ConfigureAwait(false);
+            return;
+        }
+
+        waitSeconds = Math.Clamp(waitSeconds, 0, 25);
+        limit = Math.Clamp(limit, 1, 100);
+
+        var cancellation = _shutdown?.Token ?? CancellationToken.None;
+        var batch = await _scans.WaitForCodesAsync(
+            after,
+            limit,
+            TimeSpan.FromSeconds(waitSeconds),
+            cancellation).ConfigureAwait(false);
+
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            codes = batch.Codes.Select(c => new
+            {
+                id = c.Id,
+                code = c.Code,
+                ts = c.Ts,
+                device = c.Device,
+            }).ToArray(),
+            next_after = batch.NextAfter,
+            lost = batch.Lost,
+            earliest_id = batch.EarliestId,
+        }).ConfigureAwait(false);
+    }
+
     private async Task HandlePairGetAsync(HttpListenerContext context, string ip)
     {
         if (_auth.IsBlocked(ip))
@@ -526,58 +819,248 @@ public sealed class BridgeServer : IDisposable
             return;
         }
 
-        var token = context.Request.QueryString["token"];
-        var expected = _config.Current.Token;
-        if (!TokenGenerator.FixedTimeEquals(expected, token))
+        var ticket = context.Request.QueryString[PairingTicket.QueryKey];
+        if (!string.IsNullOrWhiteSpace(ticket))
         {
-            _auth.RegisterFailure(ip);
-            _ops.Add("pair", "неверная ссылка сопряжения", ip, false);
-            _log.Warn($"Неудачная попытка сопряжения с {ip}.");
-
-            if (WantsJson(context))
+            var status = _ticket.Inspect(ticket);
+            if (status != PairingTicketStatus.Ok)
             {
-                await WriteJsonAsync(context, 403, new { ok = false, error = "invalid_token" }).ConfigureAwait(false);
+                await RefuseTicketAsync(context, ip, status).ConfigureAwait(false);
+                return;
             }
-            else
+
+            if (!WantsJson(context))
             {
-                await WriteHtmlAsync(context, 403, PairPage(false, "", 0)).ConfigureAwait(false);
+                // Opening the link in a browser must not spend the one-time secret:
+                // the phone still needs to scan the same QR.
+                _ops.Add("pair", "открыта ссылка сопряжения (одноразовый QR)", ip, true);
+                await WriteHtmlAsync(context, 200, PairPage(true, "", _config.Current.Port, spent: false)).ConfigureAwait(false);
+                return;
             }
-            return;
-        }
 
-        _auth.Reset(ip);
-        var userAgent = context.Request.UserAgent;
-        var device = CleanDeviceName(
-            context.Request.QueryString["device"] ??
-            (WantsJson(context) ? "Android" : GuessDeviceName(userAgent)));
-        var platform = CleanDeviceName(context.Request.QueryString["platform"] ?? GuessPlatform(userAgent), 24);
-        _config.AddPair(device, ip, userAgent, platform);
-        _ops.Add("pair", $"{device} сопряжено", ip, true, device);
-        _log.Info($"Сопряжено устройство «{device}» ({ip}).");
-
-        if (WantsJson(context))
-        {
-            await WriteJsonAsync(context, 200, new
-            {
-                ok = true,
-                device = new { name = device, ip, platform, paired_at = DateTimeOffset.UtcNow },
-                server = new
-                {
-                    name = BridgeInfo.ProductName,
-                    version = _options.Version,
-                    port = _config.Current.Port,
-                    api = 1,
-                },
-            }).ConfigureAwait(false);
+            if (!await RedeemTicketAsync(context, ip, ticket).ConfigureAwait(false))
+                return;
         }
         else
         {
-            await WriteHtmlAsync(context, 200, PairPage(true, device, _config.Current.Port)).ConfigureAwait(false);
+            // The QR of Bridge ≤ 1.2.8 carried the shared master token — a permanent
+            // password that survived a device revoke. Off unless explicitly allowed.
+            var token = context.Request.QueryString["token"];
+            if (!_config.Current.AllowLegacyPairToken)
+            {
+                _ops.Add("pair", "ссылка с постоянным токеном отклонена (legacy выключен)", ip, false);
+                await WritePairErrorAsync(context, 403, "pair_legacy_disabled",
+                    "legacy pairing with the shared token is disabled",
+                    "Старая ссылка с постоянным токеном больше не действует. Отсканируйте новый QR из окна программы на компьютере.").ConfigureAwait(false);
+                return;
+            }
+
+            if (!TokenGenerator.FixedTimeEquals(_config.Current.Token, token))
+            {
+                _auth.RegisterFailure(ip);
+                _ops.Add("pair", "неверная ссылка сопряжения", ip, false);
+                _log.Warn($"Неудачная попытка сопряжения с {ip}.");
+
+                if (WantsJson(context))
+                {
+                    await WriteJsonAsync(context, 403, new { ok = false, error = "invalid_token" }).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WriteHtmlAsync(context, 403, PairPage(false, "", 0)).ConfigureAwait(false);
+                }
+                return;
+            }
+
+            _auth.Reset(ip);
         }
+
+        var userAgent = context.Request.UserAgent;
+        var deviceName = CleanDeviceName(
+            context.Request.QueryString["device"] ??
+            (WantsJson(context) ? "Android" : GuessDeviceName(userAgent)));
+        var platform = CleanDeviceName(context.Request.QueryString["platform"] ?? GuessPlatform(userAgent), 24);
+
+        if (WantsJson(context))
+        {
+            await CompletePairingAsync(context, ip, deviceName, platform, fromCode: false).ConfigureAwait(false);
+            return;
+        }
+
+        // The QR link opened in a browser: an informational page, not a pairing.
+        _ops.Add("pair", "открыта ссылка сопряжения", ip, true, deviceName);
+        await WriteHtmlAsync(context, 200, PairPage(true, deviceName, _config.Current.Port)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Burns the ticket and, on success, lets the caller continue with the normal
+    /// pairing. A refusal answers 410 for a used/outdated ticket (the QR is stale,
+    /// the phone must rescan) and 403 for a ticket this Bridge never issued.
+    /// </summary>
+    private async Task<bool> RedeemTicketAsync(HttpListenerContext context, string ip, string ticket)
+    {
+        var accepted = _ticket.Redeem(ticket, out var status);
+        if (accepted)
+        {
+            _auth.Reset(ip);
+            _ops.Add("pair", "одноразовый QR принят", ip, true);
+            return true;
+        }
+
+        await RefuseTicketAsync(context, ip, status).ConfigureAwait(false);
+        return false;
+    }
+
+    private async Task RefuseTicketAsync(HttpListenerContext context, string ip, PairingTicketStatus status)
+    {
+        var (code, error, detail) = status switch
+        {
+            PairingTicketStatus.Used => (410, "pair_ticket_used",
+                "QR уже использован — обновите QR на ПК"),
+            PairingTicketStatus.Expired => (410, "pair_ticket_expired",
+                "QR устарел — обновите QR на ПК"),
+            _ => (403, "invalid_ticket",
+                "QR не от этого компьютера — обновите QR на ПК"),
+        };
+
+        if (status == PairingTicketStatus.Invalid)
+        {
+            _auth.RegisterFailure(ip);
+            _log.Warn($"Неудачная попытка сопряжения по одноразовому QR с {ip} (тикет не найден).");
+        }
+        else
+        {
+            _log.Info($"Одноразовый QR отклонён ({error}, {ip}).");
+        }
+
+        _ops.Add("pair", status switch
+        {
+            PairingTicketStatus.Used => "одноразовый QR уже использован",
+            PairingTicketStatus.Expired => "одноразовый QR устарел",
+            _ => "неизвестный одноразовый QR",
+        }, ip, false);
+
+        await WritePairErrorAsync(context, code, error, detail, detail).ConfigureAwait(false);
+    }
+
+    private async Task WritePairErrorAsync(
+        HttpListenerContext context,
+        int status,
+        string error,
+        string detail,
+        string htmlText)
+    {
+        // POST /pair is always a machine call (the phone), even without an Accept
+        // header: answer JSON. Only a browser GET gets the HTML page.
+        var wantsJson = WantsJson(context) ||
+                        string.Equals(context.Request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase);
+        if (wantsJson)
+        {
+            await WriteJsonAsync(context, status, new { ok = false, error, detail }).ConfigureAwait(false);
+            return;
+        }
+
+        await WriteHtmlAsync(context, status, PairPage(false, "", 0, problem: htmlText)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Issues a phone its own bearer token and stores only the SHA-256 hash.
+    /// A caller that already proves its identity with its current token keeps it
+    /// (`token_unchanged`), so the app's periodic re-pair does not rotate secrets.
+    /// </summary>
+    private async Task CompletePairingAsync(
+        HttpListenerContext context,
+        string ip,
+        string deviceName,
+        string? platform,
+        bool fromCode,
+        bool fromTicket = false)
+    {
+        var presentedId = DeviceTokens.CleanId(context.Request.Headers["X-Device-Id"]);
+        var bearer = BearerToken(context);
+
+        var same = _config.Current.PairedDevices.FirstOrDefault(d =>
+            d.Id.Length > 0 &&
+            presentedId.Length > 0 &&
+            string.Equals(d.Id, presentedId, StringComparison.OrdinalIgnoreCase) &&
+            DeviceTokens.Verify(d.TokenHash, bearer));
+
+        if (same is not null)
+        {
+            _config.TouchDevice(same.Id);
+            _ops.Add("pair", $"{same.Name} уже сопряжено", ip, true, DeviceTokens.ShortId(same.Id));
+            await WriteJsonAsync(context, 200, new
+            {
+                ok = true,
+                paired = false,
+                token_unchanged = true,
+                device = DeviceDto(same),
+                server = ServerDto(),
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        var (device, token) = _config.PairDevice(
+            presentedId,
+            deviceName,
+            ip,
+            context.Request.UserAgent,
+            platform);
+
+        // A new phone appeared: the QR on screen must not stay the same. The ticket
+        // path already rotated itself in Redeem().
+        if (!fromTicket)
+            RotateTicket();
+
+        _ops.Add("pair",
+            $"{device.Name} сопряжено" + (fromCode ? " по коду" : ""),
+            ip, true, DeviceTokens.ShortId(device.Id));
+        _log.Info($"Сопряжено устройство «{device.Name}» ({ip}, code {DeviceTokens.ShortId(device.Id)}). " +
+                  "Выдан отдельный токен.");
+
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            paired = true,
+            token,
+            device = DeviceDto(device),
+            server = ServerDto(),
+        }).ConfigureAwait(false);
+    }
+
+    private object DeviceDto(PairedDevice device) => new
+    {
+        id = device.Id,
+        id_short = device.ShortId,
+        name = device.Name,
+        ip = device.Ip,
+        platform = device.Platform,
+        paired_at = device.PairedAt,
+        last_seen_at = device.LastSeenAt,
+        legacy = device.Legacy,
+        token_kind = device.Legacy ? "shared" : "device",
+    };
+
+    private object ServerDto() => new
+    {
+        name = BridgeInfo.ProductName,
+        version = _options.Version,
+        port = _config.Current.Port,
+        api = 1,
+    };
+
+    private static string? BearerToken(HttpListenerContext context)
+    {
+        var header = context.Request.Headers["Authorization"];
+        if (!string.IsNullOrWhiteSpace(header) &&
+            header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            return header["Bearer ".Length..].Trim();
+        return context.Request.Headers["X-Bridge-Token"];
     }
 
     private async Task HandlePairPostAsync(HttpListenerContext context, string ip)
     {
+        string? ticket = context.Request.QueryString[PairingTicket.QueryKey];
         string? token = context.Request.QueryString["token"];
         string? code = context.Request.QueryString["code"];
         string? device = null;
@@ -595,6 +1078,8 @@ public sealed class BridgeServer : IDisposable
                 using var doc = JsonDocument.Parse(TrimBom(body));
                 if (doc.RootElement.ValueKind == JsonValueKind.Object)
                 {
+                    if (doc.RootElement.TryGetProperty("ticket", out var tk) && tk.ValueKind == JsonValueKind.String)
+                        ticket = tk.GetString();
                     if (doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String)
                         token = t.GetString();
                     if (doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String)
@@ -639,40 +1124,74 @@ public sealed class BridgeServer : IDisposable
             _auth.Reset(ip);
             var codeName = CleanDeviceName(device ?? GuessDeviceName(context.Request.UserAgent));
             var codePlatform = CleanDeviceName(platform ?? GuessPlatform(context.Request.UserAgent), 24);
-            _config.AddPair(codeName, ip, context.Request.UserAgent, codePlatform);
-            _ops.Add("pair", $"{codeName} сопряжено по коду", ip, true, codeName);
-            _log.Info($"Сопряжено устройство «{codeName}» по коду ({ip}).");
-
-            await WriteJsonAsync(context, 200, new
-            {
-                ok = true,
-                token = _config.Current.Token,
-                device = new
-                {
-                    name = codeName,
-                    ip,
-                    platform = codePlatform,
-                    paired_at = DateTimeOffset.UtcNow,
-                },
-                server = new
-                {
-                    name = BridgeInfo.ProductName,
-                    version = _options.Version,
-                    port = _config.Current.Port,
-                    api = 1,
-                },
-            }).ConfigureAwait(false);
+            await CompletePairingAsync(context, ip, codeName, codePlatform, fromCode: true).ConfigureAwait(false);
             return;
         }
 
-        // Legacy token pairing (QR link / Bearer) stays fully compatible.
+        // One-time ticket from the QR (`?c=`). Burns on the first success.
+        if (!string.IsNullOrWhiteSpace(ticket))
+        {
+            if (_auth.IsBlocked(ip))
+            {
+                await WriteJsonAsync(context, 429, new { ok = false, error = "rate_limited", detail = "too many failed attempts" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (!await RedeemTicketAsync(context, ip, ticket).ConfigureAwait(false))
+                return;
+
+            var ticketName = CleanDeviceName(device ?? GuessDeviceName(context.Request.UserAgent));
+            var ticketPlatform = CleanDeviceName(platform ?? GuessPlatform(context.Request.UserAgent), 24);
+            await CompletePairingAsync(context, ip, ticketName, ticketPlatform, fromCode: false, fromTicket: true).ConfigureAwait(false);
+            return;
+        }
+
+        // Shared token (QR link / Bearer) or a phone's own token (re-pair after
+        // the upgrade). Existing phones that ignore the issued token keep using the
+        // shared one — that is the compatibility path.
         if (_auth.IsBlocked(ip))
         {
             await WriteJsonAsync(context, 429, new { ok = false, error = "rate_limited", detail = "too many failed attempts" }).ConfigureAwait(false);
             return;
         }
 
-        if (!TokenGenerator.FixedTimeEquals(_config.Current.Token, token))
+        var cfg = _config.Current;
+        var isShared = TokenGenerator.FixedTimeEquals(cfg.Token, token);
+        if (isShared && !cfg.AllowLegacyPairToken)
+        {
+            _ops.Add("pair", "сопряжение по постоянному токену отклонено (legacy выключен)", ip, false);
+            await WriteJsonAsync(context, 403, new
+            {
+                ok = false,
+                error = "pair_legacy_disabled",
+                detail = "legacy pairing with the shared token is disabled; scan the QR with a ticket (c=)",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        PairedDevice? tokenDevice = null;
+        if (!isShared)
+        {
+            var presented = DeviceTokens.CleanId(context.Request.Headers["X-Device-Id"]);
+            foreach (var candidate in cfg.PairedDevices)
+            {
+                if (DeviceTokens.Verify(candidate.TokenHash, token) ||
+                    DeviceTokens.VerifyPrevious(candidate, token, DateTimeOffset.UtcNow))
+                    tokenDevice = candidate;
+            }
+
+            if (tokenDevice is not null && tokenDevice.Id.Length > 0 && presented.Length > 0 &&
+                !string.Equals(tokenDevice.Id, presented, StringComparison.OrdinalIgnoreCase))
+            {
+                _auth.RegisterFailure(ip);
+                _ops.Add("pair", "токен предъявлен с чужим device id", ip, false,
+                    DeviceTokens.ShortId(presented));
+                await WriteJsonAsync(context, 403, new { ok = false, error = "device_mismatch" }).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        if (!isShared && tokenDevice is null)
         {
             _auth.RegisterFailure(ip);
             _ops.Add("pair", "неверный токен", ip, false);
@@ -684,28 +1203,7 @@ public sealed class BridgeServer : IDisposable
         _auth.Reset(ip);
         var name = CleanDeviceName(device ?? GuessDeviceName(context.Request.UserAgent));
         var plat = CleanDeviceName(platform ?? GuessPlatform(context.Request.UserAgent), 24);
-        _config.AddPair(name, ip, context.Request.UserAgent, plat);
-        _ops.Add("pair", $"{name} сопряжено", ip, true, name);
-        _log.Info($"Сопряжено устройство «{name}» ({ip}).");
-
-        await WriteJsonAsync(context, 200, new
-        {
-            ok = true,
-            device = new
-            {
-                name,
-                ip,
-                platform = plat,
-                paired_at = DateTimeOffset.UtcNow,
-            },
-            server = new
-            {
-                name = BridgeInfo.ProductName,
-                version = _options.Version,
-                port = _config.Current.Port,
-                api = 1,
-            },
-        }).ConfigureAwait(false);
+        await CompletePairingAsync(context, ip, name, plat, fromCode: false).ConfigureAwait(false);
     }
 
     private async Task HandleLegacyTaskAsync(HttpListenerContext context, string ip)
@@ -1268,6 +1766,68 @@ public sealed class BridgeServer : IDisposable
         }
     }
 
+    private async Task HandleDevicesAsync(HttpListenerContext context)
+    {
+        var cfg = _config.Current;
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            count = cfg.PairedDevices.Count,
+            shared_token_enabled = true,
+            legacy_pair_token = cfg.AllowLegacyPairToken,
+            devices = cfg.PairedDevices.Select(DeviceDto).ToArray(),
+        }).ConfigureAwait(false);
+    }
+
+    private async Task HandleRevokeDeviceAsync(HttpListenerContext context, string ip, string deviceId)
+    {
+        var id = DeviceTokens.CleanId(deviceId);
+        var revoked = _config.Current.PairedDevices.FirstOrDefault(d =>
+            string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+        var removed = _config.RevokeDevice(id);
+        _ops.Add("device.revoke", $"отзыв устройства {DeviceTokens.ShortId(id)}", ip, removed,
+            DeviceTokens.ShortId(id));
+        if (!removed)
+        {
+            await WriteJsonAsync(context, 404, new { ok = false, error = "not_found" }).ConfigureAwait(false);
+            return;
+        }
+
+        // Do not leave the queue hanging for the 10-minute claim TTL: the revoked
+        // phone will never ack these packages.
+        var released = _tasks.ReleaseClaimsByDevice(id, revoked?.Name);
+        if (released > 0)
+            _log.Info($"Отозвано устройство {DeviceTokens.ShortId(id)}: освобождено заданий — {released}.");
+
+        _log.Info($"Устройство {DeviceTokens.ShortId(id)} отозвано: его токен больше не принимается.");
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            revoked = true,
+            device_id = id,
+            released_tasks = released,
+        }).ConfigureAwait(false);
+    }
+
+    private async Task HandleRevokeAllAsync(HttpListenerContext context, string ip)
+    {
+        var count = _config.Current.PairedDevices.Count;
+        var released = _tasks.ReleaseAllClaims();
+        _config.RevokeAllDevices();
+        // A photo of the QR must not survive «Отозвать все».
+        try { _ticket.Revoke(); } catch { /* UI subscriber */ }
+        _ops.Add("device.revoke", $"отозваны все устройства ({count})", ip, true);
+        _log.Info($"Отозваны все устройства ({count}); освобождено заданий — {released}; перевыпущен QR и общий токен.");
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            revoked = count,
+            released_tasks = released,
+            shared_token_rotated = true,
+            ticket_rotated = true,
+        }).ConfigureAwait(false);
+    }
+
     private async Task HandleStatusAsync(HttpListenerContext context, string ip)
     {
         var cfg = _config.Current;
@@ -1306,10 +1866,14 @@ public sealed class BridgeServer : IDisposable
             processed_files = processedFiles,
             paired_devices = cfg.PairedDevices.Select(d => new
             {
+                id = d.Id,
+                id_short = d.ShortId,
                 name = d.Name,
                 ip = d.Ip,
                 platform = d.Platform,
                 paired_at = d.PairedAt,
+                last_seen_at = d.LastSeenAt,
+                legacy = d.Legacy,
             }).ToArray(),
             recent = _ops.Snapshot(30).Select(o => new
             {
@@ -1350,18 +1914,62 @@ public sealed class BridgeServer : IDisposable
         if (!string.IsNullOrWhiteSpace(header) && header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
             token = header["Bearer ".Length..].Trim();
 
-        if (!TokenGenerator.FixedTimeEquals(_config.Current.Token, token))
+        if (string.IsNullOrEmpty(token))
+            token = context.Request.Headers["X-Bridge-Token"];
+
+        var cfg = _config.Current;
+        var presentedId = DeviceTokens.CleanId(context.Request.Headers["X-Device-Id"]);
+
+        // The shared token of an old config: kept working so already paired phones
+        // do not drop off, but it gives access to every device (marked «legacy» in UI).
+        if (TokenGenerator.FixedTimeEquals(cfg.Token, token))
         {
-            _auth.RegisterFailure(ip);
-            _ops.Add("auth", "неверный или отсутствующий токен", ip, false);
-            _log.Warn($"Запрос без корректного токена отклонён ({ip}).");
-            context.Response.Headers["WWW-Authenticate"] = "Bearer realm=\"ZnakScan Bridge\"";
-            await WriteJsonAsync(context, 401, new { ok = false, error = "unauthorized" }).ConfigureAwait(false);
-            return false;
+            _auth.Reset(ip);
+            return true;
         }
 
-        _auth.Reset(ip);
-        return true;
+        // Per-device token: constant-time comparison of the SHA-256 hashes. No early
+        // exit, so the number of paired devices does not leak through timing.
+        var now = DateTimeOffset.UtcNow;
+        PairedDevice? matched = null;
+        foreach (var device in cfg.PairedDevices)
+        {
+            var current = DeviceTokens.Verify(device.TokenHash, token);
+            var previous = DeviceTokens.VerifyPrevious(device, token, now);
+            if (current || previous)
+                matched = device;
+        }
+
+        if (matched is not null)
+        {
+            if (matched.Id.Length > 0 && presentedId.Length > 0 &&
+                !string.Equals(matched.Id, presentedId, StringComparison.OrdinalIgnoreCase))
+            {
+                _auth.RegisterFailure(ip);
+                _ops.Add("auth", "токен предъявлен с чужим device id", ip, false,
+                    DeviceTokens.ShortId(presentedId));
+                _log.Warn($"Токен устройства {DeviceTokens.ShortId(matched.Id)} предъявлен с code " +
+                          $"{DeviceTokens.ShortId(presentedId)}; запрос отклонён ({ip}).");
+                await WriteJsonAsync(context, 403, new
+                {
+                    ok = false,
+                    error = "device_mismatch",
+                    detail = "token is bound to another device",
+                }).ConfigureAwait(false);
+                return false;
+            }
+
+            _config.TouchDevice(matched.Id);
+            _auth.Reset(ip);
+            return true;
+        }
+
+        _auth.RegisterFailure(ip);
+        _ops.Add("auth", "неверный или отсутствующий токен", ip, false);
+        _log.Warn($"Запрос без корректного токена отклонён ({ip}).");
+        context.Response.Headers["WWW-Authenticate"] = "Bearer realm=\"ZnakScan Bridge\"";
+        await WriteJsonAsync(context, 401, new { ok = false, error = "unauthorized" }).ConfigureAwait(false);
+        return false;
     }
 
     private static object TaskDto(PackageView v) => new
@@ -1379,6 +1987,9 @@ public sealed class BridgeServer : IDisposable
         result_received = v.ResultReceived,
         result_name = v.ResultName,
         doc = v.Doc,
+        kind = v.Kind,
+        request_id = v.RequestId,
+        title = v.Title,
     };
 
     private static IReadOnlyList<object> SafeListFiles(string directory, int max)
@@ -1545,7 +2156,7 @@ public sealed class BridgeServer : IDisposable
         <!doctype html>
         <html lang="ru"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>{{BridgeInfo.ProductName}}</title>
+        <title>{{BridgeInfo.UiProductName}}</title>
         <style>
           body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#0f172a;color:#e2e8f0;
                display:flex;min-height:100vh;align-items:center;justify-content:center}
@@ -1554,7 +2165,7 @@ public sealed class BridgeServer : IDisposable
           .ok{color:#4ade80;font-weight:600}
         </style></head>
         <body><div class="card">
-          <div class="ok">● ZnakScan Bridge работает</div>
+          <div class="ok">● {{BridgeInfo.UiProductName}} работает</div>
           <h1>Локальный мост для заданий</h1>
           <p>Версия {{_options.Version}}. Порт {{_config.Current.Port}}.</p>
           <p>Сопряжение выполняется по QR-коду из окна программы на компьютере.
@@ -1563,22 +2174,32 @@ public sealed class BridgeServer : IDisposable
         </div></body></html>
         """;
 
-    private string PairPage(bool success, string device, int port)
+    private string PairPage(bool success, string device, int port, string? problem = null, bool spent = true)
     {
-        var title = success ? "Устройство сопряжено" : "Ссылка недействительна";
+        var title = success
+            ? (spent ? "Устройство сопряжено" : "QR-код действует")
+            : "Ссылка недействительна";
         var body = success
-            ? $"<p>Устройство <b>{WebUtility.HtmlEncode(device)}</b> запомнило токен.</p>" +
-              "<p>Вернитесь в приложение ZnakScan. Задания появятся автоматически — " +
-              "можно начинать сканирование.</p>" +
+            ? (spent
+                ? $"<p>Ссылка сопряжения действительна для <b>{WebUtility.HtmlEncode(device)}</b>.</p>"
+                : "<p>Это одноразовая ссылка сопряжения. Откройте приложение ZnakScan на телефоне, " +
+                  "нажмите «Связь с ПК» → «Сканировать QR» и отсканируйте QR-код из окна на компьютере. " +
+                  "Ссылка срабатывает один раз.</p>")
+            : "<p>" + WebUtility.HtmlEncode(problem ??
+                "Обновите QR-код в окне «" + BridgeInfo.UiProductName +
+                "» на компьютере и отсканируйте его заново.") + "</p>";
+
+        var extra = success
+            ? "<p>Каждому телефону выдаётся отдельный токен, отозвать его можно в списке устройств на ПК. " +
+              "QR-код живёт 5 минут и меняется после каждого сопряжения.</p>" +
               $"<p class=\"hint\">Сервер: http://{WebUtility.HtmlEncode(LanAddresses.PrimaryHost())}:{port}</p>"
-            : "<p>Обновите QR-код в окне ZnakScan Bridge на компьютере и отсканируйте его заново.</p>" +
-              "<p class=\"hint\">Если токен перегенерировали, старые ссылки перестают работать.</p>";
+            : "<p class=\"hint\">Если QR на экране ПК обновился, старые ссылки больше не работают.</p>";
 
         return $$"""
             <!doctype html>
             <html lang="ru"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1">
-            <title>{{title}} · {{BridgeInfo.ProductName}}</title>
+            <title>{{title}} · {{BridgeInfo.UiProductName}}</title>
             <style>
               body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#0f172a;color:#e2e8f0;
                    display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
@@ -1592,7 +2213,7 @@ public sealed class BridgeServer : IDisposable
               <div class="icon {{(success ? "ok" : "bad")}}">{{(success ? "✓" : "✕")}}</div>
               <h1>{{title}}</h1>
               {{body}}
-              <p class="hint">ZnakScan Bridge {{_options.Version}} · подключение только по локальной сети</p>
+              <p class="hint">{{BridgeInfo.UiProductName}} {{_options.Version}} · подключение только по локальной сети</p>
             </div></body></html>
             """;
     }
@@ -1600,6 +2221,12 @@ public sealed class BridgeServer : IDisposable
     private void RaiseStateChanged()
     {
         try { StateChanged?.Invoke(); } catch { /* UI subscriber */ }
+    }
+
+    /// <summary>New one-time QR secret: the window redraws and the previous QR dies.</summary>
+    private void RotateTicket()
+    {
+        try { _ticket.Rotate(); } catch { /* UI subscriber must not break pairing */ }
     }
 
     public void Dispose()
@@ -1610,5 +2237,7 @@ public sealed class BridgeServer : IDisposable
         Stop();
         if (_ownsPairingCode)
             _pairingCode.Dispose();
+        if (_ownsTicket)
+            _ticket.Dispose();
     }
 }

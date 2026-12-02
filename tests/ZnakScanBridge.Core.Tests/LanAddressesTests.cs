@@ -62,6 +62,14 @@ public sealed class LanAddressesTests
     }
 
     [Fact]
+    public void BuildTicketUrl_UsesTheOneTimeQueryKey()
+    {
+        var url = LanAddresses.BuildTicketUrl("192.168.1.5", 8737, "pt1_abc-def_123");
+        Assert.Equal("http://192.168.1.5:8737/pair?c=pt1_abc-def_123", url);
+        Assert.DoesNotContain("token=", url);
+    }
+
+    [Fact]
     public void PrimaryHost_IsNeverEmpty()
     {
         var host = LanAddresses.PrimaryHost();

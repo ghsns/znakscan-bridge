@@ -144,20 +144,20 @@ public sealed class ConfigStoreTests
         using var temp = new TempDir();
         var path = temp.Combine("config.json");
         var cfg = AppConfig.CreateDefault(temp.Path);
-        cfg.RelaySession = new RelaySession
+        cfg.RelaySessions.Add(new RelaySession
         {
             Sid = new string('a', 32),
             Token = "v2." + new string('a', 32) + "." + new string('B', 43),
             PublicKey = "AAAA",
             PrivateKey = "AAAA",
-        };
+        });
         File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cfg, JsonDefaults.Config));
 
         var store = new ConfigStore(path, temp.Path);
         var loaded = store.Load();
 
-        Assert.Null(loaded.RelaySession);
-        Assert.Contains(store.Warnings, w => w.Contains("relay-сессия", StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(loaded.RelaySessions);
+        Assert.Contains(store.Warnings, w => w.Contains("relay-сесси", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -170,7 +170,7 @@ public sealed class ConfigStoreTests
         var sid = new string('a', 32);
         cfg.RelayUrl = "https://relay.example.com";
         cfg.RelayEnabled = true;
-        cfg.RelaySession = new RelaySession
+        cfg.RelaySessions.Add(new RelaySession
         {
             Sid = sid,
             Token = "v2." + sid + "." + new string('B', 43),
@@ -181,15 +181,59 @@ public sealed class ConfigStoreTests
             Fingerprint = RelayCrypto.Fingerprint(pair.PublicKey),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
-        };
+        });
         File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cfg, JsonDefaults.Config));
 
         var store = new ConfigStore(path, temp.Path);
         var loaded = store.Load();
 
-        Assert.NotNull(loaded.RelaySession);
-        Assert.Equal("K7M2Q9XA", loaded.RelaySession!.ShortCode);
-        Assert.Equal(pair.PublicKey, loaded.RelaySession.PublicKey);
+        var session = Assert.Single(loaded.RelaySessions);
+        Assert.Equal("K7M2Q9XA", session.ShortCode);
+        Assert.Equal(pair.PublicKey, session.PublicKey);
+        Assert.Equal("Телефон 1", session.Name);
+        Assert.Null(loaded.RelaySession);
         Assert.Equal("https://relay.example.com", loaded.RelayUrl);
+    }
+
+    [Fact]
+    public void LegacySingleRelaySession_IsMigratedIntoList()
+    {
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        var pair = RelayCrypto.CreateKeyPair();
+        var sid = new string('b', 32);
+        cfg.RelayEnabled = true;
+        cfg.RelaySession = new RelaySession
+        {
+            Sid = sid,
+            Token = "v2." + sid + "." + new string('B', 43),
+            ShortCode = "K7M2Q9XA",
+            PublicKey = pair.PublicKey,
+            PrivateKey = pair.PrivateKey,
+            Fingerprint = RelayCrypto.Fingerprint(pair.PublicKey),
+            CreatedAt = DateTimeOffset.UtcNow,
+            ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+        };
+
+        // Write the old shape explicitly: a single `relaySession` object.
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.Load();
+
+        var session = Assert.Single(loaded.RelaySessions);
+        Assert.Equal(sid, session.Sid);
+        Assert.Equal("K7M2Q9XA", session.ShortCode);
+        Assert.Null(loaded.RelaySession);
+        Assert.Contains(store.Warnings, w => w.Contains("список телефонов", StringComparison.OrdinalIgnoreCase));
+
+        // The migrated config is written back in the new shape.
+        var raw = File.ReadAllText(path);
+        Assert.Contains("relaySessions", raw);
+        Assert.DoesNotContain("\"relaySession\"", raw);
+
+        var again = new ConfigStore(path, temp.Path).Load();
+        Assert.Single(again.RelaySessions);
     }
 }

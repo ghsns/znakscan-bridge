@@ -12,13 +12,15 @@ internal sealed class QrForm : DpiForm
     private readonly TextBox _url;
     private readonly Label _hint;
     private readonly Label _paired;
+    private readonly Label _expiry;
+    private readonly System.Windows.Forms.Timer _timer;
     private string? _renderedUrl;
     private bool _updating;
 
     public QrForm(AppBootstrap app)
     {
         _app = app;
-        Text = "Сопряжение телефона · ZnakScan Bridge";
+        Text = $"Сопряжение телефона · {AppInfo.Title}";
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -114,6 +116,14 @@ internal sealed class QrForm : DpiForm
             Margin = new Padding(0, 0, 0, 4),
         };
 
+        _expiry = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(500, 0),
+            ForeColor = Color.FromArgb(71, 85, 105),
+            Margin = new Padding(0, 0, 0, 4),
+        };
+
         _hint = new Label
         {
             AutoSize = true,
@@ -135,6 +145,7 @@ internal sealed class QrForm : DpiForm
         right.Controls.Add(_url);
         right.Controls.Add(buttons);
         right.Controls.Add(_paired);
+        right.Controls.Add(_expiry);
         right.Controls.Add(_hint);
 
         root.Controls.Add(title, 0, 0);
@@ -156,16 +167,39 @@ internal sealed class QrForm : DpiForm
 
         _app.Config.Changed += OnConfigChanged;
         _app.Server.StateChanged += OnServerStateChanged;
+        _app.PairingTicket.Changed += OnTicketChanged;
+
+        // The countdown is cosmetic, but it must follow the ticket, not a guess.
+        _timer = new System.Windows.Forms.Timer { Interval = 1000 };
+        _timer.Tick += (_, _) => UpdateExpiry();
+        _timer.Start();
+
         FormClosed += (_, _) =>
         {
             _app.Config.Changed -= OnConfigChanged;
             _app.Server.StateChanged -= OnServerStateChanged;
+            _app.PairingTicket.Changed -= OnTicketChanged;
+            _timer.Stop();
+            _timer.Dispose();
         };
 
         LoadAddresses();
         UpdateQr();
         UpdatePaired();
+        UpdateExpiry();
         UpdateHint();
+    }
+
+    private void OnTicketChanged()
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        BeginInvoke(() =>
+        {
+            UpdateQr(force: true);
+            UpdateExpiry();
+            UpdatePaired();
+        });
     }
 
     private void OnConfigChanged(ZnakScanBridge.Core.AppConfig cfg)
@@ -176,6 +210,7 @@ internal sealed class QrForm : DpiForm
         {
             UpdateQr(force: true);
             UpdatePaired();
+            UpdateExpiry();
             UpdateHint();
         });
     }
@@ -221,7 +256,9 @@ internal sealed class QrForm : DpiForm
     {
         var cfg = _app.Config.Current;
         var host = (_addresses.SelectedItem as AddressItem)?.Address ?? LanAddresses.PrimaryHost();
-        var url = LanAddresses.BuildPairUrl(host, cfg.Port, cfg.Token);
+        // One-time ticket (?c=…), never the master token: the QR dies after 5
+        // minutes or on the first successful pairing.
+        var url = LanAddresses.BuildTicketUrl(host, cfg.Port, _app.PairingTicket.Current);
         if (!force && string.Equals(url, _renderedUrl, StringComparison.Ordinal))
             return;
 
@@ -237,6 +274,16 @@ internal sealed class QrForm : DpiForm
             _qr.Image = null;
         }
         old?.Dispose();
+    }
+
+    private void UpdateExpiry()
+    {
+        var left = _app.PairingTicket.Remaining;
+        var total = Math.Max(0, (int)left.TotalSeconds);
+        var text = total >= 60 ? $"{total / 60}:{total % 60:00}" : $"0:{total:00}";
+        _expiry.Text = left > TimeSpan.Zero
+            ? $"QR обновится через {text} — он одноразовый и меняется после сопряжения."
+            : "Обновляю QR…";
     }
 
     private void UpdatePaired()
@@ -263,7 +310,7 @@ internal sealed class QrForm : DpiForm
         }
         else
         {
-            _hint.Text = "Сейчас Bridge доступен только с этого компьютера. Нажмите «Разрешить сетевой доступ» в главном окне — " +
+            _hint.Text = "Сейчас программа доступна только с этого компьютера. Нажмите «Разрешить сетевой доступ» в главном окне — " +
                          "после этого QR начнёт работать для телефона.";
             _hint.ForeColor = Color.FromArgb(180, 83, 9);
         }

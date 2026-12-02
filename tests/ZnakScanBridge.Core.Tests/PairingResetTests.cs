@@ -16,7 +16,7 @@ public sealed class PairingResetTests
 
         var keys = RelayCrypto.CreateKeyPair();
         var now = DateTimeOffset.UtcNow;
-        store.Update(c => c.RelaySession = new RelaySession
+        store.Update(c => c.RelaySessions.Add(new RelaySession
         {
             Sid = new string('a', 32),
             Token = "v2.test",
@@ -27,10 +27,10 @@ public sealed class PairingResetTests
             PrivateKey = keys.PrivateKey,
             CreatedAt = now,
             ExpiresAt = now.AddDays(30),
-        });
+        }));
 
         Assert.Single(store.Current.PairedDevices);
-        Assert.NotNull(store.Current.RelaySession);
+        Assert.Single(store.Current.RelaySessions);
 
         var newToken = store.ResetPairing();
 
@@ -39,7 +39,7 @@ public sealed class PairingResetTests
         Assert.True(TokenGenerator.IsWellFormed(newToken));
         Assert.False(TokenGenerator.FixedTimeEquals(oldToken, store.Current.Token));
         Assert.Empty(store.Current.PairedDevices);
-        Assert.Null(store.Current.RelaySession);
+        Assert.Empty(store.Current.RelaySessions);
     }
 
     [Fact]
@@ -51,6 +51,8 @@ public sealed class PairingResetTests
 
         Assert.True(store.Current.MinimizeToTrayOnClose);
         Assert.Equal(30, store.Current.ProcessedRetentionDays);
+        // The master token in a QR is off for new installations.
+        Assert.False(store.Current.AllowLegacyPairToken);
 
         store.Update(c => c.ProcessedRetentionDays = 5000);
         Assert.Equal(3650, store.Current.ProcessedRetentionDays);

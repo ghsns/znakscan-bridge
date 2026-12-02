@@ -5,7 +5,9 @@
 #>
 param(
     [switch]$SkipTests,
-    [switch]$SkipClean
+    [switch]$SkipClean,
+    # Сборка в отдельную папку: удобно, когда dist\ZnakScanBridge.exe уже запущен.
+    [string]$DistDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +19,11 @@ $bridge = $PSScriptRoot
 $app = Join-Path $bridge 'src\ZnakScanBridge.App\ZnakScanBridge.csproj'
 $tests = Join-Path $bridge 'tests\ZnakScanBridge.Core.Tests\ZnakScanBridge.Core.Tests.csproj'
 $appTests = Join-Path $bridge 'tests\ZnakScanBridge.App.Tests\ZnakScanBridge.App.Tests.csproj'
-$dist = Join-Path $bridge 'dist'
+$dist = if ([string]::IsNullOrWhiteSpace($DistDir)) {
+    Join-Path $bridge 'dist'
+} else {
+    [System.IO.Path]::GetFullPath($DistDir)
+}
 $exe = Join-Path $dist 'ZnakScanBridge.exe'
 
 function Resolve-Dotnet8 {

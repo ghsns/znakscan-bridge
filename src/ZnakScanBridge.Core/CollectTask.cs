@@ -213,7 +213,7 @@ public static class CollectTask
             if (!TryNormalizeRequestId(GetString(root, "request_id"), out var requestId, out var error))
                 return new CollectInfo(true, null, null, error, IsJson: true);
 
-            var title = Clean(GetString(root, "title"), MaxTitle);
+            var title = CleanTitle(GetString(root, "title"));
             return new CollectInfo(true, requestId, title, null, IsJson: true);
         }
     }
@@ -260,7 +260,7 @@ public static class CollectTask
             {
                 if (TryDirective(line, out var nextName, out var nextValue) &&
                     IsTitleDirective(nextName))
-                    title = Clean(nextValue, MaxTitle) ?? title;
+                    title = CleanTitle(nextValue) ?? title;
                 continue;
             }
 
@@ -282,8 +282,9 @@ public static class CollectTask
     /// Request ids must be safe for logs, JSON and file names: letters/digits
     /// (Cyrillic is fine — 1С uses «УПД-…»), plus <c>._-</c>. No CR/LF/control
     /// characters, no path separators and no «..» sequences.
+    /// Public: <c>POST /scan/task</c> validates the id exactly like a collect file.
     /// </summary>
-    private static bool TryNormalizeRequestId(string? raw, out string? requestId, out string? error)
+    public static bool TryNormalizeRequestId(string? raw, out string? requestId, out string? error)
     {
         requestId = null;
         error = null;
@@ -386,4 +387,13 @@ public static class CollectTask
             return null;
         return text.Length > maxLength ? text[..maxLength].Trim() : text;
     }
+
+    /// <summary>
+    /// Collect title: control characters are dropped, edges trimmed, the result is
+    /// limited by <paramref name="maxLength"/> (128 by default). Null when nothing
+    /// printable is left. Public so the HTTP API cleans a title the same way the
+    /// file channel does.
+    /// </summary>
+    public static string? CleanTitle(string? value, int maxLength = MaxTitle) =>
+        Clean(value, maxLength);
 }

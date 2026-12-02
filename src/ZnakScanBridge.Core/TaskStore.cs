@@ -147,6 +147,101 @@ public sealed class TaskStore
         }
     }
 
+    /// <summary>
+    /// Active (<see cref="PackageStatus.Pending"/>/<see cref="PackageStatus.Claimed"/>)
+    /// collect package with this request id, or null. Used by <c>POST /scan/task</c>
+    /// to answer 409 before creating a second file for the same request.
+    /// </summary>
+    public PackageView? FindActiveCollect(string requestId)
+    {
+        if (string.IsNullOrWhiteSpace(requestId))
+            return null;
+
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var state = FindActiveCollectLocked(requestId, exceptId: null);
+            return state is null ? null : ToView(state);
+        }
+    }
+
+    /// <summary>
+    /// Registers a collect file that was just written to In by <c>POST /scan/task</c>,
+    /// without waiting for the watcher's stable-age window (the file is complete before
+    /// it becomes visible). Ids are computed exactly like <see cref="ScanLocked"/>, so
+    /// the next scan keeps the same package.
+    /// Returns null when the same request id is already active (the caller must delete
+    /// its own file) or the file cannot be read.
+    /// </summary>
+    public PackageView? TryRegisterCollectFile(string fileName, string requestId, string? title)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) ||
+            !string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(requestId))
+            return null;
+
+        PackageChange change;
+        PackageView? view = null;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var path = Path.Combine(_inDir, fileName);
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length <= 0 || fi.Length > _options.MaxCollectRequestBytes)
+                return null;
+
+            var sha = TryHash(path, fi);
+            if (sha is null)
+                return null;
+
+            var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
+            var duplicate = FindActiveCollectLocked(requestId, id);
+            if (duplicate is not null)
+                return null;
+
+            var state = _states.Get(id);
+            if (state is null)
+            {
+                state = new PackageState
+                {
+                    Id = id,
+                    FileName = fi.Name,
+                    Size = fi.Length,
+                    Sha256 = sha,
+                    Doc = null,
+                    Kind = TaskKind.Collect,
+                    RequestId = requestId,
+                    Title = title,
+                    CreatedAt = SafeCreatedAt(fi, now),
+                    FirstSeenAt = now,
+                    Status = PackageStatus.Pending,
+                };
+                _states.Put(state);
+                _states.SaveIfDirty();
+                _log?.Info($"Запрос сбора «{requestId}» создан по HTTP: {fi.Name}.");
+            }
+            else if (state.Status == PackageStatus.Missing)
+            {
+                state.Status = state.ResultReceivedAt is null ? PackageStatus.Pending : PackageStatus.Claimed;
+                state.ClaimedAt = null;
+                state.ClaimExpiresAt = null;
+                state.ClaimedByName = null;
+                _states.Put(state);
+                _states.SaveIfDirty();
+            }
+
+            view = ToView(state);
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: true);
+            Interlocked.Increment(ref _version);
+            _signal.Pulse();
+        }
+
+        RaiseChanged(change);
+        return view;
+    }
+
     public PackageDetails? GetTaskDetails(string id)
     {
         lock (_gate)
@@ -826,11 +921,18 @@ public sealed class TaskStore
     {
         EnsureDirectories();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        // Files that are present but postponed this round (too young, being written,
+        // temporarily locked). Their packages must not be reported as missing.
+        var skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var path in EnumerateTaskFiles())
         {
+            var name = Path.GetFileName(path);
             if (_quarantineFailed.Contains(path))
+            {
+                skipped.Add(name);
                 continue;
+            }
 
             try
             {
@@ -838,9 +940,15 @@ public sealed class TaskStore
                 if (!fi.Exists)
                     continue;
                 if (now - fi.LastWriteTimeUtc < _options.StableAge)
+                {
+                    skipped.Add(name);
                     continue;
+                }
                 if (fi.Length <= 0)
+                {
+                    skipped.Add(name);
                     continue;
+                }
 
                 // Never read a huge or sparse file: check the length first.
                 if (fi.Length > _options.MaxTaskFileBytes)
@@ -857,7 +965,10 @@ public sealed class TaskStore
                 var ticksBefore = fi.LastWriteTimeUtc.Ticks;
                 var sha = TryHash(path, fi);
                 if (sha is null)
+                {
+                    skipped.Add(name);
                     continue;
+                }
 
                 _options.AfterHashForTests?.Invoke(path);
 
@@ -869,6 +980,7 @@ public sealed class TaskStore
                     fi.LastWriteTimeUtc.Ticks != ticksBefore)
                 {
                     _hashCache.Remove(path);
+                    skipped.Add(name);
                     if (_unstableLogged.Add(path))
                         _log?.Warn($"Файл {fi.Name} изменяется во время чтения; задание взято не будет, ждём стабильной копии.");
                     continue;
@@ -1012,6 +1124,7 @@ public sealed class TaskStore
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // File is being written or removed; retry on the next scan.
+                skipped.Add(name);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1031,6 +1144,14 @@ public sealed class TaskStore
             {
                 if (state.Status is PackageStatus.Pending or PackageStatus.Claimed)
                 {
+                    // A file present in In but postponed this round (younger than
+                    // StableAge, being rewritten or locked) is not missing. This keeps
+                    // a collect registered by POST /scan/task alive before the watcher
+                    // sees it. A file replaced by another one is scanned under a new id
+                    // and the old package does become missing.
+                    if (skipped.Contains(state.FileName))
+                        continue;
+
                     state.Status = PackageStatus.Missing;
                     state.ClaimedBy = null;
                     state.ClaimedByName = null;
@@ -1133,10 +1254,13 @@ public sealed class TaskStore
     }
 
     /// <summary>Another active collect package with the same request_id is not allowed.</summary>
-    private bool HasActiveCollectLocked(string requestId, string exceptId)
+    private bool HasActiveCollectLocked(string requestId, string exceptId) =>
+        FindActiveCollectLocked(requestId, exceptId) is not null;
+
+    private PackageState? FindActiveCollectLocked(string requestId, string? exceptId)
     {
-        return _states.All().Any(s =>
-            !string.Equals(s.Id, exceptId, StringComparison.Ordinal) &&
+        return _states.All().FirstOrDefault(s =>
+            (exceptId is null || !string.Equals(s.Id, exceptId, StringComparison.Ordinal)) &&
             string.Equals(s.Kind, TaskKind.Collect, StringComparison.Ordinal) &&
             string.Equals(s.RequestId, requestId, StringComparison.OrdinalIgnoreCase) &&
             s.Status is PackageStatus.Pending or PackageStatus.Claimed);

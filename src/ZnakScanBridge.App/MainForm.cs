@@ -68,6 +68,15 @@ internal sealed class MainForm : DpiForm
     private readonly Button _relayReissue;
     private readonly CheckBox _errorReports;
     private readonly Label _dataDirLabel;
+    private readonly TabPage _settingsPage;
+    private readonly GroupBox _scanKeyGroup;
+    private readonly Label _scanAddress;
+    private readonly TextBox _scanKey;
+    private readonly Button _scanKeyToggle;
+    private readonly Button _scanKeyCopy;
+    private readonly Label _scanKeyCopied;
+    private readonly Label _scanKeyState;
+    private readonly System.Windows.Forms.Timer _scanKeyHintTimer;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly ToolTip _toolTip = new();
 
@@ -81,6 +90,8 @@ internal sealed class MainForm : DpiForm
     private bool _allowClose;
     private bool _networkBusy;
     private bool _relayBusy;
+    // X-Scan-Key is hidden by default; toggled only from the Settings page.
+    private bool _scanKeyVisible;
     // True while the delete-after-processing confirmation is open: the 2 s timer
     // must not overwrite the checkbox (and its dependent controls) from config.
     private bool _deleteAfterProcessPrompting;
@@ -1108,6 +1119,114 @@ internal sealed class MainForm : DpiForm
         });
         errorsGroup.Controls.Add(errorsLayout);
 
+        // «1С: очередь сканов»: address and X-Scan-Key for the 1С processing.
+        // The key is read-only, hidden by default and never written to the journal.
+        var scanGroup = new GroupBox
+        {
+            Text = "  1С: очередь сканов  ",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var scanLayout = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        _scanAddress = new Label
+        {
+            Text = "Адрес для 1С: " + ScanKeyUi.Address(_app.Config.Current.Port),
+            AutoSize = true,
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        scanLayout.Controls.Add(_scanAddress);
+
+        var scanKeyRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        scanKeyRow.Controls.Add(new Label
+        {
+            Text = "Ключ X-Scan-Key:",
+            AutoSize = true,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Margin = new Padding(0, 6, 8, 0),
+        });
+        _scanKey = new TextBox
+        {
+            ReadOnly = true,
+            UseSystemPasswordChar = true,
+            Width = 360,
+            Margin = new Padding(0, 3, 8, 0),
+        };
+        _toolTip.SetToolTip(_scanKey, "Ключ для заголовка X-Scan-Key. По умолчанию скрыт.");
+        scanKeyRow.Controls.Add(_scanKey);
+
+        _scanKeyToggle = new Button
+        {
+            Text = "Показать",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 6, 0),
+        };
+        _scanKeyToggle.Click += (_, _) => SetScanKeyVisible(!_scanKeyVisible);
+        _toolTip.SetToolTip(_scanKeyToggle,
+            "Показать ключ на экране. В журнал, отчёты и заголовок окна ключ не попадает.");
+        scanKeyRow.Controls.Add(_scanKeyToggle);
+
+        _scanKeyCopy = new Button
+        {
+            Text = "Копировать ключ",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 8, 0),
+        };
+        _scanKeyCopy.Click += OnCopyScanKey;
+        _toolTip.SetToolTip(_scanKeyCopy,
+            "Скопировать ключ в буфер обмена и вставить его в обработку 1С.");
+        scanKeyRow.Controls.Add(_scanKeyCopy);
+
+        _scanKeyCopied = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.FromArgb(22, 101, 52),
+            Margin = new Padding(0, 6, 0, 0),
+            Visible = false,
+        };
+        scanKeyRow.Controls.Add(_scanKeyCopied);
+        scanLayout.Controls.Add(scanKeyRow);
+
+        _scanKeyState = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 2, 0, 2),
+            Visible = false,
+        };
+        scanLayout.Controls.Add(_scanKeyState);
+
+        scanLayout.Controls.Add(new Label
+        {
+            Text = "Вставьте адрес и ключ в обработку 1С «Сканы из Bridge» " +
+                   "(внешняя обработка .epf). Ключ не показывается в журнале.",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 4, 0, 0),
+        });
+        scanGroup.Controls.Add(scanLayout);
+        _scanKeyGroup = scanGroup;
+
         var dataGroup = new GroupBox
         {
             Text = "  Папка данных  ",
@@ -1183,18 +1302,20 @@ internal sealed class MainForm : DpiForm
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 6,
             Margin = new Padding(0),
         };
         settingsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 5; i++)
+        for (var i = 0; i < 6; i++)
             settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         settingsLayout.Controls.Add(folderGroup, 0, 0);
         settingsLayout.Controls.Add(settingsGroup, 0, 1);
         settingsLayout.Controls.Add(notificationsGroup, 0, 2);
-        settingsLayout.Controls.Add(dataGroup, 0, 3);
-        settingsLayout.Controls.Add(errorsGroup, 0, 4);
+        settingsLayout.Controls.Add(scanGroup, 0, 3);
+        settingsLayout.Controls.Add(dataGroup, 0, 4);
+        settingsLayout.Controls.Add(errorsGroup, 0, 5);
         settingsPage.Controls.Add(settingsLayout);
+        _settingsPage = settingsPage;
 
         // Queue tab
         var queueLayout = new TableLayoutPanel
@@ -1336,6 +1457,14 @@ internal sealed class MainForm : DpiForm
         root.Controls.Add(footer, 0, 4);
 
         Controls.Add(root);
+
+        // Hides «Скопировано» shortly after the key is placed on the clipboard.
+        _scanKeyHintTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+        _scanKeyHintTimer.Tick += (_, _) =>
+        {
+            _scanKeyHintTimer.Stop();
+            _scanKeyCopied.Visible = false;
+        };
 
         LoadAddresses();
         ApplyConfig(_app.Config.Current);
@@ -1509,6 +1638,15 @@ internal sealed class MainForm : DpiForm
         }
     }
 
+    /// <summary>Трей → «Ключ для 1С…»: открыть «Настройки» на блоке ключа.</summary>
+    public void ShowScanKeySection()
+    {
+        if (_mainTabs.TabPages.Contains(_settingsPage))
+            _mainTabs.SelectedTab = _settingsPage;
+        _settingsPage.ScrollControlIntoView(_scanKeyGroup);
+        _scanKey.Focus();
+    }
+
     public void ShowQrWindow()
     {
         if (_qrWindow is { IsDisposed: false })
@@ -1674,6 +1812,7 @@ internal sealed class MainForm : DpiForm
             var sendToReady = SendToIntegration.PointsTo(Environment.ProcessPath ?? Application.ExecutablePath);
             if (_sendTo.Checked != sendToReady) _sendTo.Checked = sendToReady;
             SyncNotificationBoxes(cfg.Notifications ?? new NotificationSettings());
+            SyncScanKey(cfg);
         }
         finally
         {
@@ -1683,6 +1822,69 @@ internal sealed class MainForm : DpiForm
         UpdateQr();
         RefreshRelayUi();
         RefreshDevices(cfg);
+    }
+
+    /// <summary>
+    /// Settings → «1С: очередь сканов»: the loopback address follows the port and
+    /// the key follows the config. Nothing here is written to the journal.
+    /// </summary>
+    private void SyncScanKey(AppConfig cfg)
+    {
+        var address = "Адрес для 1С: " + ScanKeyUi.Address(cfg.Port);
+        if (_scanAddress.Text != address)
+            _scanAddress.Text = address;
+
+        var key = cfg.ScanApiKey;
+        if (!string.Equals(_scanKey.Text, key, StringComparison.Ordinal))
+            _scanKey.Text = key;
+
+        var hasKey = !string.IsNullOrWhiteSpace(key);
+        _scanKeyToggle.Enabled = hasKey;
+        _scanKeyCopy.Enabled = hasKey;
+        _scanKeyState.Visible = !hasKey;
+        if (!hasKey)
+        {
+            _scanKeyState.Text = ScanKeyUi.Masked(key);
+            SetScanKeyVisible(false);
+        }
+    }
+
+    /// <summary>«Показать»/«Скрыть»: the key stays masked until the user asks.</summary>
+    private void SetScanKeyVisible(bool visible)
+    {
+        _scanKeyVisible = visible;
+        _scanKey.UseSystemPasswordChar = !visible;
+        _scanKeyToggle.Text = visible ? "Скрыть" : "Показать";
+    }
+
+    private void OnCopyScanKey(object? sender, EventArgs e)
+    {
+        var key = _app.Config.Current.ScanApiKey;
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            ShowScanKeyCopyHint(ScanKeyUi.Masked(key));
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(key);
+            ShowScanKeyCopyHint("Скопировано");
+        }
+        catch (Exception ex)
+        {
+            // The key itself never reaches the journal, only the clipboard error.
+            _app.Log.Warn("1С: не удалось скопировать ключ в буфер обмена: " + ex.Message);
+            ShowScanKeyCopyHint("Не удалось скопировать");
+        }
+    }
+
+    private void ShowScanKeyCopyHint(string text)
+    {
+        _scanKeyCopied.Text = text;
+        _scanKeyCopied.Visible = true;
+        _scanKeyHintTimer.Stop();
+        _scanKeyHintTimer.Start();
     }
 
     private void SyncNotificationBoxes(NotificationSettings settings)

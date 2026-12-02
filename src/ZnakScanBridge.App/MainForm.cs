@@ -1159,9 +1159,11 @@ internal sealed class MainForm : DpiForm
             var makePortable = new Button { Text = "Сделать переносимым…", AutoSize = true };
             makePortable.Click += OnMakePortable;
             _toolTip.SetToolTip(makePortable,
-                "Скопирует настройки, состояние и журналы в выбранную папку и перезапустит Bridge " +
-                "с --data-dir. Секреты привязаны к учётной записи Windows (DPAPI) и на другом компьютере " +
-                "потребуют повторного сопряжения.");
+                "Скопирует настройки, состояние и журналы в выбранную папку, перенесёт (или скопирует) " +
+                "файлы из In/Out/Processed в <папка>\\In, <папка>\\Out и <папка>\\Processed, " +
+                "перенастроит config.json на новые папки и перезапустит Bridge с --data-dir. " +
+                "Файлы в папке базы 1С только копируются, оригиналы остаются. Секреты привязаны " +
+                "к учётной записи Windows (DPAPI) и на другом компьютере потребуют повторного сопряжения.");
             dataButtons.Controls.Add(makePortable);
         }
         dataLayout.Controls.Add(new Label
@@ -1773,33 +1775,64 @@ internal sealed class MainForm : DpiForm
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "Куда перенести данные Bridge: config.json, state.json, relay-state.json, logs",
+            Description = "Куда перенести папку данных Bridge: config.json, state.json, relay-state.json, " +
+                          "error-queue.json, logs и папки In/Out/Processed",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = true,
         };
         if (dialog.ShowDialog(this) != DialogResult.OK)
             return;
 
-        var target = dialog.SelectedPath;
-        var answer = MessageBox.Show(this,
-            "Скопировать данные в выбранную папку и перезапустить Bridge в переносимом режиме?\n\n" +
-            "Секреты (токены, ключи relay) зашифрованы для текущей учётной записи Windows: " +
-            "на другом компьютере их нужно будет ввести заново (сопряжение телефона и интернет-режим).",
-            "Сделать переносимым?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2);
-        if (answer != DialogResult.Yes)
-            return;
-
-        var copied = DataDirectory.CopyTo(_app.DataLocation.DataDir, target, out var error);
-        if (error is not null)
+        PortableMigrationPlan plan;
+        try
         {
-            MessageBox.Show(this, "Не удалось скопировать данные:\n\n" + error,
+            plan = PortableMigration.Plan(dialog.SelectedPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            MessageBox.Show(this, "Некорректная папка:\n\n" + ex.Message,
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
-        _app.Log.Info($"Данные перенесены в {target} (файлов: {copied.Count}); перезапуск с --data-dir.");
-        _app.RequestRestart("--data-dir", target);
+        var current = _app.Config.Current;
+        var fromOneC = PortableMigration.LooksLikeOneCBase(current.InDir) ||
+                       PortableMigration.LooksLikeOneCBase(current.OutDir) ||
+                       PortableMigration.LooksLikeOneCBase(current.ProcessedDir);
+
+        var answer = MessageBox.Show(this,
+            $"Папка данных: {plan.TargetDir}\n" +
+            $"In:        {plan.InDir}\n" +
+            $"Out:       {plan.OutDir}\n" +
+            $"Processed: {plan.ProcessedDir}\n\n" +
+            (fromOneC
+                ? "Файлы из папки 1С будут скопированы, оригиналы останутся на месте.\n\n"
+                : "") +
+            "«Да» — перенести файлы заданий/результатов/архива в новые папки.\n" +
+            "«Нет» — только перенастроить папки, файлы не трогать.\n\n" +
+            "Секреты (токены, ключи relay) зашифрованы для текущей учётной записи Windows: " +
+            "на другом компьютере их нужно будет ввести заново (сопряжение телефона и интернет-режим).",
+            "Сделать переносимым?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+
+        var result = PortableMigration.Apply(
+            _app.DataLocation.DataDir, plan.TargetDir, current,
+            moveFiles: answer == DialogResult.Yes, out var error);
+
+        foreach (var warning in result.Warnings)
+            _app.Log.Warn("Portable: " + warning);
+
+        if (error is not null)
+        {
+            MessageBox.Show(this, "Не удалось перенести данные:\n\n" + error,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _app.Log.Info($"Portable: In/Out/Processed → {result.Plan.InDir}; {result.Plan.OutDir}; " +
+                      $"{result.Plan.ProcessedDir}; скопировано {result.Copied}, перенесено {result.Moved}, " +
+                      $"предупреждений {result.Warnings.Count}; перезапуск с --data-dir.");
+        _app.RequestRestart("--data-dir", plan.TargetDir);
     }
 
     private void OnNotificationChanged(object? sender, EventArgs e)

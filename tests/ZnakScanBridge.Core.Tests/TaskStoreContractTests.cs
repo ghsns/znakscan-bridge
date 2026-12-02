@@ -7,7 +7,7 @@ public sealed class TaskStoreContractTests
 {
     private sealed class Fixture : IDisposable
     {
-        public Fixture(bool publishResultAlias = true, Action<string>? afterHash = null)
+        public Fixture(Action<string>? afterHash = null)
         {
             Clock.UtcNow = DateTimeOffset.UtcNow;
             In = Temp.Combine("In");
@@ -23,7 +23,6 @@ public sealed class TaskStoreContractTests
                 new TaskStoreOptions
                 {
                     StableAge = TimeSpan.Zero,
-                    PublishResultAlias = publishResultAlias,
                     AfterHashForTests = afterHash,
                 },
                 Clock);
@@ -101,7 +100,7 @@ public sealed class TaskStoreContractTests
     }
 
     [Fact]
-    public void Ack_PublishesResultCsv_AndKeepsTimestampedResult()
+    public void Ack_LeavesOnlyTimestampedResult_NoResultCsv()
     {
         using var f = new Fixture();
         f.WriteTask("task_DOC-42_20261201-120000.csv", DocTask);
@@ -109,44 +108,39 @@ public sealed class TaskStoreContractTests
         var upload = Encoding.UTF8.GetBytes("# task;task.csv\ncode;name\n0104;Демо\n");
         var saved = f.Store.SaveResult(id, null, upload, "result.csv", "text/csv", "phone").Saved!;
 
-        var ack = f.Store.Ack(id);
-
-        Assert.Equal(AckStatus.Ok, ack.Status);
-        var alias = Path.Combine(f.Out, "result.csv");
-        Assert.True(File.Exists(alias));
-        Assert.True(File.Exists(saved.FullPath));
-        Assert.Equal(File.ReadAllBytes(saved.FullPath), File.ReadAllBytes(alias));
-        Assert.Contains("# doc;DOC-42", File.ReadAllLines(alias));
-        Assert.True(File.Exists(Path.Combine(f.Processed, "task_DOC-42_20261201-120000.csv")));
-    }
-
-    [Fact]
-    public void Ack_WithoutCompatibilityMode_DoesNotPublishResultCsv()
-    {
-        using var f = new Fixture(publishResultAlias: false);
-        f.WriteTask("task_DOC-42_20261201-120000.csv", DocTask);
-        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
-        f.Store.SaveResult(id, null, Encoding.UTF8.GetBytes("code;name\n0104;Демо\n"), "result.csv", "text/csv", "phone");
-
         Assert.Equal(AckStatus.Ok, f.Store.Ack(id).Status);
 
+        Assert.True(File.Exists(saved.FullPath));
+        Assert.False(File.Exists(Path.Combine(f.Out, "result.csv")));
+
+        var only = Assert.Single(Directory.GetFiles(f.Out));
+        Assert.Equal(saved.FullPath, only);
+        Assert.StartsWith("result_", Path.GetFileName(only), StringComparison.Ordinal);
+
+        // A repeated ack (phone retried) must not create the alias either.
+        Assert.Equal(AckStatus.AlreadyDone, f.Store.Ack(id).Status);
+        Assert.Single(Directory.GetFiles(f.Out));
         Assert.False(File.Exists(Path.Combine(f.Out, "result.csv")));
     }
 
     [Fact]
-    public void SecondAck_RepublishesResultCsvIfItDisappeared()
+    public void OldResultCsvFromPreviousVersion_IsNeverOverwrittenOrRecreated()
     {
         using var f = new Fixture();
+        var legacy = Path.Combine(f.Out, "result.csv");
+        File.WriteAllText(legacy, "old-from-1.3.14");
+        var stamp = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(legacy, stamp);
+
         f.WriteTask("task_DOC-42_20261201-120000.csv", DocTask);
         var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
         f.Store.SaveResult(id, null, Encoding.UTF8.GetBytes("code;name\n0104;Демо\n"), "result.csv", "text/csv", "phone");
         Assert.Equal(AckStatus.Ok, f.Store.Ack(id).Status);
 
-        File.Delete(Path.Combine(f.Out, "result.csv"));
-        var again = f.Store.Ack(id);
-
-        Assert.Equal(AckStatus.AlreadyDone, again.Status);
-        Assert.True(File.Exists(Path.Combine(f.Out, "result.csv")));
+        // The old file stays exactly as it is: not deleted, not rewritten.
+        Assert.Equal("old-from-1.3.14", File.ReadAllText(legacy));
+        Assert.Equal(stamp, File.GetLastWriteTimeUtc(legacy));
+        Assert.Equal(2, Directory.GetFiles(f.Out).Length);
     }
 
     [Fact]

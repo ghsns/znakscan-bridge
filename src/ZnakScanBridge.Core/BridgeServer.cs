@@ -849,18 +849,44 @@ public sealed class BridgeServer : IDisposable
     }
 
     /// <summary>
-    /// Relay is usable when there is a valid HTTP(S) address and the shared
-    /// <c>X-Bridge-Key</c>. No secret is returned — only the flag.
+    /// Relay is usable when there is a valid HTTP(S) address and any relay
+    /// credentials: the legacy shared <c>X-Bridge-Key</c> (v1), the per-device
+    /// secret (v2) or at least one stored v2 session with its keys. Sessions and
+    /// the device secret are protected by DPAPI at rest; no secret is returned —
+    /// only the flag.
     /// </summary>
     internal static bool IsRelayConfigured(AppConfig cfg)
     {
-        if (string.IsNullOrWhiteSpace(cfg.RelayBridgeKey))
+        if (!IsValidRelayUrl(cfg.RelayUrl))
             return false;
 
-        return Uri.TryCreate((cfg.RelayUrl ?? "").Trim(), UriKind.Absolute, out var uri) &&
-               (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp) &&
-               !string.IsNullOrWhiteSpace(uri.Host);
+        if (!string.IsNullOrWhiteSpace(cfg.RelayBridgeKey))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(cfg.RelayDeviceSecret))
+            return true;
+
+        var sessions = cfg.RelaySessions;
+        if (sessions is null)
+            return false;
+
+        foreach (var session in sessions)
+        {
+            if (session is null)
+                continue;
+            if (!string.IsNullOrWhiteSpace(session.Token) ||
+                !string.IsNullOrWhiteSpace(session.PublicKey) ||
+                !string.IsNullOrWhiteSpace(session.PrivateKey))
+                return true;
+        }
+
+        return false;
     }
+
+    private static bool IsValidRelayUrl(string? value) =>
+        Uri.TryCreate((value ?? "").Trim(), UriKind.Absolute, out var uri) &&
+        (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp) &&
+        !string.IsNullOrWhiteSpace(uri.Host);
 
     /// <summary>
     /// Creates a collect task over HTTP for a remote phone: writes exactly the same

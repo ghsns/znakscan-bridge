@@ -77,7 +77,6 @@ internal sealed class AppBootstrap : IDisposable
             new TaskStoreOptions
             {
                 StableAge = TimeSpan.FromMilliseconds(800),
-                PublishResultAlias = cfg.CopyResultCsvFor1C,
             },
             log: Log);
         Transfers = new TransferActivity();
@@ -327,8 +326,6 @@ internal sealed class AppBootstrap : IDisposable
             CleanupOut();
         }
 
-        Tasks.PublishResultAlias = cfg.CopyResultCsvFor1C;
-
         var acl = AclSignature(cfg);
         if (!string.Equals(_lastAcl, acl, StringComparison.Ordinal))
         {
@@ -386,7 +383,7 @@ internal sealed class AppBootstrap : IDisposable
 
     /// <summary>
     /// Out holds real marking codes; it is pruned by age so they do not pile up.
-    /// result.csv/report.txt younger than a day are kept for 1С.
+    /// report.txt younger than a day is kept for 1С; results are not special-cased.
     /// </summary>
     private void CleanupOut()
     {

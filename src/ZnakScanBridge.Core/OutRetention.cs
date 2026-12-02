@@ -7,9 +7,6 @@ namespace ZnakScanBridge.Core;
 /// </summary>
 public static class OutRetention
 {
-    /// <summary>Alias used by 1С compatibility mode; protected while fresh.</summary>
-    public const string ResultAliasName = "result.csv";
-
     /// <summary>1С report with codes; protected while fresh.</summary>
     public const string ReportName = "report.txt";
 
@@ -18,10 +15,11 @@ public static class OutRetention
 
     /// <summary>
     /// Deletes files older than <paramref name="retentionDays"/>. 0 or less means
-    /// «never clean». <c>result.csv</c> and <c>report.txt</c> younger than a day are
-    /// kept even when the retention window allows deletion, because 1С may still be
-    /// reading them. Leftover temp files (<c>.tmp*</c>, <c>*.part</c>) older than a
-    /// day are always removed.
+    /// «never clean». <c>report.txt</c> younger than a day is kept even when the
+    /// retention window allows deletion, because 1С may still be reading it.
+    /// Leftover temp files (<c>.tmp*</c>, <c>*.part</c>) older than a day are
+    /// always removed. An old <c>result.csv</c> from Bridge ≤ 1.3.14 is an
+    /// ordinary file here: it is never recreated and ages out like the rest.
     /// </summary>
     public static int Cleanup(string? directory, int retentionDays, DateTimeOffset now)
     {
@@ -58,8 +56,7 @@ public static class OutRetention
                         continue;
 
                     if (modified >= fresh &&
-                        (string.Equals(info.Name, ResultAliasName, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(info.Name, ReportName, StringComparison.OrdinalIgnoreCase)))
+                        string.Equals(info.Name, ReportName, StringComparison.OrdinalIgnoreCase))
                         continue;
 
                     File.Delete(file);

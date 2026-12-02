@@ -591,8 +591,12 @@ public sealed class ConfigStore
         c.RelayUrl = NormalizeRelayUrl(c.RelayUrl);
         c.RelayBridgeKey = (c.RelayBridgeKey ?? "").Trim();
         c.RelayQrFastMinutes = Math.Clamp(c.RelayQrFastMinutes, 0, 60);
-        if (!RelayCrypto.TryDecodeSecret(c.RelayDeviceSecret, out _))
-            c.RelayDeviceSecret = RelayCrypto.CreateDeviceSecret();
+        // The per-device secret is created lazily by RelayService when internet
+        // mode actually starts (it only feeds the relay pseudonym). Keeping it
+        // empty until then lets /scan/info tell a configured Bridge from a fresh one.
+        if (!string.IsNullOrWhiteSpace(c.RelayDeviceSecret) &&
+            !RelayCrypto.TryDecodeSecret(c.RelayDeviceSecret, out _))
+            c.RelayDeviceSecret = "";
 
         c.RelaySessions ??= new List<RelaySession>();
 

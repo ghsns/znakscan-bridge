@@ -34,7 +34,6 @@ public sealed class TaskStore
     private readonly HashSet<string> _unstableLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _rejectedLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _quarantineFailed = new(StringComparer.OrdinalIgnoreCase);
-    private bool _publishResultAlias;
 
     public TaskStore(
         string inDir,
@@ -51,7 +50,6 @@ public sealed class TaskStore
         _options = options ?? new TaskStoreOptions();
         _time = time ?? TimeProvider.System;
         _log = log;
-        _publishResultAlias = _options.PublishResultAlias;
         _states = new PackageStateStore(statePath);
         if (_states.LoadWarning is { } warning)
             _log?.Warn(warning);
@@ -78,18 +76,6 @@ public sealed class TaskStore
     public string ProcessedDir { get { lock (_gate) return _processedDir; } }
     public bool DeleteAfterProcess { get { lock (_gate) return _deleteAfterProcess; } }
     public TimeSpan ClaimTtl => _options.ClaimTtl;
-
-    /// <summary>
-    /// 1С compatibility: after ack the last result is copied to
-    /// <c>Out\result.csv</c>. Changeable at runtime (config window).
-    /// </summary>
-    public bool PublishResultAlias
-    {
-        get { lock (_gate) return _publishResultAlias; }
-        set { lock (_gate) _publishResultAlias = value; }
-    }
-
-    public string ResultAliasName => _options.ResultAliasName;
 
     public void Configure(string inDir, string outDir, string processedDir, bool deleteAfterProcess)
     {
@@ -626,8 +612,6 @@ public sealed class TaskStore
             else if (state.Status == PackageStatus.Done)
             {
                 outcome = new AckOutcome(AckStatus.AlreadyDone, ToView(state), state.ProcessedPath, state.DeletedAfterProcess);
-                if (_publishResultAlias)
-                    PublishResultAliasLocked(state);
             }
             else
             {
@@ -665,9 +649,6 @@ public sealed class TaskStore
                     _hashCache.Remove(source ?? "");
                     outcome = new AckOutcome(AckStatus.Ok, ToView(state), processedPath, deleted);
                     _log?.Info($"Задание {state.FileName} обработано ({(deleted ? "удалено" : "перемещено в Processed")}).");
-
-                    if (_publishResultAlias)
-                        PublishResultAliasLocked(state);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -1354,44 +1335,6 @@ public sealed class TaskStore
         string.IsNullOrWhiteSpace(s.Kind) ? TaskKind.Task : s.Kind,
         s.RequestId,
         s.Title);
-
-    /// <summary>
-    /// 1С compatibility: publishes the last result under the fixed name
-    /// <c>Out\result.csv</c> (write to a temp file, then rename). The timestamped
-    /// file stays in Out as history.
-    /// </summary>
-    private void PublishResultAliasLocked(PackageState state)
-    {
-        string? temp = null;
-        try
-        {
-            if (string.IsNullOrWhiteSpace(state.ResultPath) || !File.Exists(state.ResultPath))
-                return;
-
-            var alias = Path.GetFileName(_options.ResultAliasName);
-            if (alias.Length == 0)
-                alias = OutRetention.ResultAliasName;
-
-            Directory.CreateDirectory(_outDir);
-            var destination = Path.Combine(_outDir, alias);
-            temp = Path.Combine(_outDir, ".tmp-" + Guid.NewGuid().ToString("N") + Path.GetExtension(alias));
-            File.Copy(state.ResultPath, temp, overwrite: true);
-            File.Move(temp, destination, overwrite: true);
-            temp = null;
-            _log?.Info($"Результат для 1С: {Path.GetFileName(state.ResultPath)} → Out\\{alias}.");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            _log?.Warn($"Не удалось опубликовать {_options.ResultAliasName} для 1С: {ex.Message}");
-        }
-        finally
-        {
-            if (temp is not null)
-            {
-                try { if (File.Exists(temp)) File.Delete(temp); } catch { /* ignore */ }
-            }
-        }
-    }
 
     private static bool SameDevice(string? claimedBy, string device) =>
         !string.IsNullOrWhiteSpace(claimedBy) &&

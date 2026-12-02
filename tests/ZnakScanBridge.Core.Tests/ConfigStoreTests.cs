@@ -13,8 +13,8 @@ public sealed class ConfigStoreTests
 
         Assert.True(store.CreatedNew);
         Assert.True(TokenGenerator.IsWellFormed(cfg.Token));
-        Assert.True(RelayCrypto.TryDecodeSecret(cfg.RelayDeviceSecret, out _));
-        Assert.Matches("^hmac:[0-9a-f]{64}$", RelayCrypto.DeviceId(cfg.RelayDeviceSecret));
+        // Created lazily by RelayService when internet mode starts, not on every load.
+        Assert.Equal("", cfg.RelayDeviceSecret);
         Assert.Equal(8737, cfg.Port);
         Assert.True(Directory.Exists(cfg.InDir));
         Assert.True(Directory.Exists(cfg.OutDir));

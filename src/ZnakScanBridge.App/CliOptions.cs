@@ -15,6 +15,8 @@ internal sealed class CliOptions
     public int? RunSeconds { get; private set; }
     public bool ShowHelp { get; private set; }
     public bool Health { get; private set; }
+    /// <summary>Force the data folder next to the exe.</summary>
+    public bool Portable { get; private set; }
     /// <summary>Data folder (config/state/logs); config path is derived from it.</summary>
     public string? DataDir { get; private set; }
     public string? Error { get; private set; }
@@ -58,6 +60,9 @@ internal sealed class CliOptions
                     break;
                 case "--health":
                     result.Health = true;
+                    break;
+                case "--portable":
+                    result.Portable = true;
                     break;
                 case "--in":
                     result.InDir = NextValue();
@@ -134,6 +139,7 @@ internal sealed class CliOptions
           --config <путь>        путь к config.json (по умолчанию %APPDATA%\ZnakScanBridge\config.json)
           --data-dir <папка>     папка данных: config.json, state.json, relay-state.json, logs
           --health               проверить, что exe запускается, и выйти (код 0)
+          --portable             хранить данные рядом с exe (даже если есть AppData-конфиг)
           --in <папка>           папка входящих заданий
           --out <папка>          папка результатов
           --processed <папка>    папка обработанных заданий

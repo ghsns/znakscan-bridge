@@ -60,16 +60,65 @@ public sealed class DataDirectoryTests
     }
 
     [Fact]
-    public void Default_IsAppData()
+    public void FreshRun_WritableExeFolder_IsPortable()
+    {
+        using var temp = new TempDir();
+        var exeDir = temp.Combine("fresh-exe");
+        var location = DataDirectory.Resolve(
+            null, null, null, exeDir, temp.Combine("appdata"),
+            directoryWritable: _ => true);
+
+        Assert.Equal(DataDirectoryMode.Portable, location.Mode);
+        Assert.Equal(Path.Combine(Path.GetFullPath(exeDir), "config.json"), location.ConfigPath);
+        Assert.True(location.CreatedFresh);
+        Assert.Null(location.Warning);
+    }
+
+    [Fact]
+    public void FreshRun_ReadOnlyExeFolder_FallsBackToAppDataWithWarning()
     {
         using var temp = new TempDir();
         var appData = temp.Combine("appdata");
-
         var location = DataDirectory.Resolve(
-            null, null, null, temp.Combine("exe"), appData);
+            null, null, null, temp.Combine("program-files"), appData,
+            directoryWritable: _ => false);
 
         Assert.Equal(DataDirectoryMode.AppData, location.Mode);
         Assert.Equal(Path.Combine(Path.GetFullPath(appData), "config.json"), location.ConfigPath);
+        Assert.False(string.IsNullOrWhiteSpace(location.Warning));
+    }
+
+    [Fact]
+    public void ExistingAppDataConfig_KeepsAppData()
+    {
+        using var temp = new TempDir();
+        var exeDir = temp.Combine("exe");
+        var appData = temp.Combine("appdata");
+        Directory.CreateDirectory(appData);
+        File.WriteAllText(Path.Combine(appData, "config.json"), "{}");
+
+        var location = DataDirectory.Resolve(
+            null, null, null, exeDir, appData, directoryWritable: _ => true);
+
+        Assert.Equal(DataDirectoryMode.AppData, location.Mode);
+        Assert.False(location.CreatedFresh);
+    }
+
+    [Fact]
+    public void ForcePortable_OverridesExistingAppDataConfig()
+    {
+        using var temp = new TempDir();
+        var exeDir = temp.Combine("exe");
+        var appData = temp.Combine("appdata");
+        Directory.CreateDirectory(appData);
+        File.WriteAllText(Path.Combine(appData, "config.json"), "{}");
+
+        var location = DataDirectory.Resolve(
+            null, null, null, exeDir, appData,
+            forcePortable: true, directoryWritable: _ => true);
+
+        Assert.Equal(DataDirectoryMode.Portable, location.Mode);
+        Assert.Equal(Path.Combine(Path.GetFullPath(exeDir), "config.json"), location.ConfigPath);
     }
 
     [Fact]
@@ -92,6 +141,28 @@ public sealed class DataDirectoryTests
             DataDirectoryMode.ExplicitConfig, Path.GetDirectoryName(config)!, Path.GetFullPath(config));
         Assert.Equal(new[] { "--config", Path.GetFullPath(config) },
             DataDirectory.StartupArguments(explicitConfig));
+
+        var portable = new DataDirectoryLocation(
+            DataDirectoryMode.Portable, dataDir, Path.Combine(dataDir, "config.json"));
+        Assert.Equal(new[] { "--data-dir", Path.GetFullPath(dataDir) },
+            DataDirectory.StartupArguments(portable));
+    }
+
+    [Fact]
+    public void EnsureDataFiles_CreatesStateAndLogsOnce()
+    {
+        using var temp = new TempDir();
+        var dir = temp.Combine("fresh");
+
+        var created = DataDirectory.EnsureDataFiles(dir);
+
+        Assert.Contains("state.json", created);
+        Assert.Contains("relay-state.json", created);
+        Assert.Contains("error-queue.json", created);
+        Assert.True(Directory.Exists(Path.Combine(dir, "logs")));
+
+        var again = DataDirectory.EnsureDataFiles(dir);
+        Assert.Empty(again);
     }
 
     [Fact]

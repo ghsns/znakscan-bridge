@@ -27,9 +27,12 @@ internal sealed class AppBootstrap : IDisposable
             cli.DataDir,
             Environment.GetEnvironmentVariable(DataDirectory.EnvVariable),
             Path.GetDirectoryName(Environment.ProcessPath ?? AppContext.BaseDirectory) ?? AppContext.BaseDirectory,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge"));
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge"),
+            forcePortable: cli.Portable);
         Config = new ConfigStore(DataLocation.ConfigPath);
         Config.Load();
+        if (DataLocation.CreatedFresh)
+            DataDirectory.EnsureDataFiles(DataLocation.DataDir);
         PairingCode = new PairingCode();
         PairingTicket = new PairingTicket();
 
@@ -53,6 +56,10 @@ internal sealed class AppBootstrap : IDisposable
 
         Log = new BridgeLog(Config.LogDir);
         Log.Info($"Данные: {DataLocation.DataDir} ({DataDirectory.Describe(DataLocation.Mode)}).");
+        if (DataLocation.CreatedFresh)
+            Log.Info($"Создана папка данных рядом с программой: {DataLocation.DataDir}.");
+        if (!string.IsNullOrWhiteSpace(DataLocation.Warning))
+            Log.Warn("Данные: " + DataLocation.Warning);
         foreach (var warning in Config.Warnings)
             Log.Warn(warning);
 

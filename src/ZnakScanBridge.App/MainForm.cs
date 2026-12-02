@@ -1124,12 +1124,19 @@ internal sealed class MainForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0),
         };
+        var dataAdvice = DataFolderAdvice(_app.DataLocation);
         _dataDirLabel = new Label
         {
-            Text = $"Папка данных: {_app.DataLocation.DataDir}",
+            Text = $"Папка данных: {_app.DataLocation.DataDir}" +
+                   (string.IsNullOrWhiteSpace(_app.DataLocation.Warning)
+                       ? ""
+                       : "\n" + _app.DataLocation.Warning) +
+                   (dataAdvice is null ? "" : "\n" + dataAdvice),
             AutoSize = true,
             MaximumSize = new Size(820, 0),
-            ForeColor = Color.FromArgb(51, 65, 85),
+            ForeColor = string.IsNullOrWhiteSpace(_app.DataLocation.Warning) && dataAdvice is null
+                ? Color.FromArgb(51, 65, 85)
+                : Color.FromArgb(180, 83, 9),
             Margin = new Padding(0, 0, 0, 4),
         };
         dataLayout.Controls.Add(_dataDirLabel);
@@ -1708,6 +1715,36 @@ internal sealed class MainForm : DpiForm
         _app.Log.Info(_errorReports.Checked
             ? "Отчёты об ошибках включены."
             : "Отчёты об ошибках выключены.");
+    }
+
+    private static string? DataFolderAdvice(DataDirectoryLocation location)
+    {
+        if (location.Mode != DataDirectoryMode.Portable)
+            return null;
+
+        var dir = location.DataDir.TrimEnd(Path.DirectorySeparatorChar);
+        var user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var suspects = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Path.Combine(user, "Downloads"),
+            Path.GetTempPath(),
+        };
+
+        foreach (var suspect in suspects)
+        {
+            if (string.IsNullOrWhiteSpace(suspect))
+                continue;
+            var root = suspect.TrimEnd(Path.DirectorySeparatorChar);
+            if (dir.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(dir, root, StringComparison.OrdinalIgnoreCase))
+            {
+                return "Рекомендуется отдельная папка (например, C:\\ZnakScan\\Bridge): " +
+                       "из «Загрузок», с рабочего стола или временной папки данные легко потерять.";
+            }
+        }
+
+        return null;
     }
 
     private void OnOpenDataDir(object? sender, EventArgs e)

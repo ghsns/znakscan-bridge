@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using ZnakScanBridge.Core;
 
@@ -65,6 +66,8 @@ internal sealed class MainForm : DpiForm
     private readonly Button _relayCopyQr;
     private readonly Button _relayCheckNow;
     private readonly Button _relayReissue;
+    private readonly CheckBox _errorReports;
+    private readonly Label _dataDirLabel;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly ToolTip _toolTip = new();
 
@@ -1065,22 +1068,121 @@ internal sealed class MainForm : DpiForm
 
         notificationsGroup.Controls.Add(notifyLayout);
 
+        var errorsGroup = new GroupBox
+        {
+            Text = "  Отчёты об ошибках  ",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var errorsLayout = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        _errorReports = new CheckBox
+        {
+            Text = "Отправлять отчёты об ошибках",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        _errorReports.CheckedChanged += OnErrorReportsChanged;
+        errorsLayout.Controls.Add(_errorReports);
+        errorsLayout.Controls.Add(new Label
+        {
+            Text = "Уходит только версия, ОС, текст и стек ошибки. " +
+                   "Коды маркировки, токены, ключи, имена устройств и пути с именем пользователя вырезаются. " +
+                   "Отключение не влияет на работу программы.",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0),
+        });
+        errorsGroup.Controls.Add(errorsLayout);
+
+        var dataGroup = new GroupBox
+        {
+            Text = "  Папка данных  ",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var dataLayout = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Margin = new Padding(0),
+        };
+        _dataDirLabel = new Label
+        {
+            Text = $"Папка данных: {_app.DataLocation.DataDir}",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        dataLayout.Controls.Add(_dataDirLabel);
+        var dataButtons = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Margin = new Padding(0),
+        };
+        var openDataDir = new Button { Text = "Открыть папку", AutoSize = true };
+        openDataDir.Click += OnOpenDataDir;
+        dataButtons.Controls.Add(openDataDir);
+        if (_app.DataLocation.Mode == DataDirectoryMode.AppData)
+        {
+            var makePortable = new Button { Text = "Сделать переносимым…", AutoSize = true };
+            makePortable.Click += OnMakePortable;
+            _toolTip.SetToolTip(makePortable,
+                "Скопирует настройки, состояние и журналы в выбранную папку и перезапустит Bridge " +
+                "с --data-dir. Секреты привязаны к учётной записи Windows (DPAPI) и на другом компьютере " +
+                "потребуют повторного сопряжения.");
+            dataButtons.Controls.Add(makePortable);
+        }
+        dataLayout.Controls.Add(new Label
+        {
+            Text = "В этой папке лежат config.json, state.json, relay-state.json, error-queue.json и logs. " +
+                   "Для 1С путь к config.json фиксирован. Portable-режим: положите config.json рядом с exe.",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 4, 0, 0),
+        });
+        dataLayout.Controls.Add(dataButtons);
+        dataGroup.Controls.Add(dataLayout);
+
         var settingsLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 3,
+            RowCount = 5,
             Margin = new Padding(0),
         };
         settingsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (var i = 0; i < 5; i++)
+            settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         settingsLayout.Controls.Add(folderGroup, 0, 0);
         settingsLayout.Controls.Add(settingsGroup, 0, 1);
         settingsLayout.Controls.Add(notificationsGroup, 0, 2);
+        settingsLayout.Controls.Add(dataGroup, 0, 3);
+        settingsLayout.Controls.Add(errorsGroup, 0, 4);
         settingsPage.Controls.Add(settingsLayout);
 
         // Queue tab
@@ -1556,6 +1658,7 @@ internal sealed class MainForm : DpiForm
                     (int)_retentionDays.Minimum, (int)_retentionDays.Maximum);
             if (_relayEnabled.Checked != cfg.RelayEnabled) _relayEnabled.Checked = cfg.RelayEnabled;
             if (_lanDiscovery.Checked != cfg.LanDiscoveryEnabled) _lanDiscovery.Checked = cfg.LanDiscoveryEnabled;
+            if (_errorReports.Checked != cfg.ErrorReportEnabled) _errorReports.Checked = cfg.ErrorReportEnabled;
             var sendToReady = SendToIntegration.PointsTo(Environment.ProcessPath ?? Application.ExecutablePath);
             if (_sendTo.Checked != sendToReady) _sendTo.Checked = sendToReady;
             SyncNotificationBoxes(cfg.Notifications ?? new NotificationSettings());
@@ -1594,6 +1697,68 @@ internal sealed class MainForm : DpiForm
         {
             box.Enabled = enabled;
         }
+    }
+
+    private void OnErrorReportsChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+
+        _app.Config.Update(c => c.ErrorReportEnabled = _errorReports.Checked);
+        _app.Log.Info(_errorReports.Checked
+            ? "Отчёты об ошибках включены."
+            : "Отчёты об ошибках выключены.");
+    }
+
+    private void OnOpenDataDir(object? sender, EventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(_app.DataLocation.DataDir);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _app.DataLocation.DataDir,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Не удалось открыть папку данных:\n\n" + ex.Message,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void OnMakePortable(object? sender, EventArgs e)
+    {
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "Куда перенести данные Bridge: config.json, state.json, relay-state.json, logs",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        var target = dialog.SelectedPath;
+        var answer = MessageBox.Show(this,
+            "Скопировать данные в выбранную папку и перезапустить Bridge в переносимом режиме?\n\n" +
+            "Секреты (токены, ключи relay) зашифрованы для текущей учётной записи Windows: " +
+            "на другом компьютере их нужно будет ввести заново (сопряжение телефона и интернет-режим).",
+            "Сделать переносимым?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        var copied = DataDirectory.CopyTo(_app.DataLocation.DataDir, target, out var error);
+        if (error is not null)
+        {
+            MessageBox.Show(this, "Не удалось скопировать данные:\n\n" + error,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _app.Log.Info($"Данные перенесены в {target} (файлов: {copied.Count}); перезапуск с --data-dir.");
+        _app.RequestRestart("--data-dir", target);
     }
 
     private void OnNotificationChanged(object? sender, EventArgs e)
@@ -2682,7 +2847,7 @@ internal sealed class MainForm : DpiForm
 
         try
         {
-            Autostart.SetEnabled(_autostart.Checked);
+            Autostart.SetEnabled(_autostart.Checked, DataDirectory.StartupArguments(_app.DataLocation));
             _app.Config.Update(c => c.Autostart = _autostart.Checked);
         }
         catch (Exception ex)

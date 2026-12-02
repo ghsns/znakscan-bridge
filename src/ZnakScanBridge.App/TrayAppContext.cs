@@ -28,6 +28,9 @@ internal sealed class TrayAppContext : ApplicationContext
     /// <summary>Set when the exe was replaced on exit; Program starts the new build afterwards.</summary>
     public bool RestartRequested { get; private set; }
 
+    /// <summary>Command line for the restarted instance (null = keep the current one).</summary>
+    public string[]? RestartArguments { get; private set; }
+
     public TrayAppContext(AppBootstrap app, CliOptions cli, EventWaitHandle showEvent)
     {
         _app = app;
@@ -54,6 +57,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _app.Server.StateChanged += OnServerStateChanged;
         _app.Relay.StatusChanged += OnRelayStatusChanged;
         _app.UpdateStateChanged += OnUpdateStateChanged;
+        _app.RestartRequested += OnRestartRequested;
 
         try
         {
@@ -476,7 +480,7 @@ internal sealed class TrayAppContext : ApplicationContext
         var enabled = !_app.Config.Current.Autostart;
         try
         {
-            Autostart.SetEnabled(enabled);
+            Autostart.SetEnabled(enabled, DataDirectory.StartupArguments(_app.DataLocation));
             _app.Config.Update(c => c.Autostart = enabled);
         }
         catch (Exception ex)
@@ -626,6 +630,20 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void ExitApp() => ExitApp(confirmUnfinished: true);
 
+    /// <summary>Portable switch / explicit restart: keep the new arguments and exit.</summary>
+    private void OnRestartRequested()
+    {
+        RestartArguments = _app.PendingRestartArguments;
+        RestartRequested = true;
+        ExitApp(confirmUnfinished: true);
+        if (!_exiting)
+        {
+            // The user cancelled the exit dialog: do not restart later.
+            RestartRequested = false;
+            RestartArguments = null;
+        }
+    }
+
     private void ExitApp(bool confirmUnfinished)
     {
         if (_exiting)
@@ -690,6 +708,9 @@ internal sealed class TrayAppContext : ApplicationContext
             case UpdateApplyStatus.Failed:
                 try
                 {
+                    _app.Errors.ReportMessage(
+                        $"Не удалось установить обновление {result.Version}: {result.Message}",
+                        null, "update", "apply-on-exit");
                     MessageBox.Show(
                         $"Не удалось установить обновление {result.Version}:\n\n{result.Message}\n\n" +
                         "Обновление останется до следующего раза: закройте программу и запустите снова.",
@@ -712,6 +733,7 @@ internal sealed class TrayAppContext : ApplicationContext
             _app.Server.StateChanged -= OnServerStateChanged;
             _app.Relay.StatusChanged -= OnRelayStatusChanged;
             _app.UpdateStateChanged -= OnUpdateStateChanged;
+            _app.RestartRequested -= OnRestartRequested;
             _tray.Dispose();
             _invoker.Dispose();
             _stopEvent.Dispose();

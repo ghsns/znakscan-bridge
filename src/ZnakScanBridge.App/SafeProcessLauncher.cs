@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace ZnakScanBridge.App;
 
@@ -12,10 +14,17 @@ namespace ZnakScanBridge.App;
 internal static class SafeProcessLauncher
 {
     private const int SW_SHOWNORMAL = 1;
+    private const int SW_HIDE = 0;
+
+    /// <summary>Prefix of the temporary batch files used by <see cref="TryStartAfterExit"/>.</summary>
+    internal const string RestartScriptPrefix = "znakscan-restart-";
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr ShellExecuteW(
         IntPtr hwnd, string? lpOperation, string lpFile, string? lpParameters, string? lpDirectory, int nShowCmd);
+
+    [DllImport("kernel32.dll")]
+    private static extern int GetOEMCP();
 
     /// <summary>
     /// Waits for a stable, readable PE file: size and mtime unchanged, "MZ" header,
@@ -176,5 +185,180 @@ internal static class SafeProcessLauncher
             error = $"{ex.GetType().Name}: {ex.Message}";
             return false;
         }
+    }
+
+    /// <summary>
+    /// Starts <paramref name="exePath"/> only after process <paramref name="waitPid"/>
+    /// has exited. The current process is usually that PID: starting the new exe from a
+    /// still-shutting-down instance races with its config/log/mutex handles (the update
+    /// leaves "*.exe.old" behind and the new process dies before writing a log).
+    ///
+    /// A small hidden .cmd helper is written to %TEMP%, started through
+    /// <c>cmd.exe /c</c> with <c>SW_HIDE</c> (no console window, no dependency on
+    /// System.Diagnostics.Process), waits up to <paramref name="timeout"/> for the PID
+    /// to disappear, then runs <c>start "" "&lt;exe&gt;" &lt;args&gt;</c> and deletes itself.
+    /// Returns false with a reason instead of throwing; the caller may then fall back
+    /// to an immediate <see cref="TryStart"/>.
+    /// </summary>
+    public static bool TryStartAfterExit(
+        string exePath, string? arguments, string? workingDirectory, int waitPid,
+        TimeSpan timeout, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            error = "путь к exe не задан";
+            return false;
+        }
+
+        if (waitPid <= 0)
+        {
+            error = "не задан PID процесса, завершения которого нужно ждать";
+            return false;
+        }
+
+        if (!File.Exists(exePath))
+        {
+            error = $"файл не найден: {Path.GetFileName(exePath)}";
+            return false;
+        }
+
+        // The installer has just moved the file into place; make sure it is complete
+        // and readable before the helper is created (antivirus may hold it briefly).
+        if (!WaitForReady(exePath, TimeSpan.FromSeconds(5), out error))
+            return false;
+
+        string? script = null;
+        try
+        {
+            // A previous helper normally deletes itself; remove leftovers if it could not.
+            CleanupStaleScripts(TimeSpan.FromHours(1));
+
+            script = Path.Combine(Path.GetTempPath(),
+                RestartScriptPrefix + waitPid.ToString(CultureInfo.InvariantCulture) + "-" +
+                Guid.NewGuid().ToString("N") + ".cmd");
+            File.WriteAllBytes(script,
+                EncodeScript(BuildRestartScript(exePath, arguments, waitPid, timeout)));
+
+            var command = Environment.GetEnvironmentVariable("ComSpec");
+            if (string.IsNullOrWhiteSpace(command) || !File.Exists(command))
+                command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+
+            // cmd /c ""path"" — the doubled quotes are required when the batch path
+            // contains spaces (cmd strips the outer pair, the inner pair stays).
+            var parameters = $"/c \"\"{script}\"\"";
+            var directory = string.IsNullOrWhiteSpace(workingDirectory)
+                ? Path.GetDirectoryName(exePath)
+                : workingDirectory;
+
+            var result = (long)ShellExecuteW(
+                IntPtr.Zero, null, command, parameters, directory, SW_HIDE);
+            if (result > 32)
+                return true;
+
+            error = $"ShellExecuteW(cmd.exe): {result}";
+            TryDelete(script);
+            script = null;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            if (script is not null)
+                TryDelete(script);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Builds the helper batch file. Pure text (no filesystem access) so it can be
+    /// unit-tested: waits for the PID, launches the exe with <c>start</c>, deletes itself.
+    /// </summary>
+    internal static string BuildRestartScript(string exePath, string? arguments, int waitPid, TimeSpan timeout)
+    {
+        // One check per second, so the attempt count is the timeout in seconds.
+        var maxWait = Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds));
+        var startLine = "start \"\" " + QuoteForCmd(exePath);
+        if (!string.IsNullOrWhiteSpace(arguments))
+            startLine += " " + arguments.Replace("%", "%%", StringComparison.Ordinal);
+
+        var sb = new StringBuilder();
+        sb.Append("@echo off\r\n");
+        sb.Append("setlocal\r\n");
+        sb.Append("set \"WAIT_PID=").Append(waitPid.ToString(CultureInfo.InvariantCulture)).Append("\"\r\n");
+        sb.Append("set /a __waited=0 >nul\r\n");
+        sb.Append(":wait\r\n");
+        // The /FI filter returns only the exact PID, so a plain substring search cannot
+        // confuse 1234 with 11234. The localized "no tasks" message has no digits.
+        sb.Append("tasklist /FI \"PID eq %WAIT_PID%\" /NH 2>nul | find \"%WAIT_PID%\" >nul\r\n");
+        sb.Append("if errorlevel 1 goto launch\r\n");
+        sb.Append("set /a __waited+=1 >nul\r\n");
+        sb.Append("if %__waited% GEQ ").Append(maxWait.ToString(CultureInfo.InvariantCulture))
+            .Append(" goto launch\r\n");
+        sb.Append("ping -n 2 127.0.0.1 >nul\r\n");
+        sb.Append("goto wait\r\n");
+        sb.Append(":launch\r\n");
+        sb.Append(startLine).Append("\r\n");
+        // (goto) resets the batch parser and releases the file handle in most cases;
+        // the launcher also removes leftovers on the next start if deletion fails.
+        sb.Append("(goto) 2>nul & del /f /q \"%~f0\" >nul 2>&1\r\n");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Writes the script in the OEM code page cmd.exe reads batch files with (Cyrillic
+    /// paths survive on ru-RU). If the text cannot be represented there, falls back to
+    /// UTF-8 and switches the console code page on the first line.
+    /// </summary>
+    private static byte[] EncodeScript(string script)
+    {
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            var oem = Encoding.GetEncoding(GetOEMCP(),
+                EncoderFallback.ExceptionFallback, DecoderFallback.ReplacementFallback);
+            var bytes = oem.GetBytes(script);
+            if (oem.GetString(bytes) == script)
+                return bytes;
+        }
+        catch
+        {
+            // Unknown code page or a character outside it: use the UTF-8 variant.
+        }
+
+        return new UTF8Encoding(false).GetBytes("@chcp 65001>nul\r\n" + script);
+    }
+
+    private static string QuoteForCmd(string value) =>
+        "\"" + value.Replace("%", "%%", StringComparison.Ordinal) + "\"";
+
+    private static void CleanupStaleScripts(TimeSpan olderThan)
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - olderThan;
+            foreach (var file in Directory.EnumerateFiles(
+                         Path.GetTempPath(), RestartScriptPrefix + "*.cmd"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) < cutoff)
+                        File.Delete(file);
+                }
+                catch
+                {
+                    // In use by a running helper or blocked by antivirus.
+                }
+            }
+        }
+        catch
+        {
+            // Cleanup is best effort only.
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); } catch { /* best effort */ }
     }
 }

@@ -17,7 +17,9 @@ public enum DataDirectoryMode
 public sealed record DataDirectoryLocation(
     DataDirectoryMode Mode,
     string DataDir,
-    string ConfigPath);
+    string ConfigPath,
+    string? Warning = null,
+    bool CreatedFresh = false);
 
 /// <summary>
 /// Chooses the data folder: config.json, state.json, relay-state.json, error-queue.json
@@ -42,7 +44,9 @@ public static class DataDirectory
         string? dataDirArgument,
         string? environmentValue,
         string exeDirectory,
-        string appDataDirectory)
+        string appDataDirectory,
+        bool forcePortable = false,
+        Func<string, bool>? directoryWritable = null)
     {
         if (!string.IsNullOrWhiteSpace(explicitConfig))
         {
@@ -61,14 +65,91 @@ public static class DataDirectory
                 Path.Combine(dir, ConfigFileName));
         }
 
-        var exeConfig = Path.Combine(NormalizePath(exeDirectory), ConfigFileName);
-        if (File.Exists(exeConfig))
-            return new DataDirectoryLocation(
-                DataDirectoryMode.Portable, Path.GetDirectoryName(exeConfig)!, exeConfig);
-
+        var exeDir = NormalizePath(exeDirectory);
+        var exeConfig = Path.Combine(exeDir, ConfigFileName);
         var appDataDir = NormalizePath(appDataDirectory);
-        return new DataDirectoryLocation(
-            DataDirectoryMode.AppData, appDataDir, Path.Combine(appDataDir, ConfigFileName));
+        var appDataConfig = Path.Combine(appDataDir, ConfigFileName);
+
+        // Already portable: config.json next to the exe.
+        if (File.Exists(exeConfig))
+            return new DataDirectoryLocation(DataDirectoryMode.Portable, exeDir, exeConfig);
+
+        // --portable: force the exe folder even when an AppData config exists.
+        if (forcePortable)
+            return PortableOrFallback(exeDir, appDataDir, appDataConfig, directoryWritable,
+                "Задан --portable, но папка программы недоступна для записи");
+
+        // Existing installation: settings already live in AppData, do not migrate silently.
+        if (File.Exists(appDataConfig))
+            return new DataDirectoryLocation(DataDirectoryMode.AppData, appDataDir, appDataConfig);
+
+        // Fresh download: keep everything next to the exe when the folder is writable.
+        return PortableOrFallback(exeDir, appDataDir, appDataConfig, directoryWritable,
+            "Папка программы недоступна для записи (Program Files?), данные перенесены в AppData");
+    }
+
+    private static DataDirectoryLocation PortableOrFallback(
+        string exeDir, string appDataDir, string appDataConfig,
+        Func<string, bool>? directoryWritable, string warning)
+    {
+        var writable = directoryWritable ?? CanWrite;
+        if (writable(exeDir))
+        {
+            return new DataDirectoryLocation(DataDirectoryMode.Portable, exeDir,
+                Path.Combine(exeDir, ConfigFileName), CreatedFresh: true);
+        }
+
+        return new DataDirectoryLocation(DataDirectoryMode.AppData, appDataDir, appDataConfig,
+            Warning: warning + ": " + appDataDir);
+    }
+
+    private static bool CanWrite(string directory)
+    {
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var probe = Path.Combine(directory, ".write-probe-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(probe, "probe");
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// First run in a fresh folder: create state/relay/error-queue placeholders and
+    /// logs, so the user sees the complete set next to the exe immediately.
+    /// config.json itself is written by <see cref="ConfigStore"/>.
+    /// </summary>
+    public static IReadOnlyList<string> EnsureDataFiles(string dataDir)
+    {
+        var created = new List<string>();
+        try
+        {
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(Path.Combine(dataDir, "logs"));
+            WriteIfMissing("state.json", "{\"version\":1,\"tasks\":{}}");
+            WriteIfMissing("relay-state.json", "{\"version\":2,\"sessions\":{}}");
+            WriteIfMissing("error-queue.json", "{\"version\":1,\"entries\":[]}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Reported by the caller; the stores recreate what they need.
+        }
+
+        return created;
+
+        void WriteIfMissing(string name, string content)
+        {
+            var path = Path.Combine(dataDir, name);
+            if (File.Exists(path))
+                return;
+            File.WriteAllText(path, content);
+            created.Add(name);
+        }
     }
 
     /// <summary>

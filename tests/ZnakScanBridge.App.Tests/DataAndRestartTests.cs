@@ -7,11 +7,12 @@ public sealed class DataAndRestartTests
     [Fact]
     public void CliOptions_ParseDataDirAndHealth()
     {
-        var options = CliOptions.Parse(new[] { "--data-dir", @"C:\ZnakScanData", "--health" });
+        var options = CliOptions.Parse(new[] { "--data-dir", @"C:\ZnakScanData", "--health", "--portable" });
 
         Assert.Null(options.Error);
         Assert.Equal(@"C:\ZnakScanData", options.DataDir);
         Assert.True(options.Health);
+        Assert.True(options.Portable);
     }
 
     [Fact]

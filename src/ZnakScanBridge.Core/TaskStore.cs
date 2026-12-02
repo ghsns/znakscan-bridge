@@ -152,6 +152,182 @@ public sealed class TaskStore
     }
 
     /// <summary>
+    /// Latest collect package with this request id, including done/consumed/missing
+    /// ones, or null. Public: <c>GET/DELETE /scan/task?request_id=…</c> must see the
+    /// finished request too, not only an active one.
+    /// </summary>
+    public PackageDetails? FindCollect(string requestId)
+    {
+        if (string.IsNullOrWhiteSpace(requestId))
+            return null;
+
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var state = FindCollectLocked(requestId.Trim());
+            return state is null ? null : ToDetails(state);
+        }
+    }
+
+    /// <summary>
+    /// Collect request status for 1С: no user paths and no secrets, only the request
+    /// id, the package, the request file name and (when available) the result.
+    /// </summary>
+    public CollectSnapshot GetCollect(string requestId)
+    {
+        var id = (requestId ?? "").Trim();
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var state = id.Length == 0 ? null : FindCollectLocked(id);
+            return state is null
+                ? new CollectSnapshot(CollectStatus.Missing, id.Length == 0 ? null : id,
+                    null, null, null, null, null, null, 0, null, null)
+                : BuildCollectSnapshotLocked(state);
+        }
+    }
+
+    /// <summary>
+    /// 1С has processed the collect result: delete exactly that
+    /// <c>result_collect_…</c> file from Out and mark the package as consumed.
+    /// The package stays in state.json, so a repeated delete answers
+    /// <see cref="ConsumeStatus.Already"/> instead of an error. A pending/claimed
+    /// request is <see cref="ConsumeStatus.NotReady"/>; the request file in In and
+    /// every other result are never touched.
+    /// </summary>
+    public ConsumeOutcome ConsumeCollect(string requestId)
+    {
+        var id = (requestId ?? "").Trim();
+        ConsumeOutcome outcome;
+        PackageChange change;
+        var notify = false;
+
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+            var state = id.Length == 0 ? null : FindCollectLocked(id);
+
+            if (state is null)
+            {
+                outcome = new ConsumeOutcome(ConsumeStatus.NotFound, id.Length == 0 ? null : id, null);
+            }
+            else if (state.ConsumedAt is not null)
+            {
+                outcome = new ConsumeOutcome(ConsumeStatus.Already, state.RequestId ?? id, state.ResultName, state.Status);
+            }
+            else
+            {
+                var path = SafeResultPath(state.ResultPath);
+                var exists = path is not null && FileExists(path);
+                var ready = state.Status == PackageStatus.Done || state.ResultReceivedAt is not null;
+
+                if (!exists)
+                {
+                    if (ready)
+                    {
+                        // The result was already removed (retention or a previous
+                        // delete of a package written before ConsumedAt existed).
+                        state.ConsumedAt = now;
+                        _states.Put(state);
+                        _states.SaveIfDirty();
+                        notify = true;
+                        outcome = new ConsumeOutcome(ConsumeStatus.Already, state.RequestId ?? id, state.ResultName, state.Status);
+                    }
+                    else
+                    {
+                        outcome = new ConsumeOutcome(ConsumeStatus.NotReady, state.RequestId ?? id, null, state.Status);
+                    }
+                }
+                else
+                {
+                    var name = Path.GetFileName(path!);
+                    if (!name.StartsWith("result_collect_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Defensive: never delete anything that is not this result.
+                        outcome = new ConsumeOutcome(ConsumeStatus.Failed, state.RequestId ?? id, name, state.Status,
+                            "unexpected result file name");
+                    }
+                    else
+                    {
+                        try
+                        {
+                            File.Delete(path!);
+                            state.ConsumedAt = now;
+                            _states.Put(state);
+                            _states.SaveIfDirty();
+                            notify = true;
+                            _log?.Info($"Результат сбора «{state.RequestId ?? id}» забран 1С и удалён: {name}.");
+                            outcome = new ConsumeOutcome(ConsumeStatus.Deleted, state.RequestId ?? id, name, state.Status);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            _log?.Error($"Не удалось удалить результат сбора «{state.RequestId ?? id}»", ex);
+                            outcome = new ConsumeOutcome(ConsumeStatus.Failed, state.RequestId ?? id, name, state.Status, ex.Message);
+                        }
+                    }
+                }
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: notify);
+            if (notify)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (notify)
+            RaiseChanged(change);
+        return outcome;
+    }
+
+    /// <summary>
+    /// Distinct phones seen in queue history (claims and results), newest first.
+    /// Used by <c>GET /scan/phones</c> to keep ids consistent with
+    /// <c>claimed.id</c>/<c>result_by.id</c> even for a revoked or removed session.
+    /// No tokens, keys or addresses are returned.
+    /// </summary>
+    public IReadOnlyList<PhoneActivity> GetPhoneActivity()
+    {
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var map = new Dictionary<string, (string? Name, DateTimeOffset? At)>(StringComparer.OrdinalIgnoreCase);
+
+            void Add(string? id, string? name, DateTimeOffset? at)
+            {
+                if (string.IsNullOrWhiteSpace(id))
+                    return;
+
+                var key = id.Trim();
+                var cleanName = string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+                if (!map.TryGetValue(key, out var existing))
+                {
+                    map[key] = (cleanName, at);
+                    return;
+                }
+
+                var newer = at is { } value && (existing.At is null || value > existing.At);
+                map[key] = (cleanName ?? existing.Name, newer ? at : existing.At);
+            }
+
+            foreach (var s in _states.All())
+            {
+                Add(s.ClaimedBy, s.ClaimedByName, s.ClaimedAt);
+                Add(s.ResultById, s.ResultByName, s.ResultAt ?? s.ResultReceivedAt);
+            }
+
+            return map
+                .Select(p => new PhoneActivity(p.Key, p.Value.Name, p.Value.At))
+                .OrderByDescending(p => p.LastSeenAt ?? DateTimeOffset.MinValue)
+                .ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+    }
+
+    /// <summary>
     /// Registers a collect file that was just written to In by <c>POST /scan/task</c>,
     /// without waiting for the watcher's stable-age window (the file is complete before
     /// it becomes visible). Ids are computed exactly like <see cref="ScanLocked"/>, so
@@ -234,9 +410,7 @@ public sealed class TaskStore
         {
             ScanLocked(_time.GetUtcNow());
             var state = _states.Get(id);
-            return state is null
-                ? null
-                : new PackageDetails(ToView(state), state.ResultReceivedAt, state.ResultPath, state.ProcessedPath, state.DeletedAfterProcess);
+            return state is null ? null : ToDetails(state);
         }
     }
 
@@ -705,6 +879,30 @@ public sealed class TaskStore
                 string.Equals(state.ResultSha256, sha, StringComparison.OrdinalIgnoreCase) &&
                 state.ResultPath is { } existing && File.Exists(existing))
             {
+                // Duplicate upload of the same bytes: keep the saved file, but fill
+                // the sender identity missing from state.json written by older builds.
+                var identityDirty = false;
+                if (state.ResultAt is null)
+                {
+                    state.ResultAt = state.ResultReceivedAt;
+                    identityDirty = true;
+                }
+                if (state.ResultById is null && !string.IsNullOrWhiteSpace(device))
+                {
+                    state.ResultById = device.Trim();
+                    identityDirty = true;
+                }
+                if (state.ResultByName is null && !string.IsNullOrWhiteSpace(deviceName))
+                {
+                    state.ResultByName = deviceName.Trim();
+                    identityDirty = true;
+                }
+                if (identityDirty)
+                {
+                    _states.Put(state);
+                    _states.SaveIfDirty();
+                }
+
                 outcome = new ResultOutcome(ResultStatus.Ok, new SavedResult(
                     state.Id,
                     state.FileName,
@@ -775,6 +973,9 @@ public sealed class TaskStore
                 state.ResultPath = finalPath;
                 state.ResultSha256 = sha;
                 state.ResultSize = payload.LongLength;
+                state.ResultAt = now;
+                state.ResultById = string.IsNullOrWhiteSpace(device) ? null : device.Trim();
+                state.ResultByName = string.IsNullOrWhiteSpace(deviceName) ? null : deviceName.Trim();
 
                 if (state.Status == PackageStatus.Pending || state.Status == PackageStatus.Missing)
                 {
@@ -1247,6 +1448,117 @@ public sealed class TaskStore
             s.Status is PackageStatus.Pending or PackageStatus.Claimed);
     }
 
+    /// <summary>
+    /// Latest collect package with this request id, in any state. A request id may
+    /// be reused after ack, so the newest package wins; history stays in state.json.
+    /// </summary>
+    private PackageState? FindCollectLocked(string requestId)
+    {
+        return _states.All()
+            .Where(s => string.Equals(s.Kind, TaskKind.Collect, StringComparison.Ordinal) &&
+                        string.Equals(s.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.FirstSeenAt)
+            .ThenByDescending(s => s.CreatedAt)
+            .FirstOrDefault();
+    }
+
+    private CollectSnapshot BuildCollectSnapshotLocked(PackageState state)
+    {
+        var path = SafeResultPath(state.ResultPath);
+        var exists = path is not null && FileExists(path);
+
+        var status =
+            state.ConsumedAt is not null ? CollectStatus.Consumed :
+            exists ? CollectStatus.Done :
+            state.Status == PackageStatus.Missing ? CollectStatus.Missing :
+            state.ResultReceivedAt is not null || state.Status == PackageStatus.Done ? CollectStatus.Consumed :
+            state.Status == PackageStatus.Claimed ? CollectStatus.Claimed :
+            CollectStatus.Pending;
+
+        string? resultFile = null;
+        string? resultPath = null;
+        string? resultSha = null;
+        long resultSize = 0;
+        if (status == CollectStatus.Done && path is not null)
+        {
+            resultFile = Path.GetFileName(path);
+            resultPath = path;
+            resultSha = state.ResultSha256;
+            try { resultSize = new FileInfo(path).Length; }
+            catch { resultSize = state.ResultSize ?? 0; }
+        }
+
+        var claimed = PhoneRefOf(state.ClaimedBy, state.ClaimedByName, state.ClaimedAt);
+        // Who sent the result. Identity is kept after consume so 1С can still tell
+        // which phone brought it; old state.json has no ResultBy* fields at all.
+        var resultBy = PhoneRefOf(state.ResultById, state.ResultByName, state.ResultAt ?? state.ResultReceivedAt);
+
+        return new CollectSnapshot(
+            status,
+            state.RequestId,
+            state.Id,
+            state.FileName,
+            state.Title,
+            claimed,
+            resultBy,
+            resultFile,
+            resultSize,
+            resultSha,
+            resultPath);
+    }
+
+    private static PhoneRef? PhoneRefOf(string? id, string? name, DateTimeOffset? at)
+    {
+        var cleanId = string.IsNullOrWhiteSpace(id) ? null : id.Trim();
+        var cleanName = string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+        if (cleanId is null && cleanName is null)
+            return null;
+        return new PhoneRef(cleanId, cleanName, at);
+    }
+
+    /// <summary>
+    /// Absolute result path only when it is a plain file directly inside Out;
+    /// anything else (tampered state.json, a moved file) is ignored rather than
+    /// read or deleted.
+    /// </summary>
+    private string? SafeResultPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var dir = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(dir))
+                return null;
+
+            static string Trim(string value) =>
+                value.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            return string.Equals(Trim(dir), Trim(_outDir), StringComparison.OrdinalIgnoreCase)
+                ? full
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool FileExists(string path)
+    {
+        try { return File.Exists(path); }
+        catch { return false; }
+    }
+
+    private static PackageDetails ToDetails(PackageState state) => new(
+        ToView(state),
+        state.ResultReceivedAt,
+        state.ResultPath,
+        state.ProcessedPath,
+        state.DeletedAfterProcess);
+
     private PackageState? ResolveTaskLocked(string? taskId, string? taskFileName)
     {
         if (!string.IsNullOrWhiteSpace(taskId))
@@ -1334,7 +1646,12 @@ public sealed class TaskStore
         s.Doc,
         string.IsNullOrWhiteSpace(s.Kind) ? TaskKind.Task : s.Kind,
         s.RequestId,
-        s.Title);
+        s.Title,
+        s.ConsumedAt is not null,
+        s.ConsumedAt,
+        s.ResultById,
+        s.ResultByName,
+        s.ResultAt);
 
     private static bool SameDevice(string? claimedBy, string device) =>
         !string.IsNullOrWhiteSpace(claimedBy) &&

@@ -383,7 +383,12 @@ public sealed class ScanTaskApiTests : IDisposable
     [Fact]
     public async Task Task_WrongMethod_Returns405()
     {
-        var response = await _client.GetAsync("scan/task");
+        // GET is supported now, but requires request_id.
+        var get = await _client.GetAsync("scan/task");
+        Assert.Equal(HttpStatusCode.BadRequest, get.StatusCode);
+
+        var response = await _client.PutAsync("scan/task",
+            new StringContent("{}", Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
 
         var info = await _client.PostAsync("scan/info", new StringContent("{}", Encoding.UTF8, "application/json"));

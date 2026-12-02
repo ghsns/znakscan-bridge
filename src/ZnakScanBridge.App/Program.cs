@@ -26,6 +26,12 @@ internal static class Program
             return 2;
         }
 
+        if (cli.Health)
+        {
+            try { Console.WriteLine($"{AppInfo.Title} {AppInfo.Version} OK"); } catch { /* no console */ }
+            return 0;
+        }
+
         if (cli.ShowScanKey)
             return ShowScanKey(cli);
 
@@ -133,15 +139,14 @@ internal static class Program
             if (string.IsNullOrWhiteSpace(exe))
                 return;
 
-            var info = new ProcessStartInfo
+            var arguments = string.IsNullOrWhiteSpace(cli.ConfigPath)
+                ? null
+                : $"--config \"{cli.ConfigPath}\"";
+            if (!SafeProcessLauncher.TryStart(
+                    exe, arguments, Path.GetDirectoryName(exe), TimeSpan.FromSeconds(8), out var error))
             {
-                FileName = exe,
-                UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory,
-            };
-            if (!string.IsNullOrWhiteSpace(cli.ConfigPath))
-                info.Arguments = $"--config \"{cli.ConfigPath}\"";
-            Process.Start(info);
+                LogLifecycle($"Не удалось запустить Bridge после SendTo: {error}");
+            }
         }
         catch
         {
@@ -197,37 +202,48 @@ internal static class Program
         LogLifecycle("RunGui: enter");
         Application.ApplicationExit += (_, _) => LogLifecycle("ApplicationExit: message loop ended");
         AppDomain.CurrentDomain.ProcessExit += (_, _) => LogLifecycle("ProcessExit: process is exiting");
-        TaskScheduler.UnobservedTaskException += (_, e) =>
-        {
-            LogLifecycle("UnobservedTaskException", e.Exception);
-            e.SetObserved();
-        };
 
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, e) =>
-        {
-            LogLifecycle("ThreadException", e.Exception);
-            TryLogCrash(e.Exception);
-            MessageBox.Show("Непредвиденная ошибка:\n\n" + e.Exception.Message +
-                            "\n\nПодробности записаны в журнал.",
-                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
-        };
-        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-        {
-            LogLifecycle("UnhandledException (terminating=" + e.IsTerminating + ")", e.ExceptionObject as Exception);
-            TryLogCrash(e.ExceptionObject as Exception);
-        };
 
         try
         {
             using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppInfo.ShowEventName);
             using var app = new AppBootstrap(cli);
+
+            TaskScheduler.UnobservedTaskException += (_, e) =>
+            {
+                LogLifecycle("UnobservedTaskException", e.Exception);
+                app.Errors.Report(e.Exception, "error", "unobserved task");
+                e.SetObserved();
+            };
+            Application.ThreadException += (_, e) =>
+            {
+                LogLifecycle("ThreadException", e.Exception);
+                TryLogCrash(e.Exception);
+                app.Errors.Report(e.Exception, "error", "UI thread");
+                MessageBox.Show("Непредвиденная ошибка:\n\n" + e.Exception.Message +
+                                "\n\nПодробности записаны в журнал.",
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            };
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                var ex = e.ExceptionObject as Exception;
+                LogLifecycle("UnhandledException (terminating=" + e.IsTerminating + ")", ex);
+                TryLogCrash(ex);
+                app.Errors.Report(ex, "crash", e.IsTerminating ? "terminating" : "unhandled");
+                if (e.IsTerminating)
+                {
+                    // Give the reporter a chance to persist the queue entry.
+                    try { app.Errors.FlushAsync().Wait(TimeSpan.FromSeconds(2)); } catch { /* ignore */ }
+                }
+            };
+
             using var tray = new TrayAppContext(app, cli, showEvent);
             Application.Run(tray);
             LogLifecycle("Application.Run returned normally");
 
             if (tray.RestartRequested)
-                RestartAfterUpdate(mutex);
+                RestartAfterUpdate(mutex, tray.RestartArguments ?? RestartArguments(), app.Errors);
 
             return 0;
         }
@@ -243,41 +259,50 @@ internal static class Program
 
     /// <summary>
     /// The exe was replaced on exit: release the single-instance mutex and start the
-    /// new build. Failures are only logged — the user can start the app manually.
+    /// new build. Waits for the file to settle, falls back to ShellExecuteW, and never
+    /// throws — the update is already applied, so the user can start the app manually.
     /// </summary>
-    private static void RestartAfterUpdate(Mutex mutex)
+    private static void RestartAfterUpdate(Mutex mutex, string[] arguments, ErrorReporter? reporter)
     {
-        try
-        {
-            try { mutex.ReleaseMutex(); } catch { /* not owned */ }
-        }
-        catch { /* ignore */ }
+        try { mutex.ReleaseMutex(); } catch { /* not owned */ }
 
         var exe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exe))
+        {
+            LogLifecycle("Не удалось перезапустить: неизвестен путь к exe.");
+            reporter?.ReportMessage("Не удалось перезапустить: неизвестен путь к exe.",
+                null, "update", "restart");
             return;
+        }
 
+        var argString = arguments.Length == 0
+            ? null
+            : string.Join(' ', arguments.Select(QuoteArgument));
+
+        if (SafeProcessLauncher.TryStart(
+                exe, argString, Path.GetDirectoryName(exe), TimeSpan.FromSeconds(20), out var error))
+        {
+            LogLifecycle("Обновление применено: запущена новая версия.");
+            return;
+        }
+
+        LogLifecycle($"Не удалось перезапустить Bridge после обновления: {error}");
+        reporter?.ReportMessage("Не удалось перезапустить Bridge после обновления: " + error,
+            null, "update", "restart");
         try
         {
-            var info = new ProcessStartInfo
-            {
-                FileName = exe,
-                UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory,
-            };
-            // Keep --config/--in/--port so the restarted build reads the same data.
-            var args = RestartArguments();
-            if (args.Length > 0)
-                info.Arguments = string.Join(' ', args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
-
-            Process.Start(info);
-            LogLifecycle("Обновление применено: запущена новая версия.");
+            MessageBox.Show(
+                "Обновление установлено, но не удалось запустить новую версию автоматически.\n\n" +
+                "Запустите " + AppInfo.Title + " вручную.\n\n" + error,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
-        catch (Exception ex)
-        {
-            LogLifecycle("Не удалось перезапустить Bridge после обновления", ex);
-        }
+        catch { /* exiting anyway */ }
     }
+
+    private static string QuoteArgument(string value) =>
+        value.Contains(' ') || value.Contains('"')
+            ? $"\"{value.Replace("\"", "")}\""
+            : value;
 
     /// <summary>Command line for the restarted instance, minus one-shot flags.</summary>
     private static string[] RestartArguments()

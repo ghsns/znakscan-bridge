@@ -65,6 +65,10 @@ public sealed class AppConfig
     public int RelayQrFastMinutes { get; set; } = 3;
     /// <summary>UDP broadcast auto-discovery on the local network (port 8738).</summary>
     public bool LanDiscoveryEnabled { get; set; } = true;
+    /// <summary>Send sanitized crash/error reports to the relay error endpoint.</summary>
+    public bool ErrorReportEnabled { get; set; } = true;
+    /// <summary>Shared key for <c>X-Error-Key</c>; env <c>ZNAKSCAN_ERROR_KEY</c> overrides it.</summary>
+    public string ErrorReportKey { get; set; } = "";
     /// <summary>
     /// Internet-mode phones. Each entry is an independent relay v2 session with its
     /// own code/QR and SAS, so several phones can work at once.

@@ -14,6 +14,9 @@ internal sealed class CliOptions
     public bool ShowScanKey { get; private set; }
     public int? RunSeconds { get; private set; }
     public bool ShowHelp { get; private set; }
+    public bool Health { get; private set; }
+    /// <summary>Data folder (config/state/logs); config path is derived from it.</summary>
+    public string? DataDir { get; private set; }
     public string? Error { get; private set; }
 
     /// <summary>Files passed by «Отправить → ZnakScan» (one or many selected).</summary>
@@ -47,6 +50,14 @@ internal sealed class CliOptions
             {
                 case "--config":
                     result.ConfigPath = NextValue();
+                    break;
+                case "--data-dir":
+                    result.DataDir = NextValue();
+                    if (string.IsNullOrWhiteSpace(result.DataDir))
+                        result.Error ??= "Не указана папка для --data-dir";
+                    break;
+                case "--health":
+                    result.Health = true;
                     break;
                 case "--in":
                     result.InDir = NextValue();
@@ -121,6 +132,8 @@ internal sealed class CliOptions
 
         Параметры:
           --config <путь>        путь к config.json (по умолчанию %APPDATA%\ZnakScanBridge\config.json)
+          --data-dir <папка>     папка данных: config.json, state.json, relay-state.json, logs
+          --health               проверить, что exe запускается, и выйти (код 0)
           --in <папка>           папка входящих заданий
           --out <папка>          папка результатов
           --processed <папка>    папка обработанных заданий

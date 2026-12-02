@@ -21,22 +21,25 @@ internal static class Autostart
         }
     }
 
-    public static void SetEnabled(bool enabled)
+    public static void SetEnabled(bool enabled, string[]? startupArguments = null)
     {
         using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true)
                         ?? Registry.CurrentUser.CreateSubKey(RunKey, writable: true)
                         ?? throw new InvalidOperationException("Не удалось открыть раздел автозапуска реестра.");
 
         if (enabled)
-            key.SetValue(ValueName, BuildCommand(), RegistryValueKind.String);
+            key.SetValue(ValueName, BuildCommand(startupArguments), RegistryValueKind.String);
         else
             key.DeleteValue(ValueName, throwOnMissingValue: false);
     }
 
-    public static string BuildCommand()
+    public static string BuildCommand(string[]? startupArguments = null)
     {
         var exe = Environment.ProcessPath ??
                   Path.Combine(AppContext.BaseDirectory, "ZnakScanBridge.exe");
+        var extra = startupArguments is { Length: > 0 }
+            ? " " + string.Join(' ', startupArguments.Select(Quote))
+            : "";
 
         if (string.Equals(Path.GetFileName(exe), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -44,12 +47,15 @@ internal static class Autostart
                           .FirstOrDefault(a => a.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                       ?? Path.Combine(AppContext.BaseDirectory, "ZnakScanBridge.dll");
             return string.IsNullOrEmpty(dll)
-                ? $"\"{exe}\" --minimized"
-                : $"\"{exe}\" \"{dll}\" --minimized";
+                ? $"\"{exe}\" --minimized{extra}"
+                : $"\"{exe}\" \"{dll}\" --minimized{extra}";
         }
 
-        return $"\"{exe}\" --minimized";
+        return $"\"{exe}\" --minimized{extra}";
     }
+
+    private static string Quote(string value) =>
+        value.Contains(' ') || value.Contains('"') ? $"\"{value.Replace("\"", "")}\"" : value;
 
     public static void OpenRunKey()
     {

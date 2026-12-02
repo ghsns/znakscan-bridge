@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using ZnakScanBridge.Core;
 
 namespace ZnakScanBridge.App;
@@ -21,7 +22,13 @@ internal sealed class AppBootstrap : IDisposable
 
     public AppBootstrap(CliOptions cli)
     {
-        Config = new ConfigStore(cli.ConfigPath);
+        DataLocation = DataDirectory.Resolve(
+            cli.ConfigPath,
+            cli.DataDir,
+            Environment.GetEnvironmentVariable(DataDirectory.EnvVariable),
+            Path.GetDirectoryName(Environment.ProcessPath ?? AppContext.BaseDirectory) ?? AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge"));
+        Config = new ConfigStore(DataLocation.ConfigPath);
         Config.Load();
         PairingCode = new PairingCode();
         PairingTicket = new PairingTicket();
@@ -45,6 +52,7 @@ internal sealed class AppBootstrap : IDisposable
             Config.RegenerateToken();
 
         Log = new BridgeLog(Config.LogDir);
+        Log.Info($"Данные: {DataLocation.DataDir} ({DataDirectory.Describe(DataLocation.Mode)}).");
         foreach (var warning in Config.Warnings)
             Log.Warn(warning);
 
@@ -76,6 +84,21 @@ internal sealed class AppBootstrap : IDisposable
             PairingCode,
             PairingTicket);
         Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
+        Errors = new ErrorReporter(
+            Path.Combine(Config.BaseDir, "error-queue.json"),
+            Log,
+            () =>
+            {
+                var c = Config.Current;
+                var envUrl = Environment.GetEnvironmentVariable("ZNAKSCAN_ERROR_URL");
+                var envKey = Environment.GetEnvironmentVariable("ZNAKSCAN_ERROR_KEY");
+                return new ErrorReportSettings(
+                    c.ErrorReportEnabled,
+                    string.IsNullOrWhiteSpace(envUrl) ? ErrorReporter.DefaultEndpoint : envUrl.Trim(),
+                    string.IsNullOrWhiteSpace(envKey) ? c.ErrorReportKey : envKey.Trim(),
+                    AppInfo.Version,
+                    RuntimeInformation.OSDescription);
+            });
         _discovery = new DiscoveryBeacon(
             () => Config.Current.Port,
             () => Server.LanMode,
@@ -107,6 +130,7 @@ internal sealed class AppBootstrap : IDisposable
     }
 
     public ConfigStore Config { get; }
+    public DataDirectoryLocation DataLocation { get; }
     public PairingCode PairingCode { get; }
     /// <summary>One-time QR secret (5 minutes, burns on the first pairing).</summary>
     public PairingTicket PairingTicket { get; }
@@ -115,6 +139,7 @@ internal sealed class AppBootstrap : IDisposable
     public TaskStore Tasks { get; }
     public BridgeServer Server { get; }
     public RelayService Relay { get; }
+    public ErrorReporter Errors { get; }
     public UpdateService Updates { get; }
     public TransferActivity Transfers { get; }
     public bool FirstRun => Config.CreatedNew;
@@ -150,6 +175,19 @@ internal sealed class AppBootstrap : IDisposable
     public event Action? ServerStateChanged;
     public event Action? RelayStatusChanged;
     public event Action? UpdateStateChanged;
+    public event Action? RestartRequested;
+
+    private string[]? _pendingRestartArguments;
+
+    /// <summary>Arguments for the exe that should start after this instance exits.</summary>
+    public string[]? PendingRestartArguments => _pendingRestartArguments;
+
+    /// <summary>Asks the tray host to restart the app (e.g. after switching to a portable data folder).</summary>
+    public void RequestRestart(params string[] arguments)
+    {
+        _pendingRestartArguments = arguments ?? Array.Empty<string>();
+        RestartRequested?.Invoke();
+    }
 
     public void Start()
     {
@@ -166,6 +204,7 @@ internal sealed class AppBootstrap : IDisposable
         Server.Start();
         ApplyDiscoverySetting(Config.Current);
         Relay.Start();
+        Errors.Start();
         Updates.Start();
         var cfg = Config.Current;
         _rescanTimer = new System.Threading.Timer(_ => SafeRefresh(), null, 1200, 1200);
@@ -417,8 +456,11 @@ internal sealed class AppBootstrap : IDisposable
     {
         try
         {
-            Autostart.SetEnabled(enabled);
-            Log.Info(enabled ? "Автозапуск включён." : "Автозапуск выключен.");
+            Autostart.SetEnabled(enabled, DataDirectory.StartupArguments(DataLocation));
+            Log.Info(enabled
+                ? "Автозапуск включён" + (DataLocation.Mode == DataDirectoryMode.AppData
+                    ? "." : $" (папка данных: {DataLocation.DataDir}).")
+                : "Автозапуск выключен.");
         }
         catch (Exception ex)
         {
@@ -476,6 +518,7 @@ internal sealed class AppBootstrap : IDisposable
         _archiveTimer?.Dispose();
         _archiveTimer = null;
         try { Updates.Dispose(); } catch { /* ignore */ }
+        try { Errors.Dispose(); } catch { /* ignore */ }
         try { _discovery.Dispose(); } catch { /* ignore */ }
         try { _watcher.Dispose(); } catch { /* ignore */ }
         try { Relay.Dispose(); } catch { /* ignore */ }

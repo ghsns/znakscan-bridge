@@ -398,6 +398,8 @@ public sealed class ConfigStore
         c.Token = SecretProtector.Protect(c.Token);
         c.ScanApiKey = SecretProtector.Protect(c.ScanApiKey);
         c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret);
+        if (!string.IsNullOrWhiteSpace(c.ErrorReportKey))
+            c.ErrorReportKey = SecretProtector.Protect(c.ErrorReportKey);
         foreach (var session in c.RelaySessions ?? new List<RelaySession>())
         {
             if (session is null)
@@ -460,6 +462,15 @@ public sealed class ConfigStore
                 _warnings.Add($"Секрет relay зашифрован для другого пользователя или компьютера ({error}). " +
                               "Будет создан новый при включении интернет-режима.");
             }
+        }
+
+        if (!string.IsNullOrWhiteSpace(c.ErrorReportKey) &&
+            SecretProtector.IsProtected(c.ErrorReportKey))
+        {
+            if (SecretProtector.TryUnprotect(c.ErrorReportKey, out var errorKey, out _))
+                c.ErrorReportKey = errorKey;
+            else
+                c.ErrorReportKey = "";
         }
 
         c.RelaySessions ??= new List<RelaySession>();

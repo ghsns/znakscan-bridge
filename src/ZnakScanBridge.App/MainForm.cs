@@ -81,6 +81,9 @@ internal sealed class MainForm : DpiForm
     private bool _allowClose;
     private bool _networkBusy;
     private bool _relayBusy;
+    // True while the delete-after-processing confirmation is open: the 2 s timer
+    // must not overwrite the checkbox (and its dependent controls) from config.
+    private bool _deleteAfterProcessPrompting;
 
     public event Action? HiddenToTray;
 
@@ -1659,7 +1662,8 @@ internal sealed class MainForm : DpiForm
             if (_autostart.Checked != cfg.Autostart) _autostart.Checked = cfg.Autostart;
             if (_showOnStart.Checked != cfg.ShowWindowOnStart) _showOnStart.Checked = cfg.ShowWindowOnStart;
             if (_minimizeToTray.Checked != cfg.MinimizeToTrayOnClose) _minimizeToTray.Checked = cfg.MinimizeToTrayOnClose;
-            if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess) _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
+            if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess && !_deleteAfterProcessPrompting)
+                _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
             if (_retentionDays.Value != cfg.ProcessedRetentionDays)
                 _retentionDays.Value = Math.Clamp(cfg.ProcessedRetentionDays,
                     (int)_retentionDays.Minimum, (int)_retentionDays.Maximum);
@@ -1995,13 +1999,19 @@ internal sealed class MainForm : DpiForm
                 _updating = false;
             }
 
-            _retentionDays.Enabled = !cfg.DeleteAfterProcess;
-            _archiveHint.Text = cfg.DeleteAfterProcess
-                ? "Сейчас включено «удалять сразу после обработки» — Processed не используется, новые файлы в архив не попадают."
-                : "Processed — архив: завершённые задания не выдаются повторно и остаются для истории. " +
-                  "Файлы старше указанного срока удаляются автоматически, 0 — хранить всегда.";
+            // While the confirmation dialog is open the checkbox holds the user's
+            // intent, which is not in the config yet; do not repaint these controls
+            // from the stale config or the checkbox would visually reset.
+            if (!_deleteAfterProcessPrompting)
+            {
+                _retentionDays.Enabled = !cfg.DeleteAfterProcess;
+                _archiveHint.Text = cfg.DeleteAfterProcess
+                    ? "Сейчас включено «удалять сразу после обработки» — Processed не используется, новые файлы в архив не попадают."
+                    : "Processed — архив: завершённые задания не выдаются повторно и остаются для истории. " +
+                      "Файлы старше указанного срока удаляются автоматически, 0 — хранить всегда.";
+            }
 
-            if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess)
+            if (_deleteAfterProcess.Checked != cfg.DeleteAfterProcess && !_deleteAfterProcessPrompting)
             {
                 _updating = true;
                 _deleteAfterProcess.Checked = cfg.DeleteAfterProcess;
@@ -2882,16 +2892,28 @@ internal sealed class MainForm : DpiForm
         if (_updating)
             return;
 
+        // Same modal-dialog race as the delete-after-processing checkbox: capture
+        // the intent before showing any warning, never read the control afterwards.
+        var wanted = _autostart.Checked;
         try
         {
-            Autostart.SetEnabled(_autostart.Checked, DataDirectory.StartupArguments(_app.DataLocation));
-            _app.Config.Update(c => c.Autostart = _autostart.Checked);
+            Autostart.SetEnabled(wanted, DataDirectory.StartupArguments(_app.DataLocation));
+            _app.Config.Update(c => c.Autostart = wanted);
         }
         catch (Exception ex)
         {
+            // The refresh timer may have reset the checkbox while the warning was
+            // open, so restore the committed value from config instead of toggling
+            // whatever the control happens to show.
             _updating = true;
-            _autostart.Checked = !_autostart.Checked;
-            _updating = false;
+            try
+            {
+                _autostart.Checked = _app.Config.Current.Autostart;
+            }
+            finally
+            {
+                _updating = false;
+            }
             MessageBox.Show(this, $"Не удалось изменить автозапуск: {ex.Message}",
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
@@ -2902,22 +2924,42 @@ internal sealed class MainForm : DpiForm
         if (_updating)
             return;
 
-        if (_deleteAfterProcess.Checked)
+        // Capture the intent before any dialog. The 2 s RefreshUi timer runs inside
+        // MessageBox's modal message loop and would otherwise reset the checkbox
+        // from the config (where the new value is saved only at the end); reading
+        // the control after the dialog would then persist the wrong value.
+        var wanted = _deleteAfterProcess.Checked;
+        var confirmed = true;
+        if (wanted)
         {
-            var answer = MessageBox.Show(this,
-                "Обработанные задания будут удаляться из папки In без возможности восстановления. " +
-                "Продолжить?",
-                AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (answer != DialogResult.Yes)
+            _deleteAfterProcessPrompting = true;
+            try
             {
-                _updating = true;
-                _deleteAfterProcess.Checked = false;
-                _updating = false;
-                return;
+                confirmed = MessageBox.Show(this,
+                    "Обработанные задания будут удаляться из папки In без возможности восстановления. " +
+                    "Продолжить?",
+                    AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+            }
+            finally
+            {
+                _deleteAfterProcessPrompting = false;
             }
         }
 
-        _app.Config.Update(c => c.DeleteAfterProcess = _deleteAfterProcess.Checked);
+        var value = DeleteAfterProcessPrompt.Decide(wanted, confirmed);
+
+        // Show exactly what was saved, even if a refresh slipped in.
+        _updating = true;
+        try
+        {
+            _deleteAfterProcess.Checked = value;
+        }
+        finally
+        {
+            _updating = false;
+        }
+
+        _app.Config.Update(c => c.DeleteAfterProcess = value);
         RefreshUi();
     }
 

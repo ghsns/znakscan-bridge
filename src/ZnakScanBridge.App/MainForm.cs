@@ -1099,9 +1099,8 @@ internal sealed class MainForm : DpiForm
         errorsLayout.Controls.Add(_errorReports);
         errorsLayout.Controls.Add(new Label
         {
-            Text = "Уходит только версия, ОС, текст и стек ошибки. " +
-                   "Коды маркировки, токены, ключи, имена устройств и пути с именем пользователя вырезаются. " +
-                   "Отключение не влияет на работу программы.",
+            Text = "Отправляются только версия, ОС, текст и стек ошибки. " +
+                   "Никакие другие данные не передаются.",
             AutoSize = true,
             MaximumSize = new Size(820, 0),
             ForeColor = Color.FromArgb(100, 116, 139),

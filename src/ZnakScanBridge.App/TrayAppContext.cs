@@ -67,7 +67,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _app.Log.Error("Не удалось запустить Bridge", ex);
             MessageBox.Show(
-                "Не удалось запустить " + AppInfo.Title + ":\n\n" + ex.Message +
+                "Не удалось запустить " + AppInfo.Title + ":\n\n" + Program.DescribeError(ex) +
                 "\n\nПодробности: " + Path.Combine(_app.Config.LogDir, "bridge-*.log"),
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }

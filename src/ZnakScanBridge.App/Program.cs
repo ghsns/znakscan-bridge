@@ -221,8 +221,9 @@ internal static class Program
                 LogLifecycle("ThreadException", e.Exception);
                 TryLogCrash(e.Exception);
                 app.Errors.Report(e.Exception, "error", "UI thread");
-                MessageBox.Show("Непредвиденная ошибка:\n\n" + e.Exception.Message +
-                                "\n\nПодробности записаны в журнал.",
+                MessageBox.Show("Непредвиденная ошибка:\n\n" + DescribeError(e.Exception) +
+                                "\n\nПодробности записаны в журнал: " +
+                                Path.Combine(LogDirectory, "crash-*.log"),
                     AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             };
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -251,24 +252,26 @@ internal static class Program
         {
             LogLifecycle("RunGui: fatal", ex);
             TryLogCrash(ex);
-            MessageBox.Show("Не удалось запустить " + AppInfo.Title + ":\n\n" + ex.Message,
+            MessageBox.Show("Не удалось запустить " + AppInfo.Title + ":\n\n" + DescribeError(ex) +
+                            "\n\nЖурнал: " + Path.Combine(LogDirectory, "bridge-*.log"),
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
     }
 
     /// <summary>
-    /// The exe was replaced on exit: release the single-instance mutex and start the
-    /// new build. Waits for the file to settle, falls back to ShellExecuteW, and never
-    /// throws — the update is already applied, so the user can start the app manually.
+    /// The exe was replaced on exit. The new build is started by a hidden helper that
+    /// waits for this PID to exit: starting it from a still-living process raced with
+    /// the old instance's config/log/mutex handles. Falls back to an immediate start
+    /// and never throws — the update is already applied, so the user can start the app
+    /// manually.
     /// </summary>
     private static void RestartAfterUpdate(Mutex mutex, string[] arguments, ErrorReporter? reporter)
     {
-        try { mutex.ReleaseMutex(); } catch { /* not owned */ }
-
         var exe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exe))
         {
+            try { mutex.ReleaseMutex(); } catch { /* not owned */ }
             LogLifecycle("Не удалось перезапустить: неизвестен путь к exe.");
             reporter?.ReportMessage("Не удалось перезапустить: неизвестен путь к exe.",
                 null, "update", "restart");
@@ -278,11 +281,24 @@ internal static class Program
         var argString = arguments.Length == 0
             ? null
             : string.Join(' ', arguments.Select(QuoteArgument));
+        var directory = Path.GetDirectoryName(exe);
+
+        // Keep the mutex while the helper waits; exiting the process releases it.
+        if (SafeProcessLauncher.TryStartAfterExit(
+                exe, argString, directory, Environment.ProcessId,
+                TimeSpan.FromSeconds(120), out var helperError))
+        {
+            LogLifecycle("Обновление применено: новая версия будет запущена после выхода.");
+            return;
+        }
+
+        LogLifecycle($"Отложенный запуск после обновления не удался ({helperError}); запускаю сразу.");
+        try { mutex.ReleaseMutex(); } catch { /* not owned */ }
 
         if (SafeProcessLauncher.TryStart(
-                exe, argString, Path.GetDirectoryName(exe), TimeSpan.FromSeconds(20), out var error))
+                exe, argString, directory, TimeSpan.FromSeconds(20), out var error))
         {
-            LogLifecycle("Обновление применено: запущена новая версия.");
+            LogLifecycle("Обновление применено: запущена новая версия (немедленный запуск).");
             return;
         }
 
@@ -293,16 +309,21 @@ internal static class Program
         {
             MessageBox.Show(
                 "Обновление установлено, но не удалось запустить новую версию автоматически.\n\n" +
-                "Запустите " + AppInfo.Title + " вручную.\n\n" + error,
+                "Запустите " + AppInfo.Title + " вручную.\n\n" + error +
+                "\n\nЖурнал: " + Path.Combine(LogDirectory, "bridge-*.log"),
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch { /* exiting anyway */ }
     }
 
-    private static string QuoteArgument(string value) =>
-        value.Contains(' ') || value.Contains('"')
-            ? $"\"{value.Replace("\"", "")}\""
-            : value;
+    private static string QuoteArgument(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "\"\"";
+        var needsQuotes = value.Any(ch =>
+            char.IsWhiteSpace(ch) || ch == '"' || "&|<>^".IndexOf(ch) >= 0);
+        return needsQuotes ? $"\"{value.Replace("\"", "")}\"" : value;
+    }
 
     /// <summary>Command line for the restarted instance, minus one-shot flags.</summary>
     private static string[] RestartArguments()
@@ -321,16 +342,80 @@ internal static class Program
         return result.ToArray();
     }
 
+    /// <summary>%APPDATA%\ZnakScanBridge\logs — where lifecycle and crash records go.</summary>
+    internal static string LogDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "ZnakScanBridge",
+        "logs");
+
+    /// <summary>
+    /// User-facing error text. An exception with an empty Message used to show a blank
+    /// dialog; fall back to the full type name and the first lines of ToString().
+    /// </summary>
+    internal static string DescribeError(Exception? ex, int maxLines = 4, int maxLength = 800)
+    {
+        if (ex is null)
+            return "неизвестная ошибка";
+
+        var type = ex.GetType().FullName ?? ex.GetType().Name;
+        var message = (ex.Message ?? string.Empty).Trim();
+        if (message.Length > 0)
+            return message;
+
+        string body;
+        try
+        {
+            var lines = (ex.ToString() ?? string.Empty)
+                .Replace("\r\n", "\n")
+                .Split('\n')
+                .Take(Math.Max(1, maxLines))
+                .Select(line => line.TrimEnd())
+                .Where(line => line.Length > 0)
+                .ToArray();
+            body = string.Join("\n", lines).Trim();
+        }
+        catch
+        {
+            body = string.Empty;
+        }
+
+        if (body.Length == 0)
+            body = type;
+        else if (!body.StartsWith(type, StringComparison.Ordinal))
+            body = type + "\n" + body;
+
+        if (body.Length > maxLength)
+            body = body[..maxLength] + "…";
+        return body;
+    }
+
+    /// <summary>
+    /// Crash record: timestamp, PID, version, OS and the full exception. Built as text
+    /// so it can be unit-tested independently of the log directory.
+    /// </summary>
+    internal static string BuildCrashRecord(Exception ex, DateTimeOffset timestamp)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("ZnakScanBridge crash");
+        sb.AppendLine("time: " + timestamp.ToString("O"));
+        sb.AppendLine("pid: " + Environment.ProcessId);
+        sb.AppendLine("version: " + AppInfo.Version);
+        sb.AppendLine("os: " + Environment.OSVersion.VersionString +
+                      " (64-bit=" + Environment.Is64BitOperatingSystem + ")");
+        sb.AppendLine("net: " + Environment.Version);
+        sb.AppendLine("---");
+        sb.AppendLine(ex.ToString());
+        return sb.ToString();
+    }
+
     private static readonly object LifecycleGate = new();
+    private static readonly object CrashGate = new();
 
     private static void LogLifecycle(string message, Exception? ex = null)
     {
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "ZnakScanBridge",
-                "logs");
+            var dir = LogDirectory;
             Directory.CreateDirectory(dir);
             var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} LIFECYCLE pid={Environment.ProcessId} " +
                        $"thread={Environment.CurrentManagedThreadId} {message}";
@@ -338,7 +423,9 @@ internal static class Program
                 line += $" | {ex.GetType().Name}: {ex.Message}\n{ex}";
             lock (LifecycleGate)
             {
-                for (var attempt = 0; attempt < 3; attempt++)
+                // A previous process may still be flushing the same file during an
+                // update restart: retry long enough to lose nothing.
+                for (var attempt = 0; attempt < 5; attempt++)
                 {
                     try
                     {
@@ -346,9 +433,9 @@ internal static class Program
                             line + Environment.NewLine, System.Text.Encoding.UTF8);
                         return;
                     }
-                    catch (IOException) when (attempt < 2)
+                    catch (IOException) when (attempt < 4)
                     {
-                        Thread.Sleep(20);
+                        Thread.Sleep(200);
                     }
                 }
             }
@@ -360,18 +447,50 @@ internal static class Program
     {
         if (ex is null)
             return;
+
+        var stamp = DateTimeOffset.Now;
+        string record;
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "ZnakScanBridge",
-                "logs");
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, $"crash-{DateTime.Now:yyyyMMdd}.log"),
-                $"{DateTime.Now:O} {ex}\n\n");
-            LogLifecycle("Crash recorded", ex);
+            record = BuildCrashRecord(ex, stamp);
         }
-        catch { /* ignore */ }
+        catch
+        {
+            record = $"{stamp:O} pid={Environment.ProcessId}\n{ex}\n\n";
+        }
+
+        lock (CrashGate)
+        {
+            var dir = LogDirectory;
+            var fileName = $"crash-{stamp:yyyyMMdd}.log";
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    File.AppendAllText(Path.Combine(dir, fileName), record + Environment.NewLine,
+                        System.Text.Encoding.UTF8);
+                    LogLifecycle("Crash recorded: " + fileName);
+                    return;
+                }
+                catch (Exception writeError) when (attempt < 4)
+                {
+                    _ = writeError;
+                    Thread.Sleep(200);
+                }
+                catch { break; }
+            }
+
+            // The AppData log may be locked by the exiting instance: keep a copy in %TEMP%.
+            try
+            {
+                var fallback = Path.Combine(Path.GetTempPath(),
+                    $"ZnakScanBridge-crash-{Environment.ProcessId}-{stamp:yyyyMMdd-HHmmss}.log");
+                File.AppendAllText(fallback, record + Environment.NewLine, System.Text.Encoding.UTF8);
+                LogLifecycle("Crash recorded (fallback): " + fallback);
+            }
+            catch { /* nothing else we can do */ }
+        }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

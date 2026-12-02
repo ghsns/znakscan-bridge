@@ -90,6 +90,33 @@ config/state/relay-state/error-queue и журналы в выбранную п�
 достаточно держать `config.json` рядом с exe и запускать без параметров.
 
 
+## Что нового в 1.3.16
+
+- **1С сама забирает результат задания-сбора.** Новый `GET /scan/task?request_id=…`
+  с `X-Scan-Key` отвечает `pending/claimed/done/consumed/missing`, отдаёт
+  `package_id`, имя файла запроса, заголовок и готовый CSV в `result.content`
+  (до 4 МБ; больше — `content:null` и `truncated:true`). Ответ на неизвестный
+  `request_id` — `200` со `status:"missing"`, чтобы опрос не путал «нет задания»
+  с ошибкой. Коды 401/403/405 — как у остальных `/scan*`.
+- **`DELETE /scan/task?request_id=…` — «забрал и удалил».** Удаляется только
+  `Out\result_collect_…` этого запроса; файл задания в `In`, `Processed` и чужие
+  результаты не трогаются. Пакет остаётся в `state.json` с `ConsumedAt`, поэтому
+  повторный `DELETE` отвечает `200 {ok:true,already:true}`, а `GET` — `consumed`.
+  Ещё не готовый результат — `409 not_ready` со статусом, неизвестный запрос —
+  `404 not_found`, занятый файл — `500 delete_failed`.
+- **Видно, какой телефон взял задание и какой прислал результат.** В ответе
+  `GET /scan/task` появились `claimed` и `result_by` — ровно `{id,name,at}` без
+  токенов. `PackageState` хранит `ResultById`/`ResultByName`/`ResultAt`; relay
+  пишет id сессии `relay:<sid>` и имя телефона, локальный телефон — `X-Device-Id`
+  и `X-Device-Name`. Старые `state.json` читаются: у прежних результатов нет
+  отправителя, `result_by` будет `null`.
+- **`GET /scan/phones` — список телефонов для 1С.** Локальные (paired) и
+  интернет-сессии (relay) в одном списке: `id`, `name`, `source`
+  (`local`/`relay`), `online`, `last_seen`. `id` совпадает с `claimed.id` и
+  `result_by.id`; токены, ключи, SAS и адреса не отдаются. Телефон, чья сессия
+  уже удалена, остаётся в списке с `online:false` — по истории очереди.
+- Тесты: **542 Core + 67 App**.
+
 ## Что нового в 1.3.15
 
 - **`Out\result.csv` больше не создаётся.** Режим совместимости со старыми
@@ -765,7 +792,10 @@ Authorization: Bearer <token>
 | GET | `/scan/next?after=…&wait=…&limit=…` | `X-Scan-Key`, только loopback | long-poll очереди сканов |
 | GET | `/scan/state` | `X-Scan-Key`, только loopback | `{count, earliest_id, latest_id}` |
 | GET | `/scan/info` | `X-Scan-Key`, только loopback | версия, пути In/Out/Processed, порт, relay |
+| GET | `/scan/phones` | `X-Scan-Key`, только loopback | телефоны: `id`, `name`, `source`, `online`, `last_seen` |
 | POST | `/scan/task` | `X-Scan-Key`, только loopback | создать задание-сбор по HTTP (JSON ≤ 64 КБ) |
+| GET | `/scan/task?request_id=…` | `X-Scan-Key`, только loopback | статус сбора, кто взял/прислал, CSV результата |
+| DELETE | `/scan/task?request_id=…` | `X-Scan-Key`, только loopback | забрать результат и пометить пакет `consumed` |
 | POST | `/pair` | одноразовый тикет `{ticket}` или 6-значный код в теле | по тикету/коду → `{ok, paired, token, device, server}` |
 | GET | `/pair?c=…` | одноразовый тикет в query | HTML-страница «QR действует»; `Accept: application/json` → JSON и выдача токена |
 | GET | `/pair?token=…` | только при `allowLegacyPairToken=true` | старый путь с мастер-токеном |
@@ -899,6 +929,128 @@ curl -s -X POST http://127.0.0.1:8737/scan/task \
 это работает, но надёжнее выделить отдельную папку (например,
 `C:\ZnakScan\In`) или отдельный экземпляр Bridge, чтобы HTTP-задания и выгрузки
 1С не смешивались.
+
+### GET /scan/task — статус и результат сбора
+
+```bash
+curl -s "http://127.0.0.1:8737/scan/task?request_id=%D0%A3%D0%9F%D0%94-123" \
+  -H "X-Scan-Key: <scanApiKey>"
+```
+
+```json
+{"ok":true,"request_id":"УПД-123","status":"done",
+ "package_id":"pkg_1a2b3c4d5e6f7a8b",
+ "file":"collect_УПД-123_20261202-101500.json",
+ "title":"Приёмка 02.12",
+ "claimed":{"id":"relay:3f9c…","name":"Телефон 1 (интернет)","at":"2026-12-02T10:15:02+00:00"},
+ "result_by":{"id":"relay:3f9c…","name":"Телефон 1","at":"2026-12-02T10:20:30+00:00"},
+ "result":{"file":"result_collect_УПД-123_20261202-102030.csv",
+           "size":1234,"sha256":"9f2c…","content":"# task;collect_…\ncode,gtin,…\n"}}
+```
+
+| `status` | Значение |
+| --- | --- |
+| `pending` | задание создано, телефон ещё не взял |
+| `claimed` | телефон взял, результата пока нет |
+| `done` | результат есть, файл лежит в `Out`; отдаётся `result` |
+| `consumed` | результат уже забран/удалён (или файла больше нет) |
+| `missing` | задания с таким `request_id` нет — это **200**, не 404 |
+
+* `package_id` — пакет очереди Bridge; `file` — имя файла запроса в `In`
+  (`collect_…json`), `title` — заголовок из запроса.
+* `claimed` — кто взял: `id` телефона, отображаемое имя, время. `null`, пока
+  никто не взял. `result_by` — кто прислал результат, в том же виде; `null`,
+  если результат неизвестен (например, сохранён до 1.3.16). Токенов и ключей в
+  этих объектах нет. Для интернет-режима `id` = `relay:<sid>` — тот же id, что
+  в `GET /scan/phones`; для локального телефона — его `X-Device-Id`.
+* `result.content` — текст CSV в UTF-8 (BOM снимается). Файл больше 4 МБ в ответ
+  не встраивается: `content:null` и `"truncated":true`, а файл можно забрать
+  через `GET /task/file` (с мастер-токеном) или дождаться `DELETE`.
+* `done` без файла (удалён вручную или по `outRetentionDays`) отдаётся как
+  `consumed` с `result:null`.
+* Пути пользователя, размеры чужих файлов и секреты в ответ не попадают.
+
+| Код | `error` | Когда |
+| --- | --- | --- |
+| 200 | — | статус получен, в том числе `missing` |
+| 400 | `request_id_required` | нет `request_id` в query |
+| 400 | `bad_request_id` | `request_id` недопустим (`/`, `\`, `..`, > 64) |
+| 401 | `unauthorized` | нет/неверный `X-Scan-Key` |
+| 403 | `loopback_only` | запрос не с 127.0.0.1/::1 |
+| 405 | `method_not_allowed` | не GET/POST/DELETE |
+
+### DELETE /scan/task — забрать результат и закрыть запрос
+
+1С вызывает DELETE **после** того, как сохранила содержимое `result` к себе:
+
+```bash
+curl -s -X DELETE \
+  "http://127.0.0.1:8737/scan/task?request_id=%D0%A3%D0%9F%D0%94-123" \
+  -H "X-Scan-Key: <scanApiKey>"
+```
+
+```json
+{"ok":true,"request_id":"УПД-123","deleted":true,
+ "file":"result_collect_УПД-123_20261202-102030.csv"}
+```
+
+* Удаляется **только** результат этого `request_id` —
+  `Out\result_collect_…` (csv/json). Файл запроса в `In`, `Processed`, задания и
+  результаты других запросов не трогаются.
+* Пакет не удаляется из `state.json`: ставится `ConsumedAt`, поэтому история и
+  повторный вызов работают. Повторный DELETE — `200`:
+  `{"ok":true,"request_id":"…","deleted":false,"already":true}`.
+* `GET` после DELETE показывает `status:"consumed"`, `result:null`, а
+  `claimed`/`result_by` сохраняются — видно, кто взял и кто прислал.
+
+| Код | `error` | Когда |
+| --- | --- | --- |
+| 200 | — | файл удалён (`deleted:true`) или уже был забран (`already:true`) |
+| 400 | `request_id_required` / `bad_request_id` | как у GET |
+| 401 | `unauthorized` | нет/неверный `X-Scan-Key` |
+| 403 | `loopback_only` | запрос не с 127.0.0.1/::1 |
+| 404 | `not_found` | задания с таким `request_id` нет |
+| 409 | `not_ready` | результат ещё не пришёл; в ответе `status` (`pending`/`claimed`/`missing`) |
+| 500 | `delete_failed` | файл занят или не удалился; в ответе `detail` |
+| 405 | `method_not_allowed` | не GET/POST/DELETE |
+
+### GET /scan/phones — телефоны для 1С
+
+```bash
+curl -s http://127.0.0.1:8737/scan/phones -H "X-Scan-Key: <scanApiKey>"
+```
+
+```json
+{"ok":true,"phones":[
+ {"id":"phone-A","name":"Касса 1","source":"local","online":true,
+  "last_seen":"2026-12-02T10:21:05+00:00"},
+ {"id":"relay:3f9c…","name":"Телефон 1","source":"relay","online":true,
+  "last_seen":"2026-12-02T10:20:30+00:00"},
+ {"id":"relay:aa11…","name":"Старый телефон","source":"relay","online":false,
+  "last_seen":"2026-12-01T18:00:00+00:00"}]}
+```
+
+* `id` совпадает с `claimed.id`/`result_by.id` в `GET /scan/task`, поэтому 1С
+  может сопоставить задание и телефон. Имя в `claimed` для relay может
+  содержать суффикс «(интернет)», а в этом списке — чистое имя телефона.
+* `source` — `local` (пара по LAN, id = `X-Device-Id`) или `relay` (интернет,
+  id = `relay:<sid>`).
+* `online` для `local` — телефон обращался к Bridge последние 2 минуты
+  (`last_seen` обновляется при каждом запросе с токеном); для `relay` — телефон
+  вошёл в сессию (`phonePublicKey`), сессия не истекла и интернет-режим включён.
+* Телефон, чья relay-сессия удалена/отозвана, остаётся в списке с
+  `online:false` — id берётся из истории очереди, чтобы старые `claimed`/
+  `result_by` оставались понятными.
+* В ответе только `id`/`name`/`source`/`online`/`last_seen`: токены, ключи,
+  SAS, хеши токенов и IP-адреса не отдаются. Телефоны без стабильного id
+  (очень старые пары) пропускаются.
+
+| Код | `error` | Когда |
+| --- | --- | --- |
+| 200 | — | список (возможно пустой: `"phones":[]`) |
+| 401 | `unauthorized` | нет/неверный `X-Scan-Key` |
+| 403 | `loopback_only` | запрос не с 127.0.0.1/::1 |
+| 405 | `method_not_allowed` | не GET |
 
 ### POST /pair
 

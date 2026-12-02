@@ -735,7 +735,7 @@ public sealed class RelaySessionWorker : IDisposable
         {
             var outcome = _tasks.SaveResult(
                 payload.TaskId, payload.TaskName, data, safeName, payload.ContentType,
-                "relay", "Интернет", payload.RequestId);
+                OwnerId, DisplayName, payload.RequestId);
             if (outcome.Status == ResultStatus.Error)
             {
                 _log.Warn("Relay: не удалось сохранить результат (файл занят); повторю позже.");

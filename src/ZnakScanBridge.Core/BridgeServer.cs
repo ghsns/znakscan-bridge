@@ -376,7 +376,7 @@ public sealed class BridgeServer : IDisposable
                 return;
             }
 
-            if (path is "/scan" or "/scan/next" or "/scan/state" or "/scan/info" or "/scan/task")
+            if (path is "/scan" or "/scan/next" or "/scan/state" or "/scan/info" or "/scan/task" or "/scan/phones")
             {
                 if (!IsLoopbackRequest(context))
                 {
@@ -414,10 +414,34 @@ public sealed class BridgeServer : IDisposable
                     return;
                 }
 
+                if (path == "/scan/phones")
+                {
+                    if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                    await HandleScanPhonesAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
                 if (path == "/scan/task")
                 {
-                    if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
-                    await HandleScanTaskPostAsync(context, ip).ConfigureAwait(false);
+                    if (method == "POST")
+                    {
+                        await HandleScanTaskPostAsync(context, ip).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "GET")
+                    {
+                        await HandleScanTaskGetAsync(context, ip).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "DELETE")
+                    {
+                        await HandleScanTaskDeleteAsync(context, ip).ConfigureAwait(false);
+                        return;
+                    }
+
+                    await MethodNotAllowedAsync(context, "GET, POST, DELETE").ConfigureAwait(false);
                     return;
                 }
 
@@ -848,9 +872,150 @@ public sealed class BridgeServer : IDisposable
         }).ConfigureAwait(false);
     }
 
+    private sealed record PhoneEntry(string Id, string Name, string Source, bool Online, DateTimeOffset? LastSeen);
+
     /// <summary>
-    /// Relay is usable when there is a valid HTTP(S) address and any relay
-    /// credentials: the legacy shared <c>X-Bridge-Key</c> (v1), the per-device
+    /// Phones 1С may see in <c>claimed.id</c>/<c>result_by.id</c>: local paired
+    /// devices and relay sessions, plus identities left in queue history after a
+    /// session was removed. Only id, name, source, online and last_seen are told;
+    /// tokens, keys, SAS and addresses never leave the Bridge. <c>online</c> for a
+    /// local phone means seen within 2 minutes; for relay — the phone joined the
+    /// session and the session is not expired/disabled.
+    /// </summary>
+    private async Task HandleScanPhonesAsync(HttpListenerContext context)
+    {
+        var cfg = _config.Current;
+        var now = DateTimeOffset.UtcNow;
+        var onlineWindow = TimeSpan.FromMinutes(2);
+        var relayRuntime = ReadRelayRuntime();
+
+        var history = new Dictionary<string, PhoneActivity>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _tasks.GetPhoneActivity())
+            history[item.Id] = item;
+
+        var phones = new List<PhoneEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var device in cfg.PairedDevices)
+        {
+            var id = (device.Id ?? "").Trim();
+            if (id.Length == 0 || !seen.Add(id))
+                continue;
+
+            var last = device.LastSeenAt;
+            phones.Add(new PhoneEntry(
+                id,
+                PhoneNameOr(device.Name),
+                "local",
+                last is { } seenAt && now - seenAt <= onlineWindow,
+                last));
+        }
+
+        foreach (var session in cfg.RelaySessions)
+        {
+            var sid = (session.Sid ?? "").Trim();
+            if (sid.Length == 0)
+                continue;
+
+            var id = "relay:" + sid;
+            if (!seen.Add(id))
+                continue;
+
+            relayRuntime.TryGetValue(sid, out var runtime);
+            var connected = runtime is not null && !string.IsNullOrWhiteSpace(runtime.PhonePublicKey);
+            var expired = session.ExpiresAt != default && session.ExpiresAt <= now;
+
+            DateTimeOffset? last = runtime?.LastTransferAt;
+            if (last is null && history.TryGetValue(id, out var item))
+                last = item.LastSeenAt;
+
+            phones.Add(new PhoneEntry(
+                id,
+                PhoneNameOr(session.Name),
+                "relay",
+                cfg.RelayEnabled && connected && !expired,
+                last));
+        }
+
+        // Revoked/removed phones stay visible with their historical id, so a
+        // claimed.id from an old package is still explainable. IP-as-id claims of
+        // very old clients are skipped: they are not stable phone identities.
+        foreach (var item in history.Values)
+        {
+            var id = item.Id.Trim();
+            if (id.Length == 0 || seen.Contains(id) || IPAddress.TryParse(id, out _))
+                continue;
+            // Internal placeholders of the queue, not real phones.
+            if (string.Equals(id, "result", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "unknown", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var source = id.StartsWith("relay:", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(id, TaskStore.RelayDevice, StringComparison.OrdinalIgnoreCase)
+                ? "relay"
+                : "local";
+
+            phones.Add(new PhoneEntry(id, PhoneNameOr(item.Name), source, false, item.LastSeenAt));
+        }
+
+        var ordered = phones
+            .OrderByDescending(p => p.Online)
+            .ThenBy(p => p.Source, StringComparer.Ordinal)
+            .ThenBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase)
+            .Select(p => new Dictionary<string, object?>
+            {
+                ["id"] = p.Id,
+                ["name"] = p.Name,
+                ["source"] = p.Source,
+                ["online"] = p.Online,
+                ["last_seen"] = p.LastSeen,
+            })
+            .ToArray();
+
+        await WriteJsonAsync(context, 200, new { ok = true, phones = ordered }).ConfigureAwait(false);
+    }
+
+    private static string PhoneNameOr(string? name) =>
+        string.IsNullOrWhiteSpace(name) ? "Телефон" : name.Trim();
+
+    /// <summary>
+    /// Read-only view of relay-state.json: which session has a joined phone
+    /// (<c>phonePublicKey</c>) and when it last moved data. Never writes or repairs
+    /// the file — the relay owns it.
+    /// </summary>
+    private Dictionary<string, RelayRuntimeState> ReadRelayRuntime()
+    {
+        var result = new Dictionary<string, RelayRuntimeState>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!File.Exists(_config.RelayStatePath))
+                return result;
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(_config.RelayStatePath));
+            if (!doc.RootElement.TryGetProperty("sessions", out var sessions) ||
+                sessions.ValueKind != JsonValueKind.Object)
+                return result;
+
+            foreach (var property in sessions.EnumerateObject())
+            {
+                var sid = (property.Name ?? "").Trim();
+                if (sid.Length == 0)
+                    continue;
+                var state = property.Value.Deserialize<RelayRuntimeState>(JsonDefaults.Config);
+                if (state is not null)
+                    result[sid] = state;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Diagnostics must never fail because of a half-written state file.
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Relay is usable when there is a valid HTTP(S) address and any relay    /// credentials: the legacy shared <c>X-Bridge-Key</c> (v1), the per-device
     /// secret (v2) or at least one stored v2 session with its keys. Sessions and
     /// the device secret are protected by DPAPI at rest; no secret is returned —
     /// only the flag.
@@ -1128,6 +1293,207 @@ public sealed class BridgeServer : IDisposable
         ["request_id"] = requestId,
         ["package_id"] = packageId,
     };
+
+    /// <summary>Upper bound for result.content inlined into GET /scan/task (4 MB).</summary>
+    internal const int MaxInlineResultBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// 1С polls a collect request by its own <c>request_id</c>: pending → claimed →
+    /// done → consumed. A missing request is 200 with <c>status:"missing"</c>, so a
+    /// poller never has to treat 404 as a failure. Only the request file name, size,
+    /// SHA-256 and the CSV text are returned — never user paths or secrets.
+    /// </summary>
+    private async Task HandleScanTaskGetAsync(HttpListenerContext context, string ip)
+    {
+        if (!TryReadCollectRequestId(context, out var requestId, out var error, out var detail))
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error,
+                detail,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        var snapshot = _tasks.GetCollect(requestId!);
+        Dictionary<string, object?>? result = null;
+        if (snapshot.Status == CollectStatus.Done && snapshot.ResultPath is { } resultPath)
+        {
+            var (content, truncated) = ReadResultContent(resultPath);
+            result = new Dictionary<string, object?>
+            {
+                ["file"] = snapshot.ResultFile,
+                ["size"] = snapshot.ResultSize,
+                ["sha256"] = snapshot.ResultSha256,
+                ["content"] = content,
+            };
+            if (truncated)
+                result["truncated"] = true;
+        }
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["request_id"] = snapshot.RequestId ?? requestId,
+            ["status"] = snapshot.Status,
+            ["package_id"] = snapshot.PackageId,
+            ["file"] = snapshot.File,
+            ["title"] = snapshot.Title,
+            ["claimed"] = PhoneRefDto(snapshot.Claimed),
+            ["result_by"] = PhoneRefDto(snapshot.ResultBy),
+            ["result"] = result,
+        };
+
+        await WriteJsonAsync(context, 200, payload).ConfigureAwait(false);
+    }
+
+    /// <summary>Exactly id/name/at: no token, key or address ever leaves the Bridge.</summary>
+    private static Dictionary<string, object?>? PhoneRefDto(PhoneRef? phone) =>
+        phone is null
+            ? null
+            : new Dictionary<string, object?>
+            {
+                ["id"] = phone.Id,
+                ["name"] = phone.Name,
+                ["at"] = phone.At,
+            };
+
+    /// <summary>
+    /// 1С processed the result: remove exactly that <c>result_collect_…</c> file from
+    /// Out and mark the package consumed. Repeated delete is idempotent
+    /// (<c>already:true</c>); a request with no result yet is 409 <c>not_ready</c>.
+    /// The request file in In, Processed and other results are never touched.
+    /// </summary>
+    private async Task HandleScanTaskDeleteAsync(HttpListenerContext context, string ip)
+    {
+        if (!TryReadCollectRequestId(context, out var requestId, out var error, out var detail))
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error,
+                detail,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        var outcome = _tasks.ConsumeCollect(requestId!);
+        switch (outcome.Status)
+        {
+            case ConsumeStatus.Deleted:
+                _ops.Add("scan.task.consume", $"результат сбора «{outcome.RequestId ?? requestId}»", ip, true, path: outcome.File);
+                await WriteJsonAsync(context, 200, new Dictionary<string, object?>
+                {
+                    ["ok"] = true,
+                    ["request_id"] = outcome.RequestId ?? requestId,
+                    ["deleted"] = true,
+                    ["file"] = outcome.File,
+                }).ConfigureAwait(false);
+                return;
+
+            case ConsumeStatus.Already:
+                await WriteJsonAsync(context, 200, new Dictionary<string, object?>
+                {
+                    ["ok"] = true,
+                    ["request_id"] = outcome.RequestId ?? requestId,
+                    ["deleted"] = false,
+                    ["already"] = true,
+                    ["file"] = outcome.File,
+                }).ConfigureAwait(false);
+                return;
+
+            case ConsumeStatus.NotReady:
+                await WriteJsonAsync(context, 409, new
+                {
+                    ok = false,
+                    error = "not_ready",
+                    request_id = outcome.RequestId ?? requestId,
+                    status = outcome.PackageStatus,
+                }).ConfigureAwait(false);
+                return;
+
+            case ConsumeStatus.Failed:
+                await WriteJsonAsync(context, 500, new
+                {
+                    ok = false,
+                    error = "delete_failed",
+                    request_id = outcome.RequestId ?? requestId,
+                    detail = outcome.Detail,
+                }).ConfigureAwait(false);
+                return;
+
+            default:
+                await WriteJsonAsync(context, 404, new
+                {
+                    ok = false,
+                    error = "not_found",
+                    request_id = outcome.RequestId ?? requestId,
+                }).ConfigureAwait(false);
+                return;
+        }
+    }
+
+    private static bool TryReadCollectRequestId(
+        HttpListenerContext context,
+        out string? requestId,
+        out string? error,
+        out string? detail)
+    {
+        requestId = null;
+        error = null;
+        detail = null;
+
+        var raw = context.Request.QueryString["request_id"];
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            error = "request_id_required";
+            return false;
+        }
+
+        if (!CollectTask.TryNormalizeRequestId(raw, out var id, out var idError) || id is null)
+        {
+            error = "bad_request_id";
+            detail = idError;
+            return false;
+        }
+
+        requestId = id;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the result CSV as UTF-8 (BOM dropped when present). Files above
+    /// <see cref="MaxInlineResultBytes"/> are not inlined: content stays null and
+    /// the answer carries <c>truncated:true</c>.
+    /// </summary>
+    private static (string? Content, bool Truncated) ReadResultContent(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+            if (stream.Length > MaxInlineResultBytes)
+                return (null, true);
+
+            var bytes = new byte[(int)stream.Length];
+            var read = 0;
+            while (read < bytes.Length)
+            {
+                var chunk = stream.Read(bytes, read, bytes.Length - read);
+                if (chunk <= 0)
+                    break;
+                read += chunk;
+            }
+
+            var text = Encoding.UTF8.GetString(bytes, 0, read);
+            return (text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text, false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (null, false);
+        }
+    }
 
     /// <summary>
     /// Writes <c>collect_&lt;safe_id&gt;_&lt;yyyyMMdd-HHmmss&gt;.json</c> into In:
@@ -2359,6 +2725,8 @@ public sealed class BridgeServer : IDisposable
         kind = v.Kind,
         request_id = v.RequestId,
         title = v.Title,
+        consumed = v.Consumed,
+        consumed_at = v.ConsumedAt,
     };
 
     private static IReadOnlyList<object> SafeListFiles(string directory, int max)

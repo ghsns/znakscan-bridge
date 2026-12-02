@@ -37,6 +37,18 @@ public sealed class PackageState
     public DateTimeOffset? DoneAt { get; set; }
     public string? ProcessedPath { get; set; }
     public bool DeletedAfterProcess { get; set; }
+    /// <summary>
+    /// When 1С picked the collect result up through <c>DELETE /scan/task</c>.
+    /// The package itself stays in state.json (history and idempotent deletes);
+    /// only the result file in Out is removed. Null in older state.json files.
+    /// </summary>
+    public DateTimeOffset? ConsumedAt { get; set; }
+    /// <summary>Device id that sent the result (same form as ClaimedBy). Null in old state.json.</summary>
+    public string? ResultById { get; set; }
+    /// <summary>Operator-visible phone name that sent the result.</summary>
+    public string? ResultByName { get; set; }
+    /// <summary>When the result was saved (equal to ResultReceivedAt for new results).</summary>
+    public DateTimeOffset? ResultAt { get; set; }
 
     public PackageState Clone() => (PackageState)MemberwiseClone();
 }

@@ -18,7 +18,65 @@ public sealed record PackageView(
     string? Doc = null,
     string Kind = TaskKind.Task,
     string? RequestId = null,
-    string? Title = null);
+    string? Title = null,
+    bool Consumed = false,
+    DateTimeOffset? ConsumedAt = null,
+    string? ResultById = null,
+    string? ResultByName = null,
+    DateTimeOffset? ResultAt = null);
+
+/// <summary>
+/// Status of a collect request as seen by 1С through <c>GET /scan/task?request_id=…</c>.
+/// Unlike <see cref="PackageStatus"/>, a package whose result is available is
+/// reported as <see cref="Done"/> even before the local ack, and a deleted result
+/// is <see cref="Consumed"/> while the package itself stays in state.json.
+/// </summary>
+public static class CollectStatus
+{
+    public const string Pending = "pending";
+    public const string Claimed = "claimed";
+    public const string Done = "done";
+    public const string Consumed = "consumed";
+    public const string Missing = "missing";
+}
+
+/// <summary>Everything 1С may know about a collect request; never secrets or user paths.</summary>
+public sealed record CollectSnapshot(
+    string Status,
+    string? RequestId,
+    string? PackageId,
+    string? File,
+    string? Title,
+    PhoneRef? Claimed,
+    PhoneRef? ResultBy,
+    string? ResultFile,
+    long ResultSize,
+    string? ResultSha256,
+    /// <summary>Absolute path in Out; the HTTP layer does not expose it, it only reads the file.</summary>
+    string? ResultPath);
+
+/// <summary>Who took the request or sent the result: id, human name, when. No tokens.</summary>
+public sealed record PhoneRef(string? Id, string? Name, DateTimeOffset? At);
+
+/// <summary>Phone identity seen in queue history (claims and results).</summary>
+public sealed record PhoneActivity(string Id, string? Name, DateTimeOffset? LastSeenAt);
+
+public enum ConsumeStatus
+{
+    Deleted,
+    Already,
+    NotFound,
+    NotReady,
+    Failed,
+}
+
+public sealed record ConsumeOutcome(
+    ConsumeStatus Status,
+    string? RequestId,
+    string? File,
+    /// <summary>For <see cref="ConsumeStatus.NotReady"/>: pending/claimed/missing.</summary>
+    string? PackageStatus = null,
+    string? Detail = null);
 
 public sealed record PackageChange(
     IReadOnlyList<string> AddedPending,

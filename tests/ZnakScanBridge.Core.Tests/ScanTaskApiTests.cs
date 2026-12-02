@@ -40,7 +40,7 @@ public sealed class ScanTaskApiTests : IDisposable
         _server = new BridgeServer(_config, _tasks, _log, _ops, new BridgeServerOptions
         {
             ListenerPrefixes = new[] { _baseUrl },
-            Version = "1.3.14",
+            Version = "1.3.15",
         });
         Assert.True(_server.Start(), _server.LastError);
 
@@ -78,7 +78,7 @@ public sealed class ScanTaskApiTests : IDisposable
         var root = doc.RootElement;
 
         Assert.True(root.GetProperty("ok").GetBoolean());
-        Assert.Equal("1.3.14", root.GetProperty("version").GetString());
+        Assert.Equal("1.3.15", root.GetProperty("version").GetString());
         Assert.Equal(_tasks.InDir, root.GetProperty("in_dir").GetString());
         Assert.Equal(_tasks.OutDir, root.GetProperty("out_dir").GetString());
         Assert.Equal(_tasks.ProcessedDir, root.GetProperty("processed_dir").GetString());
@@ -110,6 +110,34 @@ public sealed class ScanTaskApiTests : IDisposable
 
         var text = await (await _client.GetAsync("scan/info")).Content.ReadAsStringAsync();
         Assert.DoesNotContain("bridge-key-for-test", text);
+    }
+
+    [Fact]
+    public async Task Info_ConfiguredForV2SessionWithoutLeakingSecrets()
+    {
+        var pair = RelayCrypto.CreateKeyPair();
+        var token = "v2." + new string('c', 32) + ".top-secret-token";
+        _config.Update(c =>
+        {
+            c.RelayBridgeKey = "";
+            c.RelaySessions.Add(new RelaySession
+            {
+                Sid = new string('c', 32),
+                Token = token,
+                PublicKey = pair.PublicKey,
+                PrivateKey = pair.PrivateKey,
+            });
+        });
+
+        var text = await (await _client.GetAsync("scan/info")).Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(text);
+        var relay = doc.RootElement.GetProperty("relay");
+        Assert.False(relay.GetProperty("enabled").GetBoolean());
+        Assert.True(relay.GetProperty("configured").GetBoolean());
+
+        Assert.DoesNotContain(token, text);
+        Assert.DoesNotContain(pair.PrivateKey, text);
+        Assert.DoesNotContain("privateKey", text, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

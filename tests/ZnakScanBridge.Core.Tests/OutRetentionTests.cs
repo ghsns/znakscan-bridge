@@ -39,21 +39,21 @@ public sealed class OutRetentionTests
     }
 
     [Fact]
-    public void ResultCsvAndReport_YoungerThanADay_AreProtected()
+    public void OldResultCsvIsDeletedLikeAnyOtherFile_ReportIsKept()
     {
         using var temp = new TempDir();
         var now = DateTimeOffset.UtcNow;
-        // Retention window is a day, but these names are 1С-facing: keep them while fresh.
-        var result = Write(temp.Path, "result.csv", now.AddHours(-23));
+        // No compatibility alias any more: an old result.csv has no special protection.
+        var result = Write(temp.Path, "result.csv", now.AddDays(-40));
+        var upload = Write(temp.Path, "upload_old.csv", now.AddDays(-40));
         var report = Write(temp.Path, "report.txt", now.AddMinutes(-10));
-        var stale = Write(temp.Path, "upload_old.csv", now.AddHours(-25));
 
-        var removed = OutRetention.Cleanup(temp.Path, 1, now);
+        var removed = OutRetention.Cleanup(temp.Path, 30, now);
 
-        Assert.Equal(1, removed);
-        Assert.True(File.Exists(result));
+        Assert.Equal(2, removed);
+        Assert.False(File.Exists(result));
+        Assert.False(File.Exists(upload));
         Assert.True(File.Exists(report));
-        Assert.False(File.Exists(stale));
     }
 
     [Fact]

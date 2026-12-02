@@ -114,12 +114,6 @@ public sealed class TaskStoreOptions
     public long MaxTaskFileBytes { get; init; } = 20 * 1024 * 1024;
     /// <summary>Meta-only collect request cap (JSON/CSV header, no code list).</summary>
     public long MaxCollectRequestBytes { get; init; } = CollectTask.MaxBytes;
-    /// <summary>
-    /// 1С compatibility: after ack copy the last result to <c>Out\result.csv</c>.
-    /// The task store also exposes a mutable <see cref="TaskStore.PublishResultAlias"/>.
-    /// </summary>
-    public bool PublishResultAlias { get; init; }
-    public string ResultAliasName { get; init; } = OutRetention.ResultAliasName;
     /// <summary>Test seam: runs after a task file is hashed, before it is re-checked for stability.</summary>
     public Action<string>? AfterHashForTests { get; init; }
 }

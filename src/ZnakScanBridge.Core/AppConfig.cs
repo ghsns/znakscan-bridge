@@ -25,11 +25,6 @@ public sealed class AppConfig
     public int ProcessedRetentionDays { get; set; } = 30;
     /// <summary>Delete files from Out after N days; 0 keeps them forever (not recommended: Out holds real codes).</summary>
     public int OutRetentionDays { get; set; } = 30;
-    /// <summary>
-    /// 1С compatibility mode: after ack the last result is copied to <c>Out\result.csv</c>,
-    /// because the processing reads exactly that name. On by default for the pilot.
-    /// </summary>
-    public bool CopyResultCsvFor1C { get; set; } = true;
     /// <summary>Restrict Out/Processed (and <see cref="SecuredExtraDirs"/>) to the current user and SYSTEM.</summary>
     public bool SecureFolders { get; set; } = true;
     /// <summary>Optional 1С service group granted modify on the secured folders («DOMAIN\Group»).</summary>

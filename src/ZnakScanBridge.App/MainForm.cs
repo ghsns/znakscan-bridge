@@ -9,6 +9,8 @@ internal sealed class MainForm : DpiForm
     private readonly Label _statusLabel;
     private readonly Panel _banner;
     private readonly Label _bannerLabel;
+    private readonly TabControl _mainTabs;
+    private readonly TabPage _connectionPage;
     private readonly Panel _updateBanner;
     private readonly Label _updateLabel;
     private readonly Button _networkButton;
@@ -46,6 +48,7 @@ internal sealed class MainForm : DpiForm
     private readonly ListView _recent;
     private readonly Button _releaseButton;
     private readonly CheckBox _relayEnabled;
+    private readonly CheckBox _lanDiscovery;
     private readonly Label _relayStatus;
     private readonly Label _relayCode;
     private readonly Label _relaySas;
@@ -221,7 +224,8 @@ internal sealed class MainForm : DpiForm
         bannerLayout.Controls.Add(_bannerLabel, 0, 0);
         bannerLayout.Controls.Add(_networkButton, 1, 0);
         _banner.Controls.Add(bannerLayout);
-        root.Controls.Add(_banner, 0, 2);
+        // The banner belongs to the local (Wi-Fi) connection page only: relay does
+        // not need inbound ports or administrator rights.
 
         var mainTabs = new TabControl { Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 4) };
         var connectionPage = new TabPage("Подключение по локальной сети") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
@@ -229,6 +233,8 @@ internal sealed class MainForm : DpiForm
         var queuePage = new TabPage("Очередь") { Padding = new Padding(8), BackColor = Color.White };
         var operationsPage = new TabPage("Операции") { Padding = new Padding(8), BackColor = Color.White };
         var settingsPage = new TabPage("Настройки") { AutoScroll = true, Padding = new Padding(8), BackColor = Color.White };
+        _mainTabs = mainTabs;
+        _connectionPage = connectionPage;
         mainTabs.TabPages.Add(connectionPage);
         mainTabs.TabPages.Add(relayPage);
         mainTabs.TabPages.Add(queuePage);
@@ -528,6 +534,7 @@ internal sealed class MainForm : DpiForm
             MultiSelect = false,
             HideSelection = false,
             HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            ShowItemToolTips = true,
             Height = 116,
             Width = 420,
             Margin = new Padding(0, 0, 0, 6),
@@ -536,7 +543,8 @@ internal sealed class MainForm : DpiForm
         _relayPhones.Columns.Add("Код", 78);
         _relayPhones.Columns.Add("Статус", 120);
         _relayPhones.Columns.Add("Сверка", 54);
-        _relayPhones.Columns.Add("Передача", 140);
+        _relayPhones.Columns.Add("Передача", 120);
+        _relayPhones.Columns.Add("Трафик", 135);
         _relayPhones.SelectedIndexChanged += OnRelayPhoneSelected;
         _toolTip.SetToolTip(_relayPhones,
             "Телефоны интернет-режима. У каждого свой код, QR и код сверки. " +
@@ -791,7 +799,22 @@ internal sealed class MainForm : DpiForm
         folderGroup.Controls.Add(folderLayout);
 
         // Pairing is the everyday view; folders moved to "Настройки".
+        _lanDiscovery = new CheckBox
+        {
+            Text = "Обнаружение в локальной сети (UDP 8738)",
+            AutoSize = true,
+            Dock = DockStyle.Top,
+            Margin = new Padding(0, 6, 0, 2),
+        };
+        _lanDiscovery.CheckedChanged += OnLanDiscoveryChanged;
+        _toolTip.SetToolTip(_lanDiscovery,
+            "Телефон находит компьютер по Wi-Fi автоматически. " +
+            "Если выключить, поиск по сети отключается; HTTP-сервер и связь через интернет работают как обычно.");
+        connectionPage.Controls.Add(_lanDiscovery);
+
         connectionPage.Controls.Add(pairGroup);
+        // Added last so Dock.Top puts it above the pairing block, only on this page.
+        connectionPage.Controls.Add(_banner);
 
         // Settings: only options that are not duplicated on the pairing pages.
         var settingsGroup = new GroupBox
@@ -1366,6 +1389,8 @@ internal sealed class MainForm : DpiForm
     {
         if (_banner.Visible)
         {
+            if (_mainTabs.TabPages.Contains(_connectionPage))
+                _mainTabs.SelectedTab = _connectionPage;
             _networkButton.Focus();
             _banner.BackColor = Color.FromArgb(253, 230, 138);
         }
@@ -1530,6 +1555,7 @@ internal sealed class MainForm : DpiForm
                 _retentionDays.Value = Math.Clamp(cfg.ProcessedRetentionDays,
                     (int)_retentionDays.Minimum, (int)_retentionDays.Maximum);
             if (_relayEnabled.Checked != cfg.RelayEnabled) _relayEnabled.Checked = cfg.RelayEnabled;
+            if (_lanDiscovery.Checked != cfg.LanDiscoveryEnabled) _lanDiscovery.Checked = cfg.LanDiscoveryEnabled;
             var sendToReady = SendToIntegration.PointsTo(Environment.ProcessPath ?? Application.ExecutablePath);
             if (_sendTo.Checked != sendToReady) _sendTo.Checked = sendToReady;
             SyncNotificationBoxes(cfg.Notifications ?? new NotificationSettings());
@@ -1720,7 +1746,8 @@ internal sealed class MainForm : DpiForm
             }
             else if (!lan)
             {
-                _bannerLabel.Text = "Нужен доступ по локальной сети — один раз, с правами администратора.";
+                _bannerLabel.Text = "Нужен доступ по локальной сети (Wi-Fi) — один раз, с правами администратора. " +
+                                    "Для связи через интернет не требуется.";
                 _networkButton.Text = "Разрешить сетевой доступ";
             }
             _networkButton.Enabled = !_networkBusy;
@@ -1968,6 +1995,7 @@ internal sealed class MainForm : DpiForm
                     item.SubItems.Add(phone.Status.LastTransferAt is { } at
                         ? $"{at.ToLocalTime():dd.MM HH:mm} · {phone.Status.LastTransferName}"
                         : "—");
+                    item.SubItems.Add(RelayTrafficText.Short(phone.Traffic));
                     item.ForeColor = phone.Status.State switch
                     {
                         RelayState.Connected => Color.FromArgb(22, 101, 52),
@@ -1986,7 +2014,29 @@ internal sealed class MainForm : DpiForm
             }
         }
 
+        UpdateRelayPhoneTraffic(phones);
         UpdateRelayPhoneSelection(phones);
+    }
+
+    /// <summary>Traffic changes every poll; update the cells without rebuilding rows.</summary>
+    private void UpdateRelayPhoneTraffic(IReadOnlyList<RelayPhone> phones)
+    {
+        var bySid = phones.ToDictionary(p => p.Sid, StringComparer.Ordinal);
+        foreach (ListViewItem item in _relayPhones.Items)
+        {
+            if (item.Tag is not string sid || !bySid.TryGetValue(sid, out var phone))
+                continue;
+
+            if (item.SubItems.Count > 5)
+                item.SubItems[5].Text = RelayTrafficText.Short(phone.Traffic);
+
+            var last = string.IsNullOrWhiteSpace(phone.Status.LastTransferName)
+                ? "Передач ещё не было."
+                : $"Последняя передача: {phone.Status.LastTransferName}";
+            item.ToolTipText =
+                $"{phone.Name}\n{RelayPhoneStateText(phone.Status)}\n{last}\n" +
+                RelayTrafficText.Detail(phone.Traffic);
+        }
     }
 
     private void UpdateRelayPhoneSelection(IReadOnlyList<RelayPhone> phones)
@@ -2048,6 +2098,17 @@ internal sealed class MainForm : DpiForm
             ApplyConfig(_app.Config.Current);
             RefreshUi();
         }
+    }
+
+    private void OnLanDiscoveryChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+
+        _app.Config.Update(c => c.LanDiscoveryEnabled = _lanDiscovery.Checked);
+        _app.Log.Info(_lanDiscovery.Checked
+            ? "Обнаружение в локальной сети включено."
+            : "Обнаружение в локальной сети выключено (UDP-анонс не отправляется).");
     }
 
     private void OnCheckRelayNow(object? sender, EventArgs e)

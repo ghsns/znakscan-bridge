@@ -51,8 +51,14 @@ public sealed class PairingResetTests
 
         Assert.True(store.Current.MinimizeToTrayOnClose);
         Assert.Equal(30, store.Current.ProcessedRetentionDays);
+        // LAN auto-discovery is on by default; relay fast window is 3 minutes.
+        Assert.True(store.Current.LanDiscoveryEnabled);
+        Assert.Equal(3, store.Current.RelayQrFastMinutes);
         // The master token in a QR is off for new installations.
         Assert.False(store.Current.AllowLegacyPairToken);
+
+        store.Update(c => c.RelayQrFastMinutes = 999);
+        Assert.Equal(60, store.Current.RelayQrFastMinutes);
 
         store.Update(c => c.ProcessedRetentionDays = 5000);
         Assert.Equal(3650, store.Current.ProcessedRetentionDays);

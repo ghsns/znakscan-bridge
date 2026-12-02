@@ -59,6 +59,13 @@ public sealed class AppConfig
     /// <summary>Local random secret used only to derive the relay pseudonym (never sent).</summary>
     public string RelayDeviceSecret { get; set; } = "";
     /// <summary>
+    /// Minutes after a QR/code is shown during which the poll window stays short (4 s)
+    /// so the join is noticed quickly. 0 disables the short window entirely.
+    /// </summary>
+    public int RelayQrFastMinutes { get; set; } = 3;
+    /// <summary>UDP broadcast auto-discovery on the local network (port 8738).</summary>
+    public bool LanDiscoveryEnabled { get; set; } = true;
+    /// <summary>
     /// Internet-mode phones. Each entry is an independent relay v2 session with its
     /// own code/QR and SAS, so several phones can work at once.
     /// </summary>

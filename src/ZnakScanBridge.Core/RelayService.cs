@@ -90,7 +90,7 @@ public sealed class RelayService : IDisposable
                 return _workers.Values
                     .OrderBy(w => w.Session.CreatedAt)
                     .ThenBy(w => w.Session.Sid, StringComparer.Ordinal)
-                    .Select(w => new RelayPhone(w.Sid, w.DisplayName, w.Status, w.Session.ExpiresAt))
+                    .Select(w => new RelayPhone(w.Sid, w.DisplayName, w.Status, w.Session.ExpiresAt, w.Traffic))
                     .ToArray();
             }
         }

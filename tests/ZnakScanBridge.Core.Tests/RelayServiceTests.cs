@@ -289,6 +289,73 @@ public sealed class RelayServiceTests
     }
 
     [Fact]
+    public void PollPolicy_AdaptiveWindow_ShortOnlyForFreshQr()
+    {
+        var policy = RelayPollPolicy.Default;
+        var window = TimeSpan.FromMinutes(3);
+
+        Assert.Equal(4, policy.WaitSeconds(false, false, TimeSpan.FromSeconds(5), window));
+        Assert.Equal(4, policy.WaitSeconds(false, false, TimeSpan.FromMinutes(2.9), window));
+        Assert.Equal(25, policy.WaitSeconds(false, false, TimeSpan.FromMinutes(3), window));
+        Assert.Equal(25, policy.WaitSeconds(false, false, TimeSpan.FromHours(2), window));
+
+        // A phone that ever joined never returns to the short window.
+        Assert.Equal(25, policy.WaitSeconds(true, false, TimeSpan.Zero, window));
+        Assert.Equal(25, policy.WaitSeconds(false, true, TimeSpan.Zero, window));
+
+        // Window disabled (0 minutes) means 25 s from the start.
+        Assert.Equal(25, policy.WaitSeconds(false, false, TimeSpan.Zero, TimeSpan.Zero));
+
+        // Negative clock skew is clamped to zero.
+        Assert.Equal(4, policy.WaitSeconds(false, false, TimeSpan.FromSeconds(-30), window));
+    }
+
+    [Fact]
+    public void TrafficMeter_CountsAllTimeHourAndMinute()
+    {
+        var meter = new RelayTrafficMeter();
+        var t0 = DateTimeOffset.FromUnixTimeSeconds(1_700_000_000);
+
+        meter.Record(100, 900, t0);
+        meter.Record(100, 900, t0.AddSeconds(10));
+        meter.Record(100, 900, t0.AddSeconds(20));
+
+        var now = meter.Snapshot(t0.AddSeconds(20));
+        Assert.Equal(3, now.TotalRequests);
+        Assert.Equal(3000, now.TotalBytes);
+        Assert.Equal(3, now.HourRequests);
+        Assert.Equal(3, now.MinuteRequests);
+
+        var later = meter.Snapshot(t0.AddSeconds(120));
+        Assert.Equal(0, later.MinuteRequests);
+        Assert.Equal(3, later.HourRequests);
+        Assert.Equal(3000, later.HourBytes);
+        Assert.Equal(3, later.TotalRequests);
+
+        var hourLater = meter.Snapshot(t0.AddHours(1).AddSeconds(120));
+        Assert.Equal(0, hourLater.HourRequests);
+        Assert.Equal(3, hourLater.TotalRequests);
+
+        Assert.Equal("—", RelayTrafficText.Short(default));
+        Assert.Contains("3/мин", RelayTrafficText.Short(now));
+    }
+
+    [Fact]
+    public async Task Phones_ExposeTrafficCounters()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+
+        var before = f.Relay.Phones.Single().Traffic;
+        await f.Relay.PollOnceAsync(CancellationToken.None);
+        var after = f.Relay.Phones.Single().Traffic;
+
+        Assert.True(after.TotalRequests > before.TotalRequests);
+        Assert.True(after.TotalBytes > 0);
+        Assert.True(after.MinuteRequests >= 1);
+    }
+
+    [Fact]
     public void PollPolicy_ShortWait_UntilPhoneKey_IsKnown()
     {
         var policy = RelayPollPolicy.Default;

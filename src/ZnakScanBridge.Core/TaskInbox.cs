@@ -22,7 +22,8 @@ public static class TaskInbox
     public static string TaskName(string fileName)
     {
         var name = Path.GetFileName(fileName);
-        // A file that already follows the task naming keeps its name.
+        // Any recognized task name (task*, accept_*, ship_*…) keeps its name; a
+        // random file gets the conventional `task_` prefix.
         if (FileNames.IsTaskFile(name))
             return name;
 

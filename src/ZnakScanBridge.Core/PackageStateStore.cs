@@ -28,6 +28,12 @@ public sealed class PackageState
     public long? ResultSize { get; set; }
     /// <summary>Document number from the task (`doc` column or `task_&lt;doc&gt;_&lt;ts&gt;` name).</summary>
     public string? Doc { get; set; }
+    /// <summary><see cref="TaskKind.Task"/> or <see cref="TaskKind.Collect"/> (meta-only request).</summary>
+    public string Kind { get; set; } = TaskKind.Task;
+    /// <summary>Collect request id from the In file, unique among active collect packages.</summary>
+    public string? RequestId { get; set; }
+    /// <summary>Optional human title of a collect request.</summary>
+    public string? Title { get; set; }
     public DateTimeOffset? DoneAt { get; set; }
     public string? ProcessedPath { get; set; }
     public bool DeletedAfterProcess { get; set; }

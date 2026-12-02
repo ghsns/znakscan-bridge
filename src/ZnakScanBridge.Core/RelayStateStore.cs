@@ -3,16 +3,23 @@ using System.Text.Json;
 namespace ZnakScanBridge.Core;
 
 /// <summary>
-/// Durable relay cursor/outbox. Contains ids and file names, never tokens,
-/// keys or file contents.
+/// Durable relay cursor/outbox for every internet-mode phone, kept in one
+/// <c>relay-state.json</c> as <c>{ sid: state }</c>. Contains ids and file names,
+/// never tokens, keys or file contents.
 /// </summary>
-public sealed class RelayStateStore
+public sealed class RelayStateFile
 {
+    private sealed class Model
+    {
+        public int Version { get; set; } = 2;
+        public Dictionary<string, RelayRuntimeState> Sessions { get; set; } = new(StringComparer.Ordinal);
+    }
+
     private readonly object _gate = new();
     private readonly string _path;
-    private RelayRuntimeState _state = new();
+    private Dictionary<string, RelayRuntimeState> _sessions = new(StringComparer.Ordinal);
 
-    public RelayStateStore(string path)
+    public RelayStateFile(string path)
     {
         _path = System.IO.Path.GetFullPath(path);
         Load();
@@ -20,31 +27,50 @@ public sealed class RelayStateStore
 
     public string Path => _path;
 
-    public RelayRuntimeState Current { get { lock (_gate) return _state.Clone(); } }
+    /// <summary>True when the file was in the ≤1.3.1 flat format and was rewritten.</summary>
+    public bool MigratedFromLegacy { get; private set; }
 
-    public void ResetForSession(string? sid, bool keepQueue)
+    /// <summary>Handle for one relay session (phone).</summary>
+    public RelayStateStore ForSession(string sid) => new(this, SessionKey(sid));
+
+    public RelayRuntimeState Current(string sid)
     {
+        var key = SessionKey(sid);
         lock (_gate)
         {
-            var queue = keepQueue ? _state.Queue.Distinct(StringComparer.Ordinal).ToList() : new List<string>();
-            _state = new RelayRuntimeState
+            return _sessions.TryGetValue(key, out var state) ? state.Clone() : new RelayRuntimeState { Sid = sid };
+        }
+    }
+
+    public void Update(string sid, Action<RelayRuntimeState> mutate)
+    {
+        var key = SessionKey(sid);
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(key, out var state))
             {
-                Sid = sid,
-                Queue = queue,
-            };
+                state = new RelayRuntimeState { Sid = sid };
+                _sessions[key] = state;
+            }
+
+            mutate(state);
+            Trim(state);
             SaveLocked();
         }
     }
 
-    public void Update(Action<RelayRuntimeState> mutate)
+    public void RemoveSession(string sid)
     {
+        var key = SessionKey(sid);
         lock (_gate)
         {
-            mutate(_state);
-            Trim(_state);
-            SaveLocked();
+            if (_sessions.Remove(key))
+                SaveLocked();
         }
     }
+
+    private static string SessionKey(string? sid) =>
+        string.IsNullOrWhiteSpace(sid) ? "" : sid.Trim().ToLowerInvariant();
 
     private void Load()
     {
@@ -54,15 +80,48 @@ public sealed class RelayStateStore
             {
                 if (!File.Exists(_path))
                     return;
+
                 var json = File.ReadAllText(_path);
-                var loaded = JsonSerializer.Deserialize<RelayRuntimeState>(json, JsonDefaults.Config);
-                if (loaded is not null)
-                    _state = loaded;
-                Trim(_state);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                    throw new JsonException("relay state must be an object");
+
+                if (root.TryGetProperty("sessions", out var sessions) &&
+                    sessions.ValueKind == JsonValueKind.Object)
+                {
+                    var model = JsonSerializer.Deserialize<Model>(json, JsonDefaults.Config);
+                    if (model?.Sessions is null)
+                        return;
+
+                    _sessions = new Dictionary<string, RelayRuntimeState>(StringComparer.Ordinal);
+                    foreach (var (sid, state) in model.Sessions)
+                    {
+                        if (state is null)
+                            continue;
+                        state.Sid ??= sid;
+                        Trim(state);
+                        _sessions[SessionKey(sid.Length > 0 ? sid : state.Sid)] = state;
+                    }
+                    return;
+                }
+
+                // ≤1.3.0 kept one session per file: migrate it to { sid: state }.
+                var legacy = JsonSerializer.Deserialize<RelayRuntimeState>(json, JsonDefaults.Config);
+                if (legacy is null)
+                    return;
+
+                Trim(legacy);
+                _sessions = new Dictionary<string, RelayRuntimeState>(StringComparer.Ordinal)
+                {
+                    [SessionKey(legacy.Sid)] = legacy,
+                };
+                MigratedFromLegacy = true;
+                SaveLocked();
             }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {
-                _state = new RelayRuntimeState();
+                _sessions = new Dictionary<string, RelayRuntimeState>(StringComparer.Ordinal);
                 TryDeleteBadFile();
             }
         }
@@ -75,7 +134,9 @@ public sealed class RelayStateStore
             var dir = System.IO.Path.GetDirectoryName(_path);
             if (!string.IsNullOrWhiteSpace(dir))
                 Directory.CreateDirectory(dir);
-            var json = JsonSerializer.Serialize(_state, JsonDefaults.Config);
+
+            var model = new Model { Sessions = _sessions };
+            var json = JsonSerializer.Serialize(model, JsonDefaults.Config);
             var tmp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
             File.WriteAllText(tmp, json);
             File.Move(tmp, _path, overwrite: true);
@@ -110,6 +171,26 @@ public sealed class RelayStateStore
     }
 }
 
+/// <summary>Typed handle for one relay session's runtime state inside <see cref="RelayStateFile"/>.</summary>
+public sealed class RelayStateStore
+{
+    private readonly RelayStateFile _file;
+    private readonly string _sid;
+
+    internal RelayStateStore(RelayStateFile file, string sid)
+    {
+        _file = file;
+        _sid = sid;
+    }
+
+    public string Path => _file.Path;
+    public string Sid => _sid;
+
+    public RelayRuntimeState Current => _file.Current(_sid);
+
+    public void Update(Action<RelayRuntimeState> mutate) => _file.Update(_sid, mutate);
+}
+
 public sealed class RelayRuntimeState
 {
     public string? Sid { get; set; }
@@ -123,6 +204,9 @@ public sealed class RelayRuntimeState
     public string? LastTransferName { get; set; }
     public string? LastTransferDirection { get; set; }
 
+    /// <summary>Last license status reported by the phone; informational only.</summary>
+    public RelayLicenseReport? License { get; set; }
+
     public RelayRuntimeState Clone() => new()
     {
         Sid = Sid,
@@ -135,5 +219,6 @@ public sealed class RelayRuntimeState
         LastTransferAt = LastTransferAt,
         LastTransferName = LastTransferName,
         LastTransferDirection = LastTransferDirection,
+        License = License,
     };
 }

@@ -5,7 +5,22 @@ namespace ZnakScanBridge.Core;
 public static class FileNames
 {
     public static readonly string[] AllowedExtensions = { ".csv", ".json" };
+    /// <summary>In-folder task files: fixed, documented prefixes only.</summary>
+    private static readonly string[] TaskPrefixes =
+    {
+        "task",
+        "collect",
+        "accept_", "приемка_", "приёмка_",
+        "ship_", "отгрузка_",
+        "invent_", "инвентаризация_",
+        "returns_", "возвраты_",
+    };
 
+    /// <summary>
+    /// True for a file that may be a task in In. Only the fixed scenario prefixes are
+    /// accepted (task/collect/accept/ship/invent/returns, latin and Cyrillic), plus
+    /// .csv/.json (and .txt for collect). Everything else is not a task.
+    /// </summary>
     public static bool IsTaskFile(string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName))
@@ -14,13 +29,39 @@ public static class FileNames
         var name = Path.GetFileName(fileName);
         if (!string.Equals(name, fileName, StringComparison.Ordinal))
             return false;
-        if (name.StartsWith("~$", StringComparison.Ordinal) || name.StartsWith('.'))
+        if (IsServiceName(name))
             return false;
-        if (!name.StartsWith("task", StringComparison.OrdinalIgnoreCase))
+
+        var hasPrefix = TaskPrefixes.Any(p => name.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+        if (!hasPrefix)
             return false;
 
         var ext = Path.GetExtension(name);
-        return AllowedExtensions.Any(e => string.Equals(e, ext, StringComparison.OrdinalIgnoreCase));
+        if (string.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(ext, ".json", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // A plain .txt is only a collect request (the old `collect*` convention).
+        return string.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase) &&
+               name.StartsWith("collect", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Office locks, hidden/partial downloads, thumbnails and similar noise.</summary>
+    private static bool IsServiceName(string name)
+    {
+        if (name.StartsWith("~$", StringComparison.Ordinal) ||
+            name.StartsWith('~') ||
+            name.StartsWith('.'))
+            return true;
+
+        if (string.Equals(name, "thumbs.db", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "desktop.ini", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var ext = Path.GetExtension(name);
+        return string.Equals(ext, ".tmp", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(ext, ".part", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(ext, ".crdownload", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool HasAllowedExtension(string? fileName)
@@ -77,6 +118,16 @@ public static class FileNames
     {
         var stem = SafeStem(TaskStem(taskFileName));
         return $"result_{stem}_{at.ToLocalTime():yyyyMMdd-HHmmss}";
+    }
+
+    /// <summary>
+    /// Collect result: <c>result_collect_&lt;request_id&gt;_&lt;yyyyMMdd-HHmmss&gt;</c>.
+    /// The request id is sanitized so it can never escape Out/.
+    /// </summary>
+    public static string BuildCollectResultBaseName(string? requestId, DateTimeOffset at)
+    {
+        var stem = SafeStem(string.IsNullOrWhiteSpace(requestId) ? "request" : requestId.Trim(), 48);
+        return $"result_collect_{stem}_{at.ToLocalTime():yyyyMMdd-HHmmss}";
     }
 
     /// <summary>

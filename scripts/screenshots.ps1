@@ -39,6 +39,10 @@ public class Shot32 {
 
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $OutDir = (Resolve-Path -LiteralPath (New-Item -ItemType Directory -Force $OutDir)).Path
+# File names carry the build version: 1.2.7 -> main-1.2.7-connection.png
+$versionInfo = (Get-Item -LiteralPath $Exe).VersionInfo
+$tag = if ($versionInfo.ProductVersion) { ($versionInfo.ProductVersion -split '[+-]')[0] } else { $versionInfo.FileVersion }
+if (-not $tag) { $tag = 'dev' }
 $roots = New-Object System.Collections.Generic.List[string]
 $procs = New-Object System.Collections.Generic.List[object]
 
@@ -52,14 +56,15 @@ function New-Root {
 }
 
 function Start-Bridge {
-    param([string]$Root, [string]$Tab = '', [string]$Scale = '', [string]$TrayMenuPath = '')
+    param([string]$Root, [string]$Tab = '', [string]$Scale = '', [string]$TrayMenuPath = '', [string]$Scroll = '')
 
-    foreach ($name in 'ZNAKSCAN_UI_TAB', 'ZNAKSCAN_UI_SCALE', 'ZNAKSCAN_UI_TRAY_MENU') {
+    foreach ($name in 'ZNAKSCAN_UI_TAB', 'ZNAKSCAN_UI_SCALE', 'ZNAKSCAN_UI_TRAY_MENU', 'ZNAKSCAN_UI_SCROLL') {
         Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
     }
     if ($Tab) { $env:ZNAKSCAN_UI_TAB = $Tab }
     if ($Scale) { $env:ZNAKSCAN_UI_SCALE = $Scale }
     if ($TrayMenuPath) { $env:ZNAKSCAN_UI_TRAY_MENU = $TrayMenuPath }
+    if ($Scroll) { $env:ZNAKSCAN_UI_SCROLL = $Scroll }
 
     $args = @(
         '--config', (Join-Path $Root 'config.json'),
@@ -68,7 +73,7 @@ function Start-Bridge {
         '--processed', (Join-Path $Root 'Processed')
     )
     $proc = Start-Process -FilePath $Exe -PassThru -ArgumentList $args
-    foreach ($name in 'ZNAKSCAN_UI_TAB', 'ZNAKSCAN_UI_SCALE', 'ZNAKSCAN_UI_TRAY_MENU') {
+    foreach ($name in 'ZNAKSCAN_UI_TAB', 'ZNAKSCAN_UI_SCALE', 'ZNAKSCAN_UI_TRAY_MENU', 'ZNAKSCAN_UI_SCROLL') {
         Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
     }
     $procs.Add($proc)
@@ -158,13 +163,14 @@ Write-Host "ZnakScan Bridge screenshots → $OutDir" -ForegroundColor Cyan
 Write-Host "  exe: $Exe"
 
 try {
-    # Main pages at the current DPI.
+    # Main pages at the current DPI. Settings is scrolled to the end so the
+    # «Уведомления» block (below folders and general) is visible.
     foreach ($page in @(
-            @{ Tab = ''; Name = 'main-1.2.5-connection.png' },
-            @{ Tab = 'relay'; Name = 'main-1.2.5-relay.png' },
-            @{ Tab = 'settings'; Name = 'main-1.2.5-settings.png' })) {
+            @{ Tab = ''; Name = "main-$tag-connection.png"; Scroll = '' },
+            @{ Tab = 'relay'; Name = "main-$tag-relay.png"; Scroll = '' },
+            @{ Tab = 'settings'; Name = "main-$tag-settings.png"; Scroll = 'end' })) {
         $root = New-Root
-        $p = Start-Bridge -Root $root -Tab $page.Tab
+        $p = Start-Bridge -Root $root -Tab $page.Tab -Scroll $page.Scroll
         try {
             Save-Window $p.MainWindowHandle (Join-Path $OutDir $page.Name)
         } finally {
@@ -182,8 +188,8 @@ try {
             Start-Sleep -Milliseconds 150
         }
         if (-not (Test-Path -LiteralPath $menuPath)) { throw 'Tray menu screenshot was not produced' }
-        Copy-Item -LiteralPath $menuPath -Destination (Join-Path $OutDir 'tray-1.2.5.png') -Force
-        Write-Host "  tray-1.2.5.png" -ForegroundColor DarkGray
+        Copy-Item -LiteralPath $menuPath -Destination (Join-Path $OutDir "tray-$tag.png") -Force
+        Write-Host "  tray-$tag.png" -ForegroundColor DarkGray
     } finally {
         Stop-Bridge $p
     }
@@ -205,7 +211,7 @@ try {
             }
         }
         if ($dialogHandle -eq [IntPtr]::Zero) { throw 'Close confirmation did not appear' }
-        Save-Window $dialogHandle (Join-Path $OutDir 'close-1.2.5.png')
+        Save-Window $dialogHandle (Join-Path $OutDir "close-$tag.png")
 
         $dialogElement = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
         $cancel = Find-Button $dialogElement 'Отмена'
@@ -222,7 +228,7 @@ try {
         $p = Start-Bridge -Root $root -Scale $scale
         try {
             $suffix = if ($scale -eq '1.5') { '150' } else { '200' }
-            Save-Window $p.MainWindowHandle (Join-Path $OutDir "main-1.2.5-connection-$suffix.png")
+            Save-Window $p.MainWindowHandle (Join-Path $OutDir "main-$tag-connection-$suffix.png")
         } finally {
             Stop-Bridge $p
         }
@@ -234,5 +240,6 @@ finally {
 }
 
 Write-Host 'Done.' -ForegroundColor Green
+
 
 

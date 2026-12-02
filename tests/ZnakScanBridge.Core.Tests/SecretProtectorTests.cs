@@ -71,30 +71,30 @@ public sealed class ConfigSecretTests
         store.Update(c =>
         {
             c.RelayEnabled = true;
-            c.RelaySession = new RelaySession
+            c.RelaySessions.Add(new RelaySession
             {
                 Sid = new string('a', 32),
                 Token = "v2." + new string('a', 32) + "." + new string('B', 43),
                 PublicKey = RelayCrypto.CreateKeyPair().PublicKey,
                 PrivateKey = RelayCrypto.CreateKeyPair().PrivateKey,
-            };
+            });
         });
         var expected = store.Current;
 
         var raw = ReadRaw(store.ConfigPath);
         Assert.DoesNotContain(created.Token, raw);
         Assert.Contains(SecretProtector.Prefix, raw);
-        Assert.DoesNotContain(expected.RelaySession!.PrivateKey, raw);
-        Assert.DoesNotContain(expected.RelaySession.Token, raw);
+        Assert.DoesNotContain(expected.RelaySessions[0].PrivateKey, raw);
+        Assert.DoesNotContain(expected.RelaySessions[0].Token, raw);
 
         var reloaded = new ConfigStore(store.ConfigPath, temp.Path);
         var config = reloaded.Load();
 
         Assert.Equal(expected.Token, config.Token);
         Assert.Equal(expected.RelayDeviceSecret, config.RelayDeviceSecret);
-        Assert.NotNull(config.RelaySession);
-        Assert.Equal(expected.RelaySession.PrivateKey, config.RelaySession!.PrivateKey);
-        Assert.Equal(expected.RelaySession.Token, config.RelaySession.Token);
+        var session = Assert.Single(config.RelaySessions);
+        Assert.Equal(expected.RelaySessions[0].PrivateKey, session.PrivateKey);
+        Assert.Equal(expected.RelaySessions[0].Token, session.Token);
         Assert.Empty(reloaded.Warnings);
     }
 
@@ -155,19 +155,19 @@ public sealed class ConfigSecretTests
         var path = temp.Combine("config.json");
         var pair = RelayCrypto.CreateKeyPair();
         var cfg = AppConfig.CreateDefault(temp.Path);
-        cfg.RelaySession = new RelaySession
+        cfg.RelaySessions.Add(new RelaySession
         {
             Sid = new string('a', 32),
             Token = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("x")),
             PublicKey = pair.PublicKey,
             PrivateKey = pair.PrivateKey,
-        };
+        });
         File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
 
         var store = new ConfigStore(path, temp.Path);
         var loaded = store.Load();
 
-        Assert.Null(loaded.RelaySession);
+        Assert.Empty(loaded.RelaySessions);
         Assert.Contains(store.Warnings, w => w.Contains("relay-сессии зашифрованы", StringComparison.OrdinalIgnoreCase));
     }
 }

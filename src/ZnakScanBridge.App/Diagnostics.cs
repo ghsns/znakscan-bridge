@@ -47,7 +47,7 @@ internal static class Diagnostics
         using var zip = ZipFile.Open(path, ZipArchiveMode.Create);
         WriteText(zip, "info.txt", Info(config, configPath));
         WriteText(zip, "README.txt",
-            "Отчёт ZnakScan Bridge.\r\n\r\n" +
+            "Отчёт " + AppInfo.Title + ".\r\n\r\n" +
             "Внутри: версия и настройки (без ключей), журналы работы и записи о сбоях.\r\n" +
             "Прикрепите этот файл к письму в поддержку.\r\n");
 
@@ -84,10 +84,10 @@ internal static class Diagnostics
     /// <summary>Opens the default mail app with the subject and a short body.</summary>
     public static void ComposeMail(string reportPath)
     {
-        var subject = Uri.EscapeDataString("ZnakScan Bridge: отчёт об ошибке");
+        var subject = Uri.EscapeDataString(AppInfo.Title + ": отчёт об ошибке");
         var body = Uri.EscapeDataString(
             "Здравствуйте!\r\n\r\n" +
-            "Прикладываю отчёт ZnakScan Bridge.\r\n" +
+            "Прикладываю отчёт " + AppInfo.Title + ".\r\n" +
             "Что делали и что пошло не так:\r\n\r\n\r\n" +
             "Файл отчёта: " + reportPath + "\r\n");
         try
@@ -106,7 +106,7 @@ internal static class Diagnostics
     private static string Info(AppConfig config, string configPath)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("ZnakScan Bridge — отчёт об ошибке");
+        sb.AppendLine(AppInfo.Title + " — отчёт об ошибке");
         sb.AppendLine("дата: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
         sb.AppendLine("версия: " + AppInfo.Version);
         sb.AppendLine("windows: " + Environment.OSVersion.VersionString + ", 64-bit=" +

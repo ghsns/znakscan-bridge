@@ -17,7 +17,7 @@ internal sealed class CloseChoiceForm : DpiForm
 {
     public CloseChoiceForm()
     {
-        Text = "ZnakScan Bridge";
+        Text = AppInfo.Title;
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;

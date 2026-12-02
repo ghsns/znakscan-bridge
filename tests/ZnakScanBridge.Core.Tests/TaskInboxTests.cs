@@ -96,6 +96,18 @@ public sealed class TaskInboxTests
     }
 
     [Fact]
+    public void KeepsScenarioPrefixName()
+    {
+        using var temp = new TempDir();
+        var src = WriteSource(temp, "accept_2026.csv", "code;name\n1;x\n");
+
+        var result = TaskInbox.Send(src, temp.Combine("In"));
+
+        Assert.Equal(TaskInboxStatus.Added, result.Status);
+        Assert.Equal("accept_2026.csv", System.IO.Path.GetFileName(result.Path));
+    }
+
+    [Fact]
     public void KeepsAnExistingTaskName()
     {
         using var temp = new TempDir();

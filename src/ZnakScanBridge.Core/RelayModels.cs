@@ -90,6 +90,16 @@ public sealed class RelayTaskPayload
 
     [JsonPropertyName("data_base64")]
     public string DataBase64 { get; set; } = "";
+
+    /// <summary><c>"collect"</c> for a meta-only «сбор кодов» request; null for a normal task.</summary>
+    [JsonPropertyName("kind")]
+    public string? Kind { get; set; }
+
+    [JsonPropertyName("request_id")]
+    public string? RequestId { get; set; }
+
+    [JsonPropertyName("title")]
+    public string? Title { get; set; }
 }
 
 /// <summary>Plaintext received inside a type=result envelope.</summary>
@@ -124,6 +134,10 @@ public sealed class RelayResultPayload
 
     [JsonPropertyName("summary")]
     public string? Summary { get; set; }
+
+    /// <summary>Collect request id the scanned codes belong to (collect tasks only).</summary>
+    [JsonPropertyName("request_id")]
+    public string? RequestId { get; set; }
 }
 
 public enum RelayState
@@ -144,11 +158,33 @@ public sealed record RelayStatus(
     string? LastTransferName,
     string? LastTransferDirection,
     int Queued,
-    bool Sparse = false)
+    bool Sparse = false,
+    string? Sas = null,
+    RelayLicenseReport? License = null)
 {
     public bool Enabled => State != RelayState.Disabled;
     public bool IsConnected => State == RelayState.Connected;
 }
+
+/// <summary>
+/// License status the phone reported over the relay (type="progress", kind="license").
+/// Information only: it never gates tasks, claims or the connection state.
+/// No account ids, purchases or other personal data are part of it.
+/// </summary>
+public sealed record RelayLicenseReport(
+    string Tier,
+    string? Source,
+    string? Plan,
+    DateTimeOffset? ExpiresAt,
+    DateTimeOffset? GraceUntil,
+    DateTimeOffset ReceivedAt);
+
+/// <summary>One phone (relay session) as shown in the main window.</summary>
+public sealed record RelayPhone(
+    string Sid,
+    string Name,
+    RelayStatus Status,
+    DateTimeOffset ExpiresAt);
 
 /// <summary>
 /// Long-poll cadence. Currently (with no messages and no files in In) the poller
@@ -156,6 +192,28 @@ public sealed record RelayStatus(
 /// </summary>
 public sealed record RelayPollPolicy(TimeSpan IdleAfter, TimeSpan SparseDelay)
 {
+    /// <summary>Upper bound accepted by relay for the <c>wait</c> parameter.</summary>
+    public const int MaxWaitSeconds = 25;
+
+    /// <summary>
+    /// Short window used while the phone is still unknown: relay reports the peer
+    /// key only in the response, so a full 25 s window would delay "Подключено"
+    /// almost that long after the phone joins.
+    /// </summary>
+    public const int DefaultWaitingPhoneWaitSeconds = 4;
+
     public static RelayPollPolicy Default { get; } =
         new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60));
+
+    /// <summary>Long-poll <c>wait</c> while the phone public key is not known yet.</summary>
+    public int WaitingPhoneWaitSeconds { get; init; } = DefaultWaitingPhoneWaitSeconds;
+
+    /// <summary>
+    /// Pure choice of the next long-poll window: short until <c>phone_pub</c> arrives,
+    /// full <see cref="MaxWaitSeconds"/> afterwards.
+    /// </summary>
+    public int WaitSecondsFor(string? phonePublicKey) =>
+        string.IsNullOrWhiteSpace(phonePublicKey)
+            ? Math.Clamp(WaitingPhoneWaitSeconds, 1, MaxWaitSeconds)
+            : MaxWaitSeconds;
 }

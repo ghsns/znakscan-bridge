@@ -75,6 +75,16 @@ public sealed class BridgeServerTests : IDisposable
         using var doc = await JsonAsync(response);
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
         Assert.Equal("test", doc.RootElement.GetProperty("version").GetString());
+        // API compatibility: the /health name field is not the user-facing name.
+        Assert.Equal(BridgeInfo.ProductName, doc.RootElement.GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task RootPage_ShowsHumanProductName_NotInternalOne()
+    {
+        var html = await _anon.GetStringAsync("");
+        Assert.Contains(BridgeInfo.UiProductName, html);
+        Assert.DoesNotContain(BridgeInfo.ProductName, html);
     }
 
     [Fact]
@@ -95,39 +105,148 @@ public sealed class BridgeServerTests : IDisposable
     }
 
     [Fact]
-    public async Task Pair_WithToken_RecordsDevice_AndNeverEchoesToken()
+    public async Task Pair_WithTicket_IssuesDeviceToken_AndNeverEchoesSharedToken()
     {
-        var token = _config.Current.Token;
-        var body = JsonSerializer.Serialize(new { token, device = "Pixel 7", platform = "android" });
+        var shared = _config.Current.Token;
+        var ticket = _server.Ticket.Current;
+        var body = JsonSerializer.Serialize(new { ticket, device = "Pixel 7", platform = "android" });
         using var content = new StringContent(body, Encoding.UTF8, "application/json");
 
         var response = await _anon.PostAsync("pair", content);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
         var text = await response.Content.ReadAsStringAsync();
-        Assert.DoesNotContain(token, text);
+        Assert.DoesNotContain(shared, text);
+        Assert.DoesNotContain(ticket, text);
         using var doc = JsonDocument.Parse(text);
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
         Assert.Equal("Pixel 7", doc.RootElement.GetProperty("device").GetProperty("name").GetString());
+        Assert.Equal("device", doc.RootElement.GetProperty("device").GetProperty("token_kind").GetString());
 
+        var deviceToken = doc.RootElement.GetProperty("token").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(deviceToken));
+        Assert.NotEqual(shared, deviceToken);
+
+        var pair = Assert.Single(_config.Current.PairedDevices);
+        Assert.Equal("Pixel 7", pair.Name);
+        Assert.StartsWith(DeviceTokens.HashPrefix, pair.TokenHash);
+        Assert.False(pair.Legacy);
+        Assert.DoesNotContain(deviceToken!, pair.TokenHash);
+
+        // The QR rotates right after a successful pairing: the used ticket dies.
+        Assert.NotEqual(ticket, _server.Ticket.Current);
+    }
+
+    [Fact]
+    public async Task Pair_WithSameTicketTwice_Is410AndIssuesNoSecondToken()
+    {
+        var ticket = _server.Ticket.Current;
+        using var first = new StringContent(
+            JsonSerializer.Serialize(new { ticket, device = "Pixel 7" }), Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await _anon.PostAsync("pair", first)).StatusCode);
+
+        using var second = new StringContent(
+            JsonSerializer.Serialize(new { ticket, device = "Copycat" }), Encoding.UTF8, "application/json");
+        var response = await _anon.PostAsync("pair", second);
+
+        Assert.Equal(HttpStatusCode.Gone, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("pair_ticket_used", doc.RootElement.GetProperty("error").GetString());
+        Assert.Contains("обновите QR", doc.RootElement.GetProperty("detail").GetString());
+        // Only the phone that scanned first is registered.
         Assert.Single(_config.Current.PairedDevices);
         Assert.Equal("Pixel 7", _config.Current.PairedDevices[0].Name);
     }
 
     [Fact]
-    public async Task Pair_WithBadToken_IsRejected()
+    public async Task Pair_WithExpiredTicket_Is410()
+    {
+        var port = TestFiles.FreeTcpPort();
+        var prefix = $"http://127.0.0.1:{port}/";
+        var clock = new TestClock();
+        using var ticket = new PairingTicket(TimeSpan.FromMinutes(5), clock, autoRotate: false);
+        using var server = new BridgeServer(_config, _tasks, _log, _ops, new BridgeServerOptions
+        {
+            ListenerPrefixes = new[] { prefix },
+            Version = "test",
+        }, pairingTicket: ticket);
+        Assert.True(server.Start(), server.LastError);
+
+        var old = ticket.Current;
+        clock.Advance(TimeSpan.FromMinutes(6));
+
+        using var client = new HttpClient { BaseAddress = new Uri(prefix), Timeout = TimeSpan.FromSeconds(10) };
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { ticket = old, device = "LatePhone" }),
+            Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("pair", content);
+
+        Assert.Equal(HttpStatusCode.Gone, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("pair_ticket_expired", doc.RootElement.GetProperty("error").GetString());
+        Assert.Empty(_config.Current.PairedDevices);
+    }
+
+    [Fact]
+    public async Task Pair_WithUnknownTicket_Is403()
+    {
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { ticket = "pt1_not-a-ticket-from-this-bridge" }),
+            Encoding.UTF8, "application/json");
+        var response = await _anon.PostAsync("pair", content);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("invalid_ticket", doc.RootElement.GetProperty("error").GetString());
+        Assert.Empty(_config.Current.PairedDevices);
+    }
+
+    [Fact]
+    public async Task Pair_WithSharedToken_IsDisabledByDefault()
+    {
+        Assert.False(_config.Current.AllowLegacyPairToken);
+        var body = JsonSerializer.Serialize(new { token = _config.Current.Token, device = "OldPhone" });
+        using var content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        var response = await _anon.PostAsync("pair", content);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("pair_legacy_disabled", doc.RootElement.GetProperty("error").GetString());
+        Assert.Empty(_config.Current.PairedDevices);
+    }
+
+    [Fact]
+    public async Task Pair_WithSharedToken_WorksWhenLegacyIsEnabled()
+    {
+        _config.Update(c => c.AllowLegacyPairToken = true);
+        var body = JsonSerializer.Serialize(new { token = _config.Current.Token, device = "OldPhone" });
+        using var content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        var response = await _anon.PostAsync("pair", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Single(_config.Current.PairedDevices);
+    }
+
+    [Fact]
+    public async Task Pair_WithUnknownToken_IsRejected()
     {
         using var content = new StringContent("{\"token\":\"wrong-token-12345678901234567890\"}",
             Encoding.UTF8, "application/json");
         var response = await _anon.PostAsync("pair", content);
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("invalid_token", doc.RootElement.GetProperty("error").GetString());
         Assert.Empty(_config.Current.PairedDevices);
     }
 
     [Fact]
     public async Task Pair_GetJson_ReturnsDevice()
     {
-        var url = $"pair?token={Uri.EscapeDataString(_config.Current.Token)}&format=json&device=TestPhone";
+        var url = $"pair?c={Uri.EscapeDataString(_server.Ticket.Current)}&format=json&device=TestPhone";
         var response = await _anon.GetAsync(url);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
@@ -138,32 +257,50 @@ public sealed class BridgeServerTests : IDisposable
     }
 
     [Fact]
+    public async Task Pair_GetBrowserPage_DoesNotSpendTheTicket()
+    {
+        var ticket = _server.Ticket.Current;
+        var page = await _anon.GetAsync($"pair?c={Uri.EscapeDataString(ticket)}&format=html");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.Contains("одноразов", await page.Content.ReadAsStringAsync());
+        Assert.Empty(_config.Current.PairedDevices);
+
+        // The same ticket still pairs the phone afterwards.
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { ticket, device = "ScannerPhone" }),
+            Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await _anon.PostAsync("pair", content)).StatusCode);
+        Assert.Contains(_config.Current.PairedDevices, d => d.Name == "ScannerPhone");
+    }
+
+    [Fact]
     public async Task ReissuedCode_InvalidatesOldQrAndToken()
     {
-        var oldToken = _config.Current.Token;
+        var oldTicket = _server.Ticket.Current;
         var oldPair = await _anon.GetAsync(
-            $"pair?token={Uri.EscapeDataString(oldToken)}&format=json&device=OldPhone");
+            $"pair?c={Uri.EscapeDataString(oldTicket)}&format=json&device=OldPhone");
         Assert.Equal(HttpStatusCode.OK, oldPair.StatusCode);
         Assert.Contains(_config.Current.PairedDevices, d => d.Name == "OldPhone");
 
-        _config.ResetPairing();
+        // The ticket burned on success: a photo of the QR is useless now.
+        var oldQr = await _anon.GetAsync($"pair?c={Uri.EscapeDataString(oldTicket)}&format=json");
+        Assert.Equal(HttpStatusCode.Gone, oldQr.StatusCode);
 
-        var oldQr = await _anon.GetAsync($"pair?token={Uri.EscapeDataString(oldToken)}&format=json");
-        Assert.Equal(HttpStatusCode.Forbidden, oldQr.StatusCode);
+        _config.ResetPairing();
 
         // _client still carries the old bearer token.
         var oldApi = await _client.GetAsync("status");
         Assert.Equal(HttpStatusCode.Unauthorized, oldApi.StatusCode);
 
         var newPair = await _anon.GetAsync(
-            $"pair?token={Uri.EscapeDataString(_config.Current.Token)}&format=json&device=NewPhone");
+            $"pair?c={Uri.EscapeDataString(_server.Ticket.Current)}&format=json&device=NewPhone");
         Assert.Equal(HttpStatusCode.OK, newPair.StatusCode);
         Assert.Contains(_config.Current.PairedDevices, d => d.Name == "NewPhone");
         Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "OldPhone");
     }
 
     [Fact]
-    public async Task PairByCode_ReturnsTokenAndRegistersDevice()
+    public async Task PairByCode_ReturnsDeviceTokenAndRegistersDevice()
     {
         var code = _server.PairCode.Current;
         using var content = new StringContent(
@@ -176,8 +313,13 @@ public sealed class BridgeServerTests : IDisposable
         using var doc = await JsonAsync(response);
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
         var token = doc.RootElement.GetProperty("token").GetString();
-        Assert.Equal(_config.Current.Token, token);
-        Assert.Contains(_config.Current.PairedDevices, d => d.Name == "CodePhone");
+        Assert.False(string.IsNullOrWhiteSpace(token));
+        Assert.NotEqual(_config.Current.Token, token);
+
+        var pair = Assert.Single(_config.Current.PairedDevices);
+        Assert.Equal("CodePhone", pair.Name);
+        Assert.True(DeviceTokens.Verify(pair.TokenHash, token));
+        Assert.False(DeviceTokens.Verify(pair.TokenHash, _config.Current.Token));
 
         var statusRequest = new HttpRequestMessage(HttpMethod.Get, "status");
         statusRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -242,6 +384,47 @@ public sealed class BridgeServerTests : IDisposable
             Encoding.UTF8, "application/json");
         Assert.Equal(HttpStatusCode.OK, (await _anon.PostAsync("pair", newContent)).StatusCode);
         Assert.Contains(_config.Current.PairedDevices, d => d.Name == "NewCodePhone");
+    }
+
+    [Fact]
+    public async Task Revoke_ReleasesTasksClaimedByThatPhone()
+    {
+        WriteTask("taskRevoke.csv");
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+
+        // Pair the phone so «Отозвать» has a record and its operator name is known.
+        using (var pairBody = new StringContent(
+                   JsonSerializer.Serialize(new
+                   {
+                       ticket = _server.Ticket.Current,
+                       device = "Приёмка Иван",
+                       platform = "android",
+                   }),
+                   Encoding.UTF8,
+                   "application/json"))
+        using (var pairRequest = new HttpRequestMessage(HttpMethod.Post, "pair") { Content = pairBody })
+        {
+            pairRequest.Headers.Add("X-Device-Id", "phone-revoke");
+            Assert.Equal(HttpStatusCode.OK, (await _anon.SendAsync(pairRequest)).StatusCode);
+        }
+
+        using var claimRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
+        claimRequest.Headers.Add("X-Device-Id", "phone-revoke");
+        claimRequest.Content = new StringContent(
+            JsonSerializer.Serialize(new { device = "Приёмка Иван" }),
+            Encoding.UTF8,
+            "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(claimRequest)).StatusCode);
+
+        using var revoke = await _client.PostAsync("devices/phone-revoke/revoke", null);
+        Assert.Equal(HttpStatusCode.OK, revoke.StatusCode);
+        using var revokeDoc = await JsonAsync(revoke);
+        Assert.Equal(1, revokeDoc.RootElement.GetProperty("released_tasks").GetInt32());
+
+        // The queue must not hang for the claim TTL: the package is free again.
+        using var listDoc = JsonDocument.Parse(await _client.GetStringAsync("tasks"));
+        var listed = Assert.Single(listDoc.RootElement.GetProperty("tasks").EnumerateArray());
+        Assert.Equal("pending", listed.GetProperty("status").GetString());
     }
 
     [Fact]

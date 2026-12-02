@@ -23,6 +23,7 @@ internal sealed class AppBootstrap : IDisposable
         Config = new ConfigStore(cli.ConfigPath);
         Config.Load();
         PairingCode = new PairingCode();
+        PairingTicket = new PairingTicket();
 
         var needsUpdate = cli.InDir is not null || cli.OutDir is not null ||
                           cli.ProcessedDir is not null || cli.Port is not null ||
@@ -71,7 +72,8 @@ internal sealed class AppBootstrap : IDisposable
             Operations,
             new BridgeServerOptions { Version = AppInfo.Version },
             Transfers,
-            PairingCode);
+            PairingCode,
+            PairingTicket);
         Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
         _discovery = new DiscoveryBeacon(
             () => Config.Current.Port,
@@ -104,6 +106,8 @@ internal sealed class AppBootstrap : IDisposable
 
     public ConfigStore Config { get; }
     public PairingCode PairingCode { get; }
+    /// <summary>One-time QR secret (5 minutes, burns on the first pairing).</summary>
+    public PairingTicket PairingTicket { get; }
     public BridgeLog Log { get; }
     public OperationLog Operations { get; }
     public TaskStore Tasks { get; }
@@ -443,6 +447,7 @@ internal sealed class AppBootstrap : IDisposable
         try { Relay.Dispose(); } catch { /* ignore */ }
         try { Server.Dispose(); } catch { /* ignore */ }
         try { PairingCode.Dispose(); } catch { /* ignore */ }
+        try { PairingTicket.Dispose(); } catch { /* ignore */ }
         Log.Info("ZnakScan Bridge остановлен.");
         Log.Dispose();
     }

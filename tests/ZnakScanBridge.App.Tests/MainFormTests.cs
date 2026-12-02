@@ -96,6 +96,44 @@ public sealed class MainFormTests
     }
 
     [Fact]
+    public void Folders_AreOnSettingsPage()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var tabs = UiTree.Descendants(env.Form!).OfType<TabControl>().Single();
+            var settings = tabs.TabPages[4];
+            Assert.Equal("Настройки", settings.Text);
+
+            var settingsTexts = UiTree.Texts(settings);
+            Assert.Contains("In:", settingsTexts);
+            Assert.Contains("Out:", settingsTexts);
+            Assert.Contains("Processed:", settingsTexts);
+
+            var connectionTexts = UiTree.Texts(tabs.TabPages[0]);
+            Assert.DoesNotContain("In:", connectionTexts);
+            Assert.DoesNotContain("Out:", connectionTexts);
+            Assert.DoesNotContain("Processed:", connectionTexts);
+        });
+    }
+
+    [Fact]
+    public void Settings_HaveServiceActions()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var tabs = UiTree.Descendants(env.Form!).OfType<TabControl>().Single();
+            var controls = UiTree.Descendants(tabs.TabPages[4]).ToArray();
+
+            Assert.Contains(controls.OfType<Button>(), b => b.Text == "Проверить обновления");
+            Assert.Contains(controls.OfType<Button>(), b => b.Text == "Отчёт об ошибке…");
+            Assert.Contains(controls.OfType<CheckBox>(),
+                c => c.Text.StartsWith("«Отправить»", StringComparison.Ordinal));
+        });
+    }
+
+    [Fact]
     public void WindowMinimumSize_IsCompactButProtected()
     {
         Sta.Run(() =>

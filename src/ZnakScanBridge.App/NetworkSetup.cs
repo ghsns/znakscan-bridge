@@ -82,7 +82,7 @@ internal static class NetworkSetup
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
             return new NetworkSetupResult(false,
-                "Запрос прав администратора отменён. Без него Bridge работает только на этом компьютере " +
+                "Запрос прав администратора отменён. Без него программа работает только на этом компьютере " +
                 "(телефон не подключится).");
         }
         catch (Exception ex)

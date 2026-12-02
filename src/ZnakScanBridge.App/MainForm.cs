@@ -16,17 +16,31 @@ internal sealed class MainForm : DpiForm
     private readonly ComboBox _addresses;
     private readonly Button _copyQr;
     private readonly Label _pairCode;
+    private readonly Label _pairHint;
     private readonly CheckBox _autostart;
     private readonly CheckBox _showOnStart;
     private readonly CheckBox _minimizeToTray;
     private readonly CheckBox _deleteAfterProcess;
     private readonly NumericUpDown _retentionDays;
     private readonly Button _clearArchive;
+    private readonly CheckBox _sendTo;
+    private readonly CheckBox _notifyMaster;
+    private readonly CheckBox _notifyNewTasks;
+    private readonly CheckBox _notifyResults;
+    private readonly CheckBox _notifyPhone;
+    private readonly CheckBox _notifyQueue;
+    private readonly CheckBox _notifyUpdates;
+    private readonly CheckBox _notifyErrors;
+    private readonly CheckBox _notifyHints;
+    private readonly Button _checkUpdates;
     private readonly Label _archiveHint;
     private readonly TextBox _inPath;
     private readonly TextBox _outPath;
     private readonly TextBox _processedPath;
     private readonly Label _paired;
+    private readonly ListView _devices;
+    private readonly Button _revokeDevice;
+    private readonly Button _revokeAll;
     private readonly Label _counts;
     private readonly ListView _queue;
     private readonly ListView _recent;
@@ -34,6 +48,14 @@ internal sealed class MainForm : DpiForm
     private readonly CheckBox _relayEnabled;
     private readonly Label _relayStatus;
     private readonly Label _relayCode;
+    private readonly Label _relaySas;
+    private readonly Label _relayLicense;
+    private readonly ListView _relayPhones;
+    private readonly Button _relayAddPhone;
+    private readonly Button _relayRemovePhone;
+    private bool _relayPhonesUpdating;
+    private string? _relaySelectedSid;
+    private Action? _relayLayout;
     private readonly PictureBox _relayQr;
     private readonly Label _relayLast;
     private readonly Button _relayCopyCode;
@@ -62,7 +84,7 @@ internal sealed class MainForm : DpiForm
     public MainForm(AppBootstrap app)
     {
         _app = app;
-        Text = "ZnakScan Bridge";
+        Text = AppInfo.Title;
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(900, 620);
@@ -111,14 +133,14 @@ internal sealed class MainForm : DpiForm
         };
         titlePanel.Controls.Add(new Label
         {
-            Text = "ZnakScan Bridge",
+            Text = AppInfo.Title,
             Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 14f, FontStyle.Bold),
             AutoSize = true,
             Margin = new Padding(0, 0, 0, 0),
         });
         titlePanel.Controls.Add(new Label
         {
-            Text = "Задания из 1С/Excel → телефон → результаты. Локальная сеть или связь через интернет.",
+            Text = AppInfo.Tagline,
             ForeColor = Color.FromArgb(100, 116, 139),
             AutoSize = true,
             Margin = new Padding(2, 0, 0, 0),
@@ -321,6 +343,7 @@ internal sealed class MainForm : DpiForm
             ForeColor = Color.FromArgb(100, 116, 139),
             Margin = new Padding(0, 0, 0, 6),
         };
+        _pairHint = pairCodeHint;
         pairRight.Controls.Add(pairCodeHint);
 
         var pairButtons = new FlowLayoutPanel
@@ -349,20 +372,61 @@ internal sealed class MainForm : DpiForm
         };
         pairRight.Controls.Add(_paired);
 
+        _devices = new ListView
+        {
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false,
+            HideSelection = false,
+            Height = 96,
+            Width = 560,
+            HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        _devices.Columns.Add("Устройство", 220);
+        _devices.Columns.Add("ID", 120);
+        _devices.Columns.Add("Активность", 150);
+        _devices.SelectedIndexChanged += (_, _) => UpdateRevokeState();
+        _toolTip.SetToolTip(_devices,
+            "Каждому телефону выдаётся отдельный токен. «Отозвать» отключает только выбранный телефон.");
+        pairRight.Controls.Add(_devices);
+
+        var deviceButtons = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        _revokeDevice = new Button { Text = "Отозвать", AutoSize = true };
+        _revokeDevice.Click += (_, _) => RevokeSelectedDevice();
+        _toolTip.SetToolTip(_revokeDevice,
+            "Отключает выбранный телефон: его токен перестаёт приниматься, остальные работают.");
+        _revokeAll = new Button { Text = "Отозвать все", AutoSize = true };
+        _revokeAll.Click += (_, _) => RevokeAllDevices();
+        _toolTip.SetToolTip(_revokeAll,
+            "Отключает все телефоны и перевыпускает общий токен. Телефоны нужно сопрячь заново.");
+        deviceButtons.Controls.Add(_revokeDevice);
+        deviceButtons.Controls.Add(_revokeAll);
+        pairRight.Controls.Add(deviceButtons);
+
         var pairHint = new Label
         {
             AutoSize = true,
             MaximumSize = new Size(580, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
-            Text = "Код и QR нужны только для сопряжения. Дальше телефон работает по токену в заголовке запроса; " +
-                   "данные не покидают локальную сеть.",
+            Text = "QR одноразовый: действует 5 минут и меняется после каждого сопряжения — " +
+                   "фото старого QR не подойдёт. Дальше телефон работает по своему токену в заголовке " +
+                   "запроса; данные не покидают локальную сеть.",
             Margin = new Padding(0, 2, 0, 0),
         };
         pairRight.Controls.Add(pairHint);
 
         var pairChildOrder = new Control[]
         {
-            pairInstructions, _addresses, pairCodeRow, pairCodeHint, pairButtons, _paired, pairHint,
+            pairInstructions, _addresses, pairCodeRow, pairCodeHint, pairButtons, _paired,
+            _devices, deviceButtons, pairHint,
         };
         var layingOutPair = false;
         void LayoutPairRight()
@@ -378,7 +442,7 @@ internal sealed class MainForm : DpiForm
                 {
                     child.Left = 0;
                     child.Top = y;
-                    if (child == _addresses)
+                    if (child == _addresses || child == _devices)
                         child.Width = width;
                     y += child.Height + 8;
                 }
@@ -456,6 +520,38 @@ internal sealed class MainForm : DpiForm
         };
         relayRight.Controls.Add(_relayStatus);
 
+        // One row per phone: each has its own code/QR, connection state and SAS.
+        _relayPhones = new ListView
+        {
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false,
+            HideSelection = false,
+            HeaderStyle = ColumnHeaderStyle.Nonclickable,
+            Height = 116,
+            Width = 420,
+            Margin = new Padding(0, 0, 0, 6),
+        };
+        _relayPhones.Columns.Add("Телефон", 110);
+        _relayPhones.Columns.Add("Код", 78);
+        _relayPhones.Columns.Add("Статус", 120);
+        _relayPhones.Columns.Add("Сверка", 54);
+        _relayPhones.Columns.Add("Передача", 140);
+        _relayPhones.SelectedIndexChanged += OnRelayPhoneSelected;
+        _toolTip.SetToolTip(_relayPhones,
+            "Телефоны интернет-режима. У каждого свой код, QR и код сверки. " +
+            "Задание уходит только одному из них.");
+        relayRight.Controls.Add(_relayPhones);
+
+        var relayCodeCaption = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Text = "Код выбранного телефона:",
+            Margin = new Padding(0, 0, 0, 2),
+        };
+        relayRight.Controls.Add(relayCodeCaption);
+
         _relayCode = new Label
         {
             AutoSize = false,
@@ -470,6 +566,35 @@ internal sealed class MainForm : DpiForm
         };
         relayRight.Controls.Add(_relayCode);
 
+        _relaySas = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(600, 0),
+            ForeColor = Color.FromArgb(22, 101, 52),
+            Font = new Font(Font.FontFamily, Font.Size + 2.5f, FontStyle.Bold),
+            Margin = new Padding(0, 0, 0, 6),
+            Text = "",
+            Visible = false,
+        };
+        _toolTip.SetToolTip(_relaySas,
+            "Три символа должны совпасть с кодом на телефоне. " +
+            "Появляются после подключения телефона.");
+        relayRight.Controls.Add(_relaySas);
+
+        // License status is pure information: neutral colour, never a warning.
+        _relayLicense = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(600, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 0, 0, 6),
+            Text = "Лицензия телефона: нет данных",
+        };
+        _toolTip.SetToolTip(_relayLicense,
+            "Статус лицензии, который сообщает телефон. Только информация: " +
+            "на обмен файлами и на подключение не влияет.");
+        relayRight.Controls.Add(_relayLicense);
+
         var relayButtons = new FlowLayoutPanel
         {
             AutoSize = true,
@@ -478,18 +603,28 @@ internal sealed class MainForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0, 0, 0, 4),
         };
+        _relayAddPhone = new Button { Text = "Добавить телефон", AutoSize = true };
+        _relayAddPhone.Click += OnAddRelayPhone;
+        _toolTip.SetToolTip(_relayAddPhone,
+            "Создаёт ещё один код и QR для второго телефона. Каждый телефон получает свою сессию.");
         _relayCopyQr = new Button { Text = "Копировать QR", AutoSize = true };
         _relayCopyQr.Click += (_, _) => CopyQrImage(_relayQrPayload);
         _toolTip.SetToolTip(_relayCopyQr, "Копирует QR как картинку — вставьте в Word, Paint или мессенджер.");
         _relayCopyCode = new Button { Text = "Скопировать код", AutoSize = true };
-        _relayCopyCode.Click += (_, _) => CopyText((_app.Relay.Status.ShortCode ?? "").Replace("-", ""));
-        _toolTip.SetToolTip(_relayCopyCode, "Копирует код из 8 символов.");
+        _relayCopyCode.Click += (_, _) => CopyText(SelectedRelayCode());
+        _toolTip.SetToolTip(_relayCopyCode, "Копирует код из 8 символов выбранного телефона.");
+        _relayRemovePhone = new Button { Text = "Удалить телефон", AutoSize = true };
+        _relayRemovePhone.Click += OnRemoveRelayPhone;
+        _toolTip.SetToolTip(_relayRemovePhone,
+            "Убирает телефон из интернет-режима. Неотправленные ему задания вернутся в общий список.");
         _relayCheckNow = new Button { Text = "Проверить сейчас", AutoSize = true };
         _relayCheckNow.Click += OnCheckRelayNow;
         _toolTip.SetToolTip(_relayCheckNow,
             "Разбудить экономный режим и сразу проверить сообщения на сервере.");
+        relayButtons.Controls.Add(_relayAddPhone);
         relayButtons.Controls.Add(_relayCopyQr);
         relayButtons.Controls.Add(_relayCopyCode);
+        relayButtons.Controls.Add(_relayRemovePhone);
         relayButtons.Controls.Add(_relayCheckNow);
         relayRight.Controls.Add(relayButtons);
 
@@ -544,8 +679,8 @@ internal sealed class MainForm : DpiForm
 
         var relayChildOrder = new Control[]
         {
-            _relayEnabled, _relayStatus, _relayCode, relayButtons,
-            _relayLast, relayHint, relayResetRow, relayReissueHint,
+            _relayEnabled, _relayStatus, _relayPhones, relayCodeCaption, _relayCode, _relaySas,
+            _relayLicense, relayButtons, _relayLast, relayHint, relayResetRow, relayReissueHint,
         };
         var layingOutRelay = false;
         void LayoutRelayRight()
@@ -559,10 +694,14 @@ internal sealed class MainForm : DpiForm
                 var y = 0;
                 foreach (var child in relayChildOrder)
                 {
+                    if (!child.Visible)
+                        continue;
                     child.Left = 0;
                     child.Top = y;
                     if (child is Label { AutoSize: true } label)
                         label.MaximumSize = new Size(width, 0);
+                    else if (child is ListView list)
+                        list.Width = width;
                     y += child.Height + 6;
                 }
                 relayRight.Height = y + 8;
@@ -573,6 +712,7 @@ internal sealed class MainForm : DpiForm
             }
         }
         relayRight.SizeChanged += (_, _) => LayoutRelayRight();
+        _relayLayout = LayoutRelayRight;
         relayPage.Enter += (_, _) =>
         {
             LayoutRelayRight();
@@ -592,7 +732,7 @@ internal sealed class MainForm : DpiForm
         relayGroup.Controls.Add(relayLayout);
         relayPage.Controls.Add(relayGroup);
 
-        // Folders
+        // Folders live on the Settings tab: they are configured once, not everyday.
         var folderGroup = new GroupBox
         {
             Text = "  Папки  ",
@@ -639,7 +779,7 @@ internal sealed class MainForm : DpiForm
         var processedHint = new Label
         {
             Text = "Processed — архив обработанных заданий: они не выдаются повторно и остаются для истории. " +
-                   "Срок хранения настраивается на вкладке «Настройки».",
+                   "Срок хранения настраивается ниже, в разделе «Общие».",
             AutoSize = true,
             MaximumSize = new Size(820, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
@@ -650,22 +790,24 @@ internal sealed class MainForm : DpiForm
 
         folderGroup.Controls.Add(folderLayout);
 
-        // Pairing + folders are the everyday view; server internals live below.
-        connectionPage.Controls.Add(folderGroup);
+        // Pairing is the everyday view; folders moved to "Настройки".
         connectionPage.Controls.Add(pairGroup);
 
         // Settings: only options that are not duplicated on the pairing pages.
         var settingsGroup = new GroupBox
         {
             Text = "  Общие  ",
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0, 0, 0, 8),
             Padding = new Padding(8),
         };
         var settings = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
-            AutoScroll = true,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = true,
             Margin = new Padding(0),
             Padding = new Padding(2),
@@ -778,6 +920,48 @@ internal sealed class MainForm : DpiForm
         settings.Controls.Add(_clearArchive);
         settings.SetFlowBreak(_clearArchive, true);
 
+        var serviceTitle = new Label
+        {
+            Text = "Сервис",
+            AutoSize = true,
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 9.5f, FontStyle.Bold),
+            Margin = new Padding(0, 16, 0, 2),
+        };
+        settings.Controls.Add(serviceTitle);
+        settings.SetFlowBreak(serviceTitle, true);
+
+        _sendTo = new CheckBox
+        {
+            Text = "«Отправить» в Проводнике (CSV/JSON → ZnakScan)",
+            AutoSize = true,
+            Checked = SendToIntegration.PointsTo(Environment.ProcessPath ?? Application.ExecutablePath),
+            Margin = new Padding(0, 4, 0, 4),
+        };
+        _sendTo.CheckedChanged += OnSendToChanged;
+        _toolTip.SetToolTip(_sendTo,
+            "Правый клик по CSV/JSON в Проводнике → «Отправить» → ZnakScan.");
+        settings.Controls.Add(_sendTo);
+        settings.SetFlowBreak(_sendTo, true);
+
+        var serviceRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 4, 0, 0),
+        };
+        _checkUpdates = new Button { Text = "Проверить обновления", AutoSize = true, Margin = new Padding(0, 0, 8, 0) };
+        _checkUpdates.Click += OnCheckUpdatesClick;
+        _toolTip.SetToolTip(_checkUpdates, "Проверяет новую версию программы; скачанная установится при закрытии.");
+        serviceRow.Controls.Add(_checkUpdates);
+        var report = new Button { Text = "Отчёт об ошибке…", AutoSize = true, Margin = new Padding(0) };
+        _toolTip.SetToolTip(report, "Собирает журналы и конфиг в zip и предлагает отправить их в поддержку.");
+        report.Click += (_, _) => SupportReport.Send(_app, this);
+        serviceRow.Controls.Add(report);
+        settings.Controls.Add(serviceRow);
+        settings.SetFlowBreak(serviceRow, true);
+
         var versionLabel = new Label
         {
             Text = $"Версия {AppInfo.Version}",
@@ -788,7 +972,93 @@ internal sealed class MainForm : DpiForm
         settings.Controls.Add(versionLabel);
 
         settingsGroup.Controls.Add(settings);
-        settingsPage.Controls.Add(settingsGroup);
+
+        // Tray balloons: only popups are switched off, the journal and counters stay.
+        var notificationsGroup = new GroupBox
+        {
+            Text = "  Уведомления  ",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = new Padding(8),
+        };
+        var notifyLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 4,
+            RowCount = 4,
+            Margin = new Padding(0),
+            Padding = new Padding(2),
+        };
+        // Fixed 4+3 grid: wrapped FlowLayoutPanels report the wrong height at
+        // some DPI/width combinations and the second row gets clipped.
+        for (var i = 0; i < 4; i++)
+        {
+            notifyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+            notifyLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
+
+        _notifyMaster = new CheckBox
+        {
+            Text = "Показывать всплывающие уведомления",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 4, 0, 2),
+        };
+        _notifyMaster.CheckedChanged += OnNotificationChanged;
+        _toolTip.SetToolTip(_notifyMaster,
+            "Общий выключатель всплывающих окон в трее. Журнал «Операции» и счётчики работают всегда.");
+        notifyLayout.Controls.Add(_notifyMaster, 0, 0);
+        notifyLayout.SetColumnSpan(_notifyMaster, 4);
+
+        var notifyHint = new Label
+        {
+            Text = "Отключайте только мешающие типы: журнал «Операции» и счётчики в трее ведутся независимо от этих настроек.",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 0, 0, 4),
+        };
+        notifyLayout.Controls.Add(notifyHint, 0, 1);
+        notifyLayout.SetColumnSpan(notifyHint, 4);
+
+        _notifyNewTasks = AddNotificationCheck(notifyLayout, 0, 2, "Новые задания",
+            "Новое задание или файл в In, пачка заданий с телефона.");
+        _notifyResults = AddNotificationCheck(notifyLayout, 1, 2, "Результаты и файлы",
+            "«Файл сохранён», «Файл с телефона», «Результат из интернета».");
+        _notifyPhone = AddNotificationCheck(notifyLayout, 2, 2, "Подключение телефона",
+            "«Телефон подключён», потеря и восстановление связи.");
+        _notifyQueue = AddNotificationCheck(notifyLayout, 3, 2, "Очередь",
+            "«Задание освобождено» — захват снят и пакет снова доступен.");
+        _notifyUpdates = AddNotificationCheck(notifyLayout, 0, 3, "Обновления",
+            "«Доступно обновление…» — новая версия установится при закрытии.");
+        _notifyErrors = AddNotificationCheck(notifyLayout, 1, 3, "Ошибки и сбои",
+            "Сбой прошлого запуска, ошибки интернет-режима и сервера.");
+        _notifyHints = AddNotificationCheck(notifyLayout, 2, 3, "Системные подсказки",
+            "«Окно скрыто в область уведомлений…» и прочие подсказки.");
+
+        notificationsGroup.Controls.Add(notifyLayout);
+
+        var settingsLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = new Padding(0),
+        };
+        settingsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        settingsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        settingsLayout.Controls.Add(folderGroup, 0, 0);
+        settingsLayout.Controls.Add(settingsGroup, 0, 1);
+        settingsLayout.Controls.Add(notificationsGroup, 0, 2);
+        settingsPage.Controls.Add(settingsLayout);
 
         // Queue tab
         var queueLayout = new TableLayoutPanel
@@ -1037,6 +1307,22 @@ internal sealed class MainForm : DpiForm
         return box;
     }
 
+    private CheckBox AddNotificationCheck(TableLayoutPanel layout, int column, int row, string text, string tooltip)
+    {
+        var box = new CheckBox
+        {
+            Text = text,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Checked = true,
+            Margin = new Padding(0, 2, 8, 2),
+        };
+        box.CheckedChanged += OnNotificationChanged;
+        _toolTip.SetToolTip(box, tooltip);
+        layout.Controls.Add(box, column, row);
+        return box;
+    }
+
     /// <summary>ZNAKSCAN_UI_TAB selects a page for screenshots and UI checks.</summary>
     private static void ApplyInitialTab(TabControl tabs)
     {
@@ -1054,6 +1340,26 @@ internal sealed class MainForm : DpiForm
         };
         if (index < tabs.TabPages.Count)
             tabs.SelectedIndex = index;
+
+        // ZNAKSCAN_UI_SCROLL=end scrolls the selected page down for screenshots.
+        // Repeating a few times lets the scrollbar's max height settle after the
+        // layout re-wraps (the vertical scrollbar itself changes the client width).
+        if (string.Equals(Environment.GetEnvironmentVariable("ZNAKSCAN_UI_SCROLL"), "end",
+                StringComparison.OrdinalIgnoreCase) &&
+            tabs.SelectedTab is { AutoScroll: true } page)
+        {
+            var remaining = 5;
+            var timer = new System.Windows.Forms.Timer { Interval = 400 };
+            timer.Tick += (_, _) =>
+            {
+                page.AutoScrollPosition = new Point(0, page.VerticalScroll.Maximum);
+                if (--remaining > 0)
+                    return;
+                timer.Stop();
+                timer.Dispose();
+            };
+            timer.Start();
+        }
     }
 
     public void FocusNetworkButton()
@@ -1140,6 +1446,74 @@ internal sealed class MainForm : DpiForm
         catch { /* shutting down */ }
     }
 
+    private void OnSendToChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+
+        var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+        if (_sendTo.Checked)
+        {
+            if (SendToIntegration.Install(exe, out var error))
+            {
+                _app.Config.Update(c => c.ExplorerSendTo = true);
+                return;
+            }
+
+            MessageBox.Show(this, "Не удалось добавить пункт «Отправить → ZnakScan»: " + error,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _updating = true;
+            try { _sendTo.Checked = false; } finally { _updating = false; }
+            return;
+        }
+
+        if (SendToIntegration.Remove(out var removeError))
+        {
+            _app.Config.Update(c => c.ExplorerSendTo = false);
+            return;
+        }
+
+        MessageBox.Show(this, "Не удалось убрать пункт «Отправить → ZnakScan»: " + removeError,
+            AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        _updating = true;
+        try { _sendTo.Checked = true; } finally { _updating = false; }
+    }
+
+    private async void OnCheckUpdatesClick(object? sender, EventArgs e)
+    {
+        var button = sender as Button;
+        if (button is not null)
+            button.Enabled = false;
+        try
+        {
+            var state = await _app.Updates.CheckNowAsync();
+            switch (state.Status)
+            {
+                case UpdateStatus.Idle:
+                    MessageBox.Show(this,
+                        UpdateCheckText.ForIdle(AppInfo.Version, state.Version),
+                        "Обновления", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    break;
+                case UpdateStatus.Failed:
+                    MessageBox.Show(this,
+                        "Не удалось проверить обновления.\n\n" + (state.Detail ?? "Подробности в журнале."),
+                        "Обновления", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    break;
+                // Ready/Available/Downloading показываются баннером над вкладками.
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Не удалось проверить обновления: " + ex.Message,
+                "Обновления", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (button is not null)
+                button.Enabled = true;
+        }
+    }
+
     private void ApplyConfig(AppConfig cfg)
     {
         _updating = true;
@@ -1156,6 +1530,9 @@ internal sealed class MainForm : DpiForm
                 _retentionDays.Value = Math.Clamp(cfg.ProcessedRetentionDays,
                     (int)_retentionDays.Minimum, (int)_retentionDays.Maximum);
             if (_relayEnabled.Checked != cfg.RelayEnabled) _relayEnabled.Checked = cfg.RelayEnabled;
+            var sendToReady = SendToIntegration.PointsTo(Environment.ProcessPath ?? Application.ExecutablePath);
+            if (_sendTo.Checked != sendToReady) _sendTo.Checked = sendToReady;
+            SyncNotificationBoxes(cfg.Notifications ?? new NotificationSettings());
         }
         finally
         {
@@ -1164,6 +1541,54 @@ internal sealed class MainForm : DpiForm
 
         UpdateQr();
         RefreshRelayUi();
+        RefreshDevices(cfg);
+    }
+
+    private void SyncNotificationBoxes(NotificationSettings settings)
+    {
+        _notifyMaster.Checked = settings.Enabled;
+        _notifyNewTasks.Checked = settings.NewTasks;
+        _notifyResults.Checked = settings.ResultsAndFiles;
+        _notifyPhone.Checked = settings.PhoneConnection;
+        _notifyQueue.Checked = settings.Queue;
+        _notifyUpdates.Checked = settings.Updates;
+        _notifyErrors.Checked = settings.Errors;
+        _notifyHints.Checked = settings.SystemHints;
+        ApplyNotificationMaster(settings.Enabled);
+    }
+
+    /// <summary>Type checkboxes are greyed out while the master switch is off.</summary>
+    private void ApplyNotificationMaster(bool enabled)
+    {
+        foreach (var box in new[]
+                 {
+                     _notifyNewTasks, _notifyResults, _notifyPhone, _notifyQueue,
+                     _notifyUpdates, _notifyErrors, _notifyHints,
+                 })
+        {
+            box.Enabled = enabled;
+        }
+    }
+
+    private void OnNotificationChanged(object? sender, EventArgs e)
+    {
+        if (_updating)
+            return;
+
+        var settings = new NotificationSettings
+        {
+            Enabled = _notifyMaster.Checked,
+            NewTasks = _notifyNewTasks.Checked,
+            ResultsAndFiles = _notifyResults.Checked,
+            PhoneConnection = _notifyPhone.Checked,
+            Queue = _notifyQueue.Checked,
+            Updates = _notifyUpdates.Checked,
+            Errors = _notifyErrors.Checked,
+            SystemHints = _notifyHints.Checked,
+        };
+
+        ApplyNotificationMaster(settings.Enabled);
+        _app.Config.Update(c => c.Notifications = settings);
     }
 
     private void LoadAddresses()
@@ -1205,7 +1630,9 @@ internal sealed class MainForm : DpiForm
     {
         var cfg = _app.Config.Current;
         var host = (_addresses.SelectedItem as AddressItem)?.Address ?? LanAddresses.PrimaryHost();
-        var url = LanAddresses.BuildPairUrl(host, cfg.Port, cfg.Token);
+        // One-time ticket, not the master token: a photo of this QR is useless
+        // after 5 minutes or after the first successful pairing.
+        var url = LanAddresses.BuildTicketUrl(host, cfg.Port, _app.PairingTicket.Current);
         if (!force && string.Equals(url, _qrUrl, StringComparison.Ordinal))
             return;
 
@@ -1220,6 +1647,30 @@ internal sealed class MainForm : DpiForm
             _qr.Image = null;
         }
         old?.Dispose();
+    }
+
+    /// <summary>
+    /// Line under the 6-digit code: the code lives an hour, the QR is one-time and
+    /// rotates every 5 minutes or right after a pairing. The countdown comes from
+    /// the ticket itself, so the text cannot drift from what the QR holds.
+    /// </summary>
+    private string PairHintText()
+    {
+        var codeLeft = _app.PairingCode.ExpiresAt - DateTimeOffset.UtcNow;
+        var codeText = codeLeft > TimeSpan.Zero
+            ? $"Код действует ещё {FormatLeft(codeLeft)}, затем сменится."
+            : "Код обновится в ближайшую минуту.";
+        var qrLeft = _app.PairingTicket.Remaining;
+        var qrText = qrLeft > TimeSpan.Zero
+            ? $"QR одноразовый: обновится через {FormatLeft(qrLeft)}."
+            : "QR обновляется…";
+        return codeText + " " + qrText;
+    }
+
+    private static string FormatLeft(TimeSpan left)
+    {
+        var total = Math.Max(0, (int)left.TotalSeconds);
+        return total >= 60 ? $"{total / 60} мин {total % 60:00} с" : $"{total} с";
     }
 
     private void RefreshUi()
@@ -1336,18 +1787,9 @@ internal sealed class MainForm : DpiForm
             UpdateQueueList(tasks);
 
             _pairCode.Text = PairingCode.Display(_app.PairingCode.Current);
+            _pairHint.Text = PairHintText();
 
-            if (cfg.PairedDevices.Count == 0)
-            {
-                _paired.Text = "Телефон ещё не сопряжён.";
-                _paired.ForeColor = Color.FromArgb(100, 116, 139);
-            }
-            else
-            {
-                var last = cfg.PairedDevices.OrderByDescending(d => d.PairedAt).First();
-                _paired.Text = $"Сопряжено: {cfg.PairedDevices.Count} · последнее: {last.Name} ({last.PairedAt.ToLocalTime():dd.MM HH:mm})";
-                _paired.ForeColor = Color.FromArgb(22, 101, 52);
-            }
+            RefreshDevices(cfg);
 
             UpdateRecentList();
             UpdateQr();
@@ -1366,6 +1808,7 @@ internal sealed class MainForm : DpiForm
 
         var cfg = _app.Config.Current;
         var status = _app.Relay.Status;
+        var phones = _app.Relay.Phones;
 
         _updating = true;
         try
@@ -1378,19 +1821,11 @@ internal sealed class MainForm : DpiForm
             _updating = false;
         }
 
-        _relayStatus.Text = status.State switch
-        {
-            RelayState.Disabled => "Связь через интернет выключена. Локальная сеть работает как обычно.",
-            RelayState.Starting => "Подключение к серверу…",
-            RelayState.WaitingPhone => status.Sparse
-                ? "Подключено. Ждёт телефон (экономный режим)."
-                : "Подключено. Отсканируйте QR телефоном или введите код.",
-            RelayState.Connected => status.Sparse
-                ? "Подключено. Телефон на связи (экономный режим)."
-                : "Подключено. Телефон на связи.",
-            RelayState.Expired => "Сессия истекла — нажмите «Перевыпустить код».",
-            _ => "Нет связи: " + status.Detail,
-        };
+        UpdateRelayPhonesList(phones);
+        var selected = SelectedRelayPhone(phones);
+        var selectedStatus = selected?.Status ?? status;
+
+        _relayStatus.Text = RelayStatusText(phones.Count, status);
         _relayStatus.ForeColor = status.State switch
         {
             RelayState.Connected => Color.FromArgb(22, 101, 52),
@@ -1399,26 +1834,45 @@ internal sealed class MainForm : DpiForm
             _ => Color.FromArgb(100, 116, 139),
         };
 
-        var code = (status.ShortCode ?? "").Trim();
-        _relayCode.Text = code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "—";
+        var code = (selectedStatus.ShortCode ?? "").Trim();
+        _relayCode.Text = code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "-";
         _relayCode.ForeColor = code.Length == 8 ? Color.Black : Color.FromArgb(148, 163, 184);
-        _relayReissue.Enabled = !_relayBusy;
+
+        var sas = (selectedStatus.Sas ?? "").Trim();
+        var sasText = sas.Length == 3 ? $"Сверка с телефоном: {sas}" : "";
+        if (!string.Equals(_relaySas.Text, sasText, StringComparison.Ordinal) ||
+            _relaySas.Visible != (sasText.Length > 0))
+        {
+            _relaySas.Text = sasText;
+            _relaySas.Visible = sasText.Length > 0;
+            _relayLayout?.Invoke();
+        }
+        _relayLicense.Text = RelayLicenseText.Describe(selectedStatus.License);
+        _relayLicense.ForeColor = RelayLicenseText.IsMuted(selectedStatus.License)
+            ? Color.FromArgb(100, 116, 139)
+            : Color.FromArgb(51, 65, 85);
+
+        _relayReissue.Enabled = !_relayBusy && selected is not null;
+        _relayAddPhone.Enabled = !_relayBusy && phones.Count < RelayDefaults.MaxPhones;
+        _relayRemovePhone.Enabled = !_relayBusy && selected is not null && cfg.RelayEnabled;
         _relayCheckNow.Enabled = !_relayBusy && cfg.RelayEnabled;
         _relayCopyCode.Enabled = !_relayBusy && code.Length == 8;
         _relayCopyQr.Enabled = !_relayBusy && !string.IsNullOrWhiteSpace(_relayQrPayload);
 
-        if (status.LastTransferAt is { } at)
+        if (selectedStatus.LastTransferAt is { } at)
         {
-            var direction = status.LastTransferDirection == "receive" ? "получено" : "отправлено";
-            _relayLast.Text = $"Последняя передача: {direction} «{status.LastTransferName}» · " +
+            var direction = selectedStatus.LastTransferDirection == "receive" ? "получено" : "отправлено";
+            _relayLast.Text = $"Последняя передача: {direction} «{selectedStatus.LastTransferName}» · " +
                               $"{at.ToLocalTime():dd.MM HH:mm}";
         }
         else
         {
-            _relayLast.Text = "Передач ещё не было.";
+            _relayLast.Text = selected is null
+                ? "Передач ещё не было."
+                : $"«{selected.Name}»: передач ещё не было.";
         }
 
-        var payload = _app.Relay.BuildQrPayload();
+        var payload = _app.Relay.BuildQrPayload(selected?.Sid);
         if (!string.Equals(payload, _relayQrPayload, StringComparison.Ordinal))
         {
             _relayQrPayload = payload;
@@ -1434,6 +1888,139 @@ internal sealed class MainForm : DpiForm
             old?.Dispose();
         }
     }
+
+    private static string RelayStatusText(int phones, RelayStatus status)
+    {
+        if (phones == 0)
+            return "Телефоны не добавлены. Нажмите «Добавить телефон» и отсканируйте QR.";
+
+        if (phones == 1)
+        {
+            return status.State switch
+            {
+                RelayState.Disabled => "Связь через интернет выключена. Локальная сеть работает как обычно.",
+                RelayState.Starting => "Подключение к серверу…",
+                RelayState.WaitingPhone => status.Sparse
+                    ? "Подключено. Ждёт телефон (экономный режим)."
+                    : "Подключено. Отсканируйте QR телефоном или введите код.",
+                RelayState.Connected => status.Sparse
+                    ? "Подключено. Телефон на связи (экономный режим)."
+                    : "Подключено. Телефон на связи.",
+                RelayState.Expired => "Сессия истекла — нажмите «Перевыпустить код».",
+                _ => "Нет связи: " + status.Detail,
+            };
+        }
+
+        return status.State switch
+        {
+            RelayState.Disabled => "Связь через интернет выключена. Локальная сеть работает как обычно.",
+            RelayState.Starting => "Подключение к серверу…",
+            RelayState.WaitingPhone => "Подключено. " + status.Detail,
+            RelayState.Connected => "Подключено. " + status.Detail,
+            RelayState.Expired => "Сессия истекла — перевыпустите код у нужного телефона.",
+            _ => "Нет связи: " + status.Detail,
+        };
+    }
+
+    private RelayPhone? SelectedRelayPhone(IReadOnlyList<RelayPhone> phones)
+    {
+        if (phones.Count == 0)
+        {
+            _relaySelectedSid = null;
+            return null;
+        }
+
+        var selected = _relaySelectedSid is null
+            ? null
+            : phones.FirstOrDefault(p => string.Equals(p.Sid, _relaySelectedSid, StringComparison.Ordinal));
+        if (selected is not null)
+            return selected;
+
+        _relaySelectedSid = phones[0].Sid;
+        return phones[0];
+    }
+
+    private string SelectedRelayCode()
+    {
+        var phone = SelectedRelayPhone(_app.Relay.Phones);
+        return (phone?.Status.ShortCode ?? "").Replace("-", "");
+    }
+
+    private void UpdateRelayPhonesList(IReadOnlyList<RelayPhone> phones)
+    {
+        var signature = string.Join("|", phones.Select(p =>
+            $"{p.Sid}:{p.Name}:{p.Status.State}:{p.Status.Sas}:{p.Status.ShortCode}:" +
+            $"{p.Status.LastTransferAt:O}:{p.Status.LastTransferName}"));
+        if (!string.Equals(_relayPhones.Tag as string, signature, StringComparison.Ordinal))
+        {
+            _relayPhonesUpdating = true;
+            _relayPhones.BeginUpdate();
+            try
+            {
+                _relayPhones.Items.Clear();
+                foreach (var phone in phones)
+                {
+                    var item = new ListViewItem(phone.Name) { Tag = phone.Sid };
+                    var code = (phone.Status.ShortCode ?? "").Trim();
+                    item.SubItems.Add(code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "—");
+                    item.SubItems.Add(RelayPhoneStateText(phone.Status));
+                    item.SubItems.Add(string.IsNullOrWhiteSpace(phone.Status.Sas) ? "—" : phone.Status.Sas!);
+                    item.SubItems.Add(phone.Status.LastTransferAt is { } at
+                        ? $"{at.ToLocalTime():dd.MM HH:mm} · {phone.Status.LastTransferName}"
+                        : "—");
+                    item.ForeColor = phone.Status.State switch
+                    {
+                        RelayState.Connected => Color.FromArgb(22, 101, 52),
+                        RelayState.Error or RelayState.Expired => Color.FromArgb(185, 28, 28),
+                        RelayState.WaitingPhone or RelayState.Starting => Color.FromArgb(180, 83, 9),
+                        _ => Color.FromArgb(100, 116, 139),
+                    };
+                    _relayPhones.Items.Add(item);
+                }
+                _relayPhones.Tag = signature;
+            }
+            finally
+            {
+                _relayPhones.EndUpdate();
+                _relayPhonesUpdating = false;
+            }
+        }
+
+        UpdateRelayPhoneSelection(phones);
+    }
+
+    private void UpdateRelayPhoneSelection(IReadOnlyList<RelayPhone> phones)
+    {
+        if (_relaySelectedSid is null && phones.Count > 0)
+            _relaySelectedSid = phones[0].Sid;
+        if (_relaySelectedSid is not null &&
+            !phones.Any(p => string.Equals(p.Sid, _relaySelectedSid, StringComparison.Ordinal)))
+            _relaySelectedSid = phones.Count > 0 ? phones[0].Sid : null;
+
+        _relayPhonesUpdating = true;
+        try
+        {
+            foreach (ListViewItem item in _relayPhones.Items)
+            {
+                item.Selected = _relaySelectedSid is not null &&
+                                string.Equals(item.Tag as string, _relaySelectedSid, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            _relayPhonesUpdating = false;
+        }
+    }
+
+    private static string RelayPhoneStateText(RelayStatus status) => status.State switch
+    {
+        RelayState.Connected => status.Sparse ? "на связи (экономно)" : "на связи",
+        RelayState.WaitingPhone => "ожидает код",
+        RelayState.Starting => "подключение…",
+        RelayState.Disabled => "интернет выкл.",
+        RelayState.Expired => "код истёк",
+        _ => "нет связи",
+    };
 
     private async void OnRelayEnabledChanged(object? sender, EventArgs e)
     {
@@ -1452,7 +2039,7 @@ internal sealed class MainForm : DpiForm
             MessageBox.Show(this,
                 "Не удалось включить связь через интернет:\n\n" + ex.Message +
                 "\n\nПроверьте подключение к сети. Локальная сеть продолжает работать.",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -1475,10 +2062,19 @@ internal sealed class MainForm : DpiForm
         if (_relayBusy)
             return;
 
+        var phone = SelectedRelayPhone(_app.Relay.Phones);
+        if (phone is null)
+        {
+            MessageBox.Show(this, "Сначала добавьте телефон.", AppInfo.Title,
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         // Nothing is changed until the user confirms.
         var answer = MessageBox.Show(this,
-            "Старый QR и код перестанут работать, телефоны нужно подключить заново.",
-            "Перевыпустить код?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            $"Телефон «{phone.Name}» нужно будет подключить к интернет-режиму заново (новый QR и код). " +
+            "Остальные телефоны и локальная сеть не затрагиваются.",
+            "Перевыпустить код телефона?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes)
             return;
@@ -1487,17 +2083,15 @@ internal sealed class MainForm : DpiForm
         _relayReissue.Enabled = false;
         try
         {
-            _app.Config.ResetPairing();
-            _app.PairingCode.Rotate();
-            if (_app.Config.Current.RelayEnabled)
-                await _app.Relay.RegenerateSessionAsync();
-            _app.Operations.Add("token", "код перевыпущен, сопряжение сброшено");
-            _app.Log.Info("Код перевыпущен: новый токен, список устройств очищен.");
+            var renewed = await _app.Relay.RegenerateSessionAsync(phone.Sid);
+            _relaySelectedSid = renewed.Sid;
+            _app.Operations.Add("relay.session", $"код телефона «{renewed.Name}» перевыпущен");
+            _app.Log.Info($"Код интернет-режима «{renewed.Name}» перевыпущен; остальные устройства не затронуты.");
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, "Не удалось перевыпустить код:\n\n" + ex.Message,
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -1506,6 +2100,237 @@ internal sealed class MainForm : DpiForm
             ApplyConfig(_app.Config.Current);
             RefreshUi();
         }
+    }
+
+    private void OnRelayPhoneSelected(object? sender, EventArgs e)
+    {
+        if (_relayPhonesUpdating || _relayBusy)
+            return;
+
+        var sid = _relayPhones.SelectedItems.Count > 0
+            ? _relayPhones.SelectedItems[0].Tag as string
+            : null;
+        if (sid is null || string.Equals(sid, _relaySelectedSid, StringComparison.Ordinal))
+            return;
+
+        _relaySelectedSid = sid;
+        RefreshRelayUi();
+    }
+
+    private async void OnAddRelayPhone(object? sender, EventArgs e)
+    {
+        if (_relayBusy)
+            return;
+
+        if (_app.Config.Current.RelaySessions.Count >= RelayDefaults.MaxPhones)
+        {
+            MessageBox.Show(this, $"Не более {RelayDefaults.MaxPhones} телефонов одновременно.",
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        _relayBusy = true;
+        _relayAddPhone.Enabled = false;
+        try
+        {
+            var phone = await _app.Relay.AddPhoneAsync();
+            _relaySelectedSid = phone.Sid;
+            _app.Operations.Add("relay.session", $"добавлен телефон «{phone.Name}»");
+            _app.Log.Info($"Интернет-режим: добавлен телефон «{phone.Name}».");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this,
+                "Не удалось добавить телефон:\n\n" + ex.Message +
+                "\n\nПроверьте подключение к сети. Локальная сеть продолжает работать.",
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _relayBusy = false;
+            _relayAddPhone.Enabled = true;
+            ApplyConfig(_app.Config.Current);
+            RefreshUi();
+        }
+    }
+
+    private async void OnRemoveRelayPhone(object? sender, EventArgs e)
+    {
+        if (_relayBusy)
+            return;
+
+        var phone = SelectedRelayPhone(_app.Relay.Phones);
+        if (phone is null)
+            return;
+
+        var answer = MessageBox.Show(this,
+            $"Удалить телефон «{phone.Name}» из интернет-режима?\n\n" +
+            "Его код и QR перестанут работать. Задания, отправленные ему и ещё не " +
+            "вернувшие результат, вернутся в общий список и уйдут другим телефонам.",
+            "Удалить телефон?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        _relayBusy = true;
+        _relayRemovePhone.Enabled = false;
+        try
+        {
+            await _app.Relay.RemoveSessionAsync(phone.Sid);
+            _relaySelectedSid = null;
+            _app.Operations.Add("relay.session", $"телефон «{phone.Name}» удалён");
+            _app.Log.Info($"Интернет-режим: телефон «{phone.Name}» удалён.");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Не удалось удалить телефон:\n\n" + ex.Message,
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _relayBusy = false;
+            _relayRemovePhone.Enabled = true;
+            ApplyConfig(_app.Config.Current);
+            RefreshUi();
+        }
+    }
+
+    /// <summary>
+    /// Fills the device list: every phone with its own token, plus the shared
+    /// (legacy) token when an old client still relies on it.
+    /// </summary>
+    private void RefreshDevices(AppConfig cfg)
+    {
+        if (_devices.IsDisposed)
+            return;
+
+        var selected = _devices.SelectedItems.Count > 0 ? _devices.SelectedItems[0].Tag as string : null;
+        var signature = string.Join("|", cfg.PairedDevices.Select(d =>
+            $"{d.Id}:{d.Name}:{d.LastSeenAt?.UtcTicks ?? 0}:{d.Legacy}"));
+        if (!string.Equals(_devices.Tag as string, signature, StringComparison.Ordinal))
+        {
+            _devices.BeginUpdate();
+            try
+            {
+                _devices.Items.Clear();
+
+                var shared = new ListViewItem("Общий токен — устаревший") { Tag = "legacy" };
+                shared.SubItems.Add("—");
+                shared.SubItems.Add("работает, пока не отозван");
+                shared.ForeColor = Color.FromArgb(100, 116, 139);
+                _devices.Items.Add(shared);
+
+                foreach (var device in cfg.PairedDevices
+                             .OrderByDescending(d => d.LastSeenAt ?? d.PairedAt))
+                {
+                    var item = new ListViewItem(device.Legacy
+                        ? $"{device.Name} — общий (устаревший)"
+                        : device.Name) { Tag = device.Id };
+                    item.SubItems.Add(device.Id.Length == 0 ? "—" : device.ShortId);
+                    item.SubItems.Add(ActivityText(device));
+                    if (device.Legacy)
+                        item.ForeColor = Color.FromArgb(100, 116, 139);
+                    _devices.Items.Add(item);
+                    if (selected is not null && string.Equals(selected, device.Id, StringComparison.OrdinalIgnoreCase))
+                        item.Selected = true;
+                }
+
+                _devices.Tag = signature;
+            }
+            finally
+            {
+                _devices.EndUpdate();
+            }
+        }
+
+        var legacy = cfg.PairedDevices.Count(d => d.Legacy);
+        var withToken = cfg.PairedDevices.Count(d => !d.Legacy);
+        _paired.Text = cfg.PairedDevices.Count == 0
+            ? "Телефон ещё не сопряжён."
+            : $"Сопряжено: {cfg.PairedDevices.Count} (с отдельным токеном: {withToken}" +
+              (legacy > 0 ? $", общий: {legacy}" : "") + ").";
+        _paired.ForeColor = cfg.PairedDevices.Count == 0
+            ? Color.FromArgb(100, 116, 139)
+            : Color.FromArgb(22, 101, 52);
+
+        var canRevoke = _devices.SelectedItems.Count > 0 &&
+                        _devices.SelectedItems[0].Tag is string id && id != "legacy";
+        _revokeDevice.Enabled = canRevoke;
+    }
+
+    private void UpdateRevokeState()
+    {
+        _revokeDevice.Enabled = _devices.SelectedItems.Count > 0 &&
+                                _devices.SelectedItems[0].Tag is string id && id != "legacy";
+    }
+
+    private static string ActivityText(PairedDevice device)
+    {
+        if (device.LastSeenAt is not { } seen)
+            return device.Legacy ? "старое сопряжение" : "ещё не выходил на связь";
+        var delta = DateTimeOffset.UtcNow - seen;
+        if (delta < TimeSpan.FromMinutes(2))
+            return "сейчас";
+        if (delta < TimeSpan.FromHours(1))
+            return $"{Math.Max(1, (int)delta.TotalMinutes)} мин назад";
+        if (seen.UtcDateTime.Date == DateTime.UtcNow.Date)
+            return $"сегодня {seen.ToLocalTime():HH:mm}";
+        return seen.ToLocalTime().ToString("dd.MM HH:mm");
+    }
+
+    private void RevokeSelectedDevice()
+    {
+        if (_devices.SelectedItems.Count == 0)
+            return;
+
+        var item = _devices.SelectedItems[0];
+        if (item.Tag is not string id)
+            return;
+
+        if (id == "legacy")
+        {
+            MessageBox.Show(this,
+                "Общий токен отключается только вместе со всеми устройствами — кнопка «Отозвать все».",
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var answer = MessageBox.Show(this,
+            $"Отозвать «{item.Text}»?\n\nЭтот телефон получит ошибку доступа, остальные продолжат работать. " +
+            "Чтобы вернуть его, введите 6-значный код из окна программы.",
+            "Отозвать устройство?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        if (_app.Config.RevokeDevice(id))
+        {
+            _app.Operations.Add("device.revoke", $"отозвано устройство {DeviceTokens.ShortId(id)}", null, true,
+                DeviceTokens.ShortId(id));
+            _app.Log.Info($"Устройство {DeviceTokens.ShortId(id)} отозвано вручную.");
+        }
+
+        ApplyConfig(_app.Config.Current);
+        RefreshUi();
+    }
+
+    private void RevokeAllDevices()
+    {
+        var answer = MessageBox.Show(this,
+            "Отключить все телефоны и перевыпустить общий токен?\n\n" +
+            "Каждый телефон придётся сопрячь заново по коду. Задания и результаты не удаляются.",
+            "Отозвать все устройства?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        var count = _app.Config.Current.PairedDevices.Count;
+        _app.Config.RevokeAllDevices();
+        _app.Operations.Add("device.revoke", $"отозваны все устройства ({count})", null, true);
+        _app.Log.Info($"Отозваны все устройства ({count}); общий токен перевыпущен.");
+
+        ApplyConfig(_app.Config.Current);
+        RefreshUi();
     }
 
     private void LayoutListColumns()
@@ -1534,7 +2359,8 @@ internal sealed class MainForm : DpiForm
     {        var signature = tasks.Count == 0
             ? "0"
             : string.Join("|", tasks.Select(t =>
-                $"{t.Id}:{t.Status}:{t.ClaimedBy}:{t.ClaimedByName}:{t.ClaimExpiresAt:O}:{t.ResultReceived}"));
+                $"{t.Id}:{t.Status}:{t.ClaimedBy}:{t.ClaimedByName}:{t.ClaimExpiresAt:O}:{t.ResultReceived}:" +
+                $"{t.Kind}:{t.RequestId}"));
         if (signature == _queueSignature)
         {
             UpdateReleaseButton();
@@ -1550,8 +2376,16 @@ internal sealed class MainForm : DpiForm
             _queue.Items.Clear();
             foreach (var task in tasks)
             {
-                var item = new ListViewItem(task.File) { Tag = task.Id };
+                var isCollect = string.Equals(task.Kind, TaskKind.Collect, StringComparison.Ordinal);
+                var display = isCollect
+                    ? $"Сбор · {task.RequestId}"
+                    : task.File;
+                var item = new ListViewItem(display) { Tag = task.Id };
                 item.SubItems.Add(UiText.StatusLabel(task));
+                item.ToolTipText = isCollect
+                    ? $"Сбор кодов · {task.RequestId} · файл: {task.File}" +
+                      (string.IsNullOrWhiteSpace(task.Title) ? "" : $" · {task.Title}")
+                    : $"ID: {task.Id}";
 
                 if (task.Status == PackageStatus.Claimed)
                 {
@@ -1571,7 +2405,6 @@ internal sealed class MainForm : DpiForm
                 }
 
                 item.SubItems.Add($"{task.Size:N0} Б");
-                item.ToolTipText = $"ID: {task.Id}";
                 _queue.Items.Add(item);
 
                 if (string.Equals(task.Id, selectedId, StringComparison.Ordinal))
@@ -1608,7 +2441,7 @@ internal sealed class MainForm : DpiForm
 
         var answer = MessageBox.Show(this,
             $"Освободить задание «{task.File}»?\n\nЗахват будет снят, и пакет снова появится у телефонов.",
-            "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (answer != DialogResult.Yes)
             return;
 
@@ -1620,24 +2453,24 @@ internal sealed class MainForm : DpiForm
                 break;
 
             case ReleaseStatus.AlreadyPending:
-                MessageBox.Show(this, "Задание уже свободно.", "ZnakScan Bridge",
+                MessageBox.Show(this, "Задание уже свободно.", AppInfo.Title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
 
             case ReleaseStatus.ResultReceived:
                 MessageBox.Show(this,
                     "По заданию уже получен результат. Освобождать его нельзя — завершите обработку (ack).",
-                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
 
             case ReleaseStatus.Done:
-                MessageBox.Show(this, "Задание уже обработано.", "ZnakScan Bridge",
+                MessageBox.Show(this, "Задание уже обработано.", AppInfo.Title,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
 
             default:
                 MessageBox.Show(this, outcome.Message ?? "Не удалось освободить задание.",
-                    "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 break;
         }
 
@@ -1671,7 +2504,7 @@ internal sealed class MainForm : DpiForm
         var files = ProcessedArchive.CountFiles(directory);
         if (files == 0)
         {
-            MessageBox.Show(this, "Архив Processed уже пуст.", "ZnakScan Bridge",
+            MessageBox.Show(this, "Архив Processed уже пуст.", AppInfo.Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -1688,7 +2521,7 @@ internal sealed class MainForm : DpiForm
         _app.Operations.Add("archive", $"архив Processed очищен: {removed} файлов");
         _app.Log.Info($"Архив Processed очищен вручную: {removed} файлов.");
         RefreshUi();
-        MessageBox.Show(this, $"Удалено файлов: {removed}.", "ZnakScan Bridge",
+        MessageBox.Show(this, $"Удалено файлов: {removed}.", AppInfo.Title,
             MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -1756,7 +2589,7 @@ internal sealed class MainForm : DpiForm
                     MessageBox.Show(this,
                         "Правила добавлены, но сервер не смог открыть порт для локальной сети. " +
                         "Проверьте, не занят ли порт, и посмотрите журнал.",
-                        "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
             else
@@ -1772,7 +2605,7 @@ internal sealed class MainForm : DpiForm
             MessageBox.Show(this,
                 "Не удалось переключить сервер в режим локальной сети:\n\n" + ex.Message +
                 "\n\nПриложение продолжает работать; подробности в журнале.",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -1797,7 +2630,7 @@ internal sealed class MainForm : DpiForm
             _autostart.Checked = !_autostart.Checked;
             _updating = false;
             MessageBox.Show(this, $"Не удалось изменить автозапуск: {ex.Message}",
-                "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -1811,7 +2644,7 @@ internal sealed class MainForm : DpiForm
             var answer = MessageBox.Show(this,
                 "Обработанные задания будут удаляться из папки In без возможности восстановления. " +
                 "Продолжить?",
-                "ZnakScan Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (answer != DialogResult.Yes)
             {
                 _updating = true;
@@ -1889,7 +2722,7 @@ internal sealed class MainForm : DpiForm
 
         MessageBox.Show(this,
             "Не удалось скопировать QR в буфер обмена. Попробуйте ещё раз.",
-            "ZnakScan Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private static void OpenFolder(string path)
@@ -1905,7 +2738,7 @@ internal sealed class MainForm : DpiForm
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Не удалось открыть папку: {ex.Message}", "ZnakScan Bridge",
+            MessageBox.Show($"Не удалось открыть папку: {ex.Message}", AppInfo.Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }

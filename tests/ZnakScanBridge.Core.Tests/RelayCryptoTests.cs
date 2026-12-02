@@ -62,6 +62,18 @@ public sealed class RelayCryptoTests
     }
 
     [Fact]
+    public void PairSas_Matches_The_Android_Vector()
+    {
+        const string sid = "9f1c0d6e2a7b4c3d8e5f60718293a4b5";
+        const string bridge =
+            "BCjsa9wSXxr9zEHbm3MJt2UcyBTGYrJeCSBB_NzT4palIud4H3d190HEJuSM4boz8EsoYbSZUMgI0qbKCkmx_3o";
+        const string phone =
+            "BC1eTVuyf8iF97F0g_XwLfjoL1r8BbRo_dBQ--lXrHv_KxiVTmlzp132j8mLKlr-S2gvZCSf_XdC-48vLT0JOtI";
+        Assert.Equal("6C8", RelayCrypto.PairSas(sid, bridge, phone));
+        Assert.NotEqual(RelayCrypto.CodeSas(bridge), RelayCrypto.PairSas(sid, bridge, phone));
+    }
+
+    [Fact]
     public void DeviceId_Is_Hmac_Pseudonym_And_Stable()
     {
         var secret = RelayCrypto.CreateDeviceSecret();

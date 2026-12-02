@@ -170,6 +170,12 @@ public sealed class RelayServiceTests
             _ => fake, pollPolicy: policy);
 
         await relay.EnsureSessionAsync(force: false);
+        // Sparse mode only applies after the phone joined: before that the poller
+        // keeps a short window so a join is noticed within seconds.
+        var phone = RelayCrypto.CreateKeyPair();
+        fake.PeerPublicKey = phone.PublicKey;
+        Assert.True(await relay.PollOnceAsync(CancellationToken.None));
+        Assert.Equal(RelayState.Connected, relay.Status.State);
         relay.Start();
 
         await WaitUntilAsync(() => relay.Status.Sparse, TimeSpan.FromSeconds(5));
@@ -194,6 +200,333 @@ public sealed class RelayServiceTests
         await WaitUntilAsync(() => !relay.Status.Sparse, TimeSpan.FromSeconds(2));
         await WaitUntilAsync(() => Volatile.Read(ref fake.PollCount) > beforeFile,
             TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task Poll_UsesShortWait_BeforeJoin_AndFullWait_After()
+    {
+        using var temp = new TempDir();
+        var config = new ConfigStore(temp.Combine("config.json"), temp.Path);
+        config.Load();
+        config.Update(c =>
+        {
+            c.RelayEnabled = true;
+            c.RelayUrl = "https://relay.test";
+        });
+
+        var cfg = config.Current;
+        var tasks = new TaskStore(
+            cfg.InDir, cfg.OutDir, cfg.ProcessedDir, temp.Combine("state.json"),
+            new TaskStoreOptions { StableAge = TimeSpan.Zero });
+        using var log = new BridgeLog(temp.Combine("logs"));
+        var fake = new FakeRelayClient();
+        using var relay = new RelayService(
+            config, tasks, log, new OperationLog(), temp.Combine("relay-state.json"), _ => fake);
+
+        await relay.EnsureSessionAsync(force: false);
+        Assert.True(string.IsNullOrEmpty(relay.State.PhonePublicKey));
+
+        // Phone not joined yet: the request must return quickly, otherwise the
+        // join (reported only in the response) stays unnoticed for the whole window.
+        await relay.PollOnceAsync(CancellationToken.None);
+        Assert.Equal(RelayPollPolicy.Default.WaitSecondsFor(null), fake.LastWaitSeconds);
+        Assert.InRange(fake.LastWaitSeconds, 1, 5);
+        Assert.Equal(RelayState.WaitingPhone, relay.Status.State);
+        Assert.Null(relay.Status.Sas);
+
+        // First 204 that carries X-Peer-Pub: the key is stored and the UI immediately
+        // gets Connected + SAS; the *next* poll uses the full window again.
+        var phone = RelayCrypto.CreateKeyPair();
+        fake.PeerPublicKey = phone.PublicKey;
+        Assert.True(await relay.PollOnceAsync(CancellationToken.None));
+        Assert.Equal(RelayPollPolicy.Default.WaitSecondsFor(null), fake.LastWaitSeconds);
+        Assert.Equal(RelayState.Connected, relay.Status.State);
+        Assert.Equal(3, relay.Status.Sas?.Length);
+        Assert.Equal(
+            RelayCrypto.PairSas(config.Current.RelaySessions[0].Sid,
+                config.Current.RelaySessions[0].PublicKey, phone.PublicKey),
+            relay.Status.Sas);
+
+        await relay.PollOnceAsync(CancellationToken.None);
+        Assert.Equal(25, fake.LastWaitSeconds);
+        Assert.Equal(RelayState.Connected, relay.Status.State);
+    }
+
+    [Fact]
+    public async Task BeforeJoin_ShortWait_IsUsed_EvenAfterIdle()
+    {
+        using var temp = new TempDir();
+        var config = new ConfigStore(temp.Combine("config.json"), temp.Path);
+        config.Load();
+        config.Update(c =>
+        {
+            c.RelayEnabled = true;
+            c.RelayUrl = "https://relay.test";
+        });
+
+        var cfg = config.Current;
+        var tasks = new TaskStore(
+            cfg.InDir, cfg.OutDir, cfg.ProcessedDir, temp.Combine("state.json"),
+            new TaskStoreOptions { StableAge = TimeSpan.Zero });
+        using var log = new BridgeLog(temp.Combine("logs"));
+        var fake = new FakeRelayClient();
+        // Aggressive sparse policy: without the "no phone yet" guard the poller
+        // would drop into sparse mode after 50 ms and miss the join.
+        var policy = new RelayPollPolicy(
+            TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(200));
+        using var relay = new RelayService(
+            config, tasks, log, new OperationLog(), temp.Combine("relay-state.json"),
+            _ => fake, pollPolicy: policy);
+
+        await relay.EnsureSessionAsync(force: false);
+        relay.Start();
+        await Task.Delay(500);
+
+        Assert.False(relay.Status.Sparse);
+        Assert.True(Volatile.Read(ref fake.PollCount) > 2, "poller stalled before join");
+        Assert.InRange(fake.LastWaitSeconds, 1, 5);
+        Assert.Equal(RelayState.WaitingPhone, relay.Status.State);
+    }
+
+    [Fact]
+    public void PollPolicy_ShortWait_UntilPhoneKey_IsKnown()
+    {
+        var policy = RelayPollPolicy.Default;
+        Assert.Equal(4, policy.WaitSecondsFor(null));
+        Assert.Equal(4, policy.WaitSecondsFor("   "));
+        Assert.Equal(25, policy.WaitSecondsFor("BPxyz"));
+
+        // Custom values are clamped into the range relay accepts.
+        Assert.Equal(25, (policy with { WaitingPhoneWaitSeconds = 100 }).WaitSecondsFor(null));
+        Assert.Equal(1, (policy with { WaitingPhoneWaitSeconds = 0 }).WaitSecondsFor(null));
+        Assert.Equal(5, (policy with { WaitingPhoneWaitSeconds = 5 }).WaitSecondsFor(null));
+    }
+
+    [Fact]
+    public async Task Send_MarksPackageClaimed_AndQueueDoesNotResend()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_claim.json");
+
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+
+        var view = f.Tasks.GetTaskView(task.Id)!;
+        Assert.Equal(PackageStatus.Claimed, view.Status);
+        Assert.StartsWith("relay:", view.ClaimedBy);
+        Assert.Equal("Телефон 1 (интернет)", view.ClaimedByName);
+        Assert.Null(view.ClaimExpiresAt);
+        Assert.False(view.ResultReceived);
+        Assert.Single(f.Fake.Posted, e => e.Type == "task");
+
+        // Rebuilding the queue (e.g. after a config change) must not resend it.
+        f.Relay.QueuePendingTasks(force: true);
+        Assert.False(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Single(f.Fake.Posted, e => e.Type == "task");
+    }
+
+    [Fact]
+    public async Task Release_AfterRelaySend_ReturnsPackageToPhone()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_release.json");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Equal(PackageStatus.Claimed, f.Tasks.GetTaskView(task.Id)!.Status);
+
+        var release = f.Tasks.Release(task.Id);
+
+        Assert.Equal(ReleaseStatus.Ok, release.Status);
+        Assert.Equal(PackageStatus.Pending, f.Tasks.GetTaskView(task.Id)!.Status);
+
+        // The relay must forget it was already sent, otherwise the released package
+        // would never reach the phone again.
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Equal(2, f.Fake.Posted.Count(e => e.Type == "task"));
+        Assert.Equal(PackageStatus.Claimed, f.Tasks.GetTaskView(task.Id)!.Status);
+    }
+
+    [Fact]
+    public async Task ResultWithTaskNameOnly_ClosesPackage_AndNamesFileResult()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_result.json");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        var session = f.Config.Current.RelaySessions[0];
+
+        // Phone 0.1.56 sends the task file name but no task id.
+        var resultBytes = Encoding.UTF8.GetBytes("{\"ok\":true}");
+        var payload = new RelayResultPayload
+        {
+            TaskName = task.File,
+            Name = "scan.json",
+            ContentType = "application/json",
+            Size = resultBytes.Length,
+            Sha256 = Convert.ToHexString(SHA256.HashData(resultBytes)).ToLowerInvariant(),
+            DataBase64 = Convert.ToBase64String(resultBytes),
+        };
+        var plain = JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api);
+        var keys = RelayCrypto.DeriveSessionKeys(
+            RelayCrypto.SharedSecret(f.Phone.PrivateKey, f.Phone.PublicKey, session.PublicKey), session.Sid);
+
+        var resultId = RelayCrypto.NewUlid();
+        var ts = RelayCrypto.Timestamp(DateTimeOffset.UtcNow);
+        var aad = RelayCrypto.BuildAad(2, session.Sid, resultId, "result", "phone", ts, plain.Length, null);
+        var (nonce, ct) = RelayCrypto.Encrypt(keys.PhoneToBridge, plain, aad);
+        f.Fake.Inbox.Enqueue(new RelayMessage(
+            2, resultId, session.Sid, "result", "phone", ts, nonce, ct, plain.Length, null));
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Single(Directory.GetFiles(f.OutDir, "result_task_relay_result*.json"));
+        Assert.Equal(PackageStatus.Done, f.Tasks.GetTaskView(task.Id)!.Status);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == resultId);
+        Assert.Empty(f.Tasks.GetTasks(PackageStatus.Pending));
+        Assert.Empty(f.Relay.State.Queue);
+    }
+
+    [Fact]
+    public async Task ProgressLicense_IsStoredAcked_AndDoesNotChangeConnection()
+    {
+        using var f = new Fixture();
+        await f.JoinAndQueueTaskAsync("task_license.json");
+        Assert.Equal(RelayState.Connected, f.Relay.Status.State);
+
+        var json =
+            "{\"kind\":\"license\",\"tier\":\"active\",\"source\":\"rustore\",\"plan\":\"pro\"," +
+            "\"expires_at\":\"2027-03-12T00:00:00Z\",\"grace_until\":null," +
+            "\"checked_at\":\"2026-12-02T05:00:00Z\"}";
+        var message = f.PhoneMessage(RelayLicense.ProgressType, Encoding.UTF8.GetBytes(json));
+        f.Fake.Inbox.Enqueue(message);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        var license = f.Relay.Status.License;
+        Assert.NotNull(license);
+        Assert.Equal("active", license!.Tier);
+        Assert.Equal("pro", license.Plan);
+        Assert.True(license.ReceivedAt > DateTimeOffset.UtcNow.AddMinutes(-5));
+        Assert.Equal("active", f.Relay.State.License!.Tier);
+
+        // Ack/processed bookkeeping works exactly like for results.
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == message.Id);
+        Assert.Contains(message.Id, f.Relay.State.Processed);
+        Assert.DoesNotContain(message.Id, f.Relay.State.PendingAcks);
+
+        // Information only: the connection state is untouched.
+        Assert.Equal(RelayState.Connected, f.Relay.Status.State);
+        Assert.Equal("Подключено", f.Relay.Status.Detail);
+    }
+
+    [Fact]
+    public async Task ProgressUnknownKind_And_BrokenJson_AreIgnoredButAcked()
+    {
+        using var f = new Fixture();
+        await f.JoinAndQueueTaskAsync("task_license_unknown.json");
+
+        var unknown = f.PhoneMessage(RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"sync\",\"state\":\"whatever\"}"));
+        var broken = f.PhoneMessage(RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("not a json"));
+        f.Fake.Inbox.Enqueue(unknown);
+        f.Fake.Inbox.Enqueue(broken);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Null(f.Relay.Status.License);
+        Assert.Null(f.Relay.State.License);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == unknown.Id);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == broken.Id);
+        Assert.Equal(RelayState.Connected, f.Relay.Status.State);
+    }
+
+    [Fact]
+    public async Task CollectRequest_IsSentAsMeta_AndPhoneCanReleaseIt()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var collect = await f.QueueFileAsync("collect_pickup.csv",
+            "# request;УПД-77\n# title;Приёмка 02.12\n");
+        Assert.Equal(TaskKind.Collect, collect.Kind);
+
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+
+        var envelope = f.Fake.Posted.Last(e => e.Type == "task");
+        var payload = JsonSerializer.Deserialize<RelayTaskPayload>(f.Decrypt(envelope), JsonDefaults.Api)!;
+        Assert.Equal(TaskKind.Collect, payload.Kind);
+        Assert.Equal("УПД-77", payload.RequestId);
+        Assert.Equal("Приёмка 02.12", payload.Title);
+        Assert.Equal(collect.File, payload.TaskName);
+        Assert.Equal("", payload.DataBase64);
+        Assert.Equal(0, payload.Size);
+
+        // The phone frees the package: it goes back to the pool, nothing is closed.
+        var release = f.PhoneMessage(RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes($"{{\"kind\":\"release\",\"task_id\":\"{collect.Id}\"}}"));
+        f.Fake.Inbox.Enqueue(release);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+        Assert.Equal(PackageStatus.Pending, f.Tasks.GetTaskView(collect.Id)!.Status);
+        Assert.False(f.Tasks.GetTaskView(collect.Id)!.ResultReceived);
+        Assert.Contains(release.Id, f.Relay.State.Processed);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == release.Id);
+    }
+
+    [Fact]
+    public async Task CollectResult_IsSavedAsResultCollect_AndClosesPackage()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var collect = await f.QueueFileAsync("collect_pickup.csv",
+            "# request;УПД-78\n# title;Отгрузка\n");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+
+        var csv = "code,gtin,serial,status,scanned_at\n" +
+                  "4600000000001,1234567890123,SN1,ok,2026-12-02T10:00:00Z\n" +
+                  "4600000000002,1234567890124,SN2,ok,2026-12-02T10:00:05Z\n";
+        var bytes = Encoding.UTF8.GetBytes(csv);
+        var payload = new RelayResultPayload
+        {
+            TaskName = collect.File,
+            RequestId = "УПД-78",
+            Name = "collect.csv",
+            ContentType = "text/csv",
+            Size = bytes.Length,
+            Sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
+            DataBase64 = Convert.ToBase64String(bytes),
+        };
+
+        var message = f.PhoneMessage("result",
+            JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api));
+        f.Fake.Inbox.Enqueue(message);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        var saved = Assert.Single(Directory.GetFiles(f.OutDir, "result_collect_*.csv"));
+        Assert.StartsWith("result_collect_УПД-78_", Path.GetFileName(saved));
+        var text = await File.ReadAllTextAsync(saved);
+        Assert.Contains("code,gtin,serial,status,scanned_at", text);
+        Assert.Contains("4600000000001", text);
+        Assert.Contains("# task;", text);
+        Assert.Equal(PackageStatus.Done, f.Tasks.GetTaskView(collect.Id)!.Status);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == message.Id);
+    }
+
+    [Fact]
+    public async Task HugeDeclaredResult_IsIgnored_WithoutWritingOut()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var session = f.Config.Current.RelaySessions[0];
+        var id = RelayCrypto.NewUlid();
+        var ts = RelayCrypto.Timestamp(DateTimeOffset.UtcNow);
+        var message = new RelayMessage(2, id, session.Sid, "result", "phone", ts,
+            "nonce", "ct", RelayCrypto.MaxPlainBytes + 1, null);
+        f.Fake.Inbox.Enqueue(message);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Empty(Directory.GetFiles(f.OutDir));
+        Assert.Contains(id, f.Relay.State.Processed);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == id);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
@@ -224,6 +557,99 @@ public sealed class RelayServiceTests
         Assert.Equal(77, retry.TotalSeconds);
     }
 
+    /// <summary>Relay service with a fake relay client, a phone that already joined and queued packages.</summary>
+    private sealed class Fixture : IDisposable
+    {
+        public Fixture()
+        {
+            Config = new ConfigStore(Temp.Combine("config.json"), Temp.Path);
+            Config.Load();
+            Config.Update(c =>
+            {
+                c.RelayEnabled = true;
+                c.RelayUrl = "https://relay.test";
+            });
+
+            var cfg = Config.Current;
+            InDir = cfg.InDir;
+            OutDir = cfg.OutDir;
+            Tasks = new TaskStore(
+                cfg.InDir, cfg.OutDir, cfg.ProcessedDir, Temp.Combine("state.json"),
+                new TaskStoreOptions { StableAge = TimeSpan.Zero });
+            Log = new BridgeLog(Temp.Combine("logs"));
+            Fake = new FakeRelayClient();
+            Relay = new RelayService(
+                Config, Tasks, Log, new OperationLog(), Temp.Combine("relay-state.json"), _ => Fake);
+        }
+
+        public TempDir Temp { get; } = new();
+        public ConfigStore Config { get; }
+        public TaskStore Tasks { get; }
+        public BridgeLog Log { get; }
+        public FakeRelayClient Fake { get; }
+        public RelayService Relay { get; }
+        public string InDir { get; }
+        public string OutDir { get; }
+        public RelayCrypto.KeyPair Phone { get; private set; } = null!;
+
+        /// <summary>Creates a session, learns the phone key (no tasks queued).</summary>
+        public async Task JoinAsync()
+        {
+            await Relay.EnsureSessionAsync(force: false);
+            Phone = RelayCrypto.CreateKeyPair();
+            Fake.PeerPublicKey = Phone.PublicKey;
+            await Relay.PollOnceAsync(CancellationToken.None);
+        }
+
+        /// <summary>Creates a session, learns the phone key and puts one task file in the queue.</summary>
+        public async Task<PackageView> JoinAndQueueTaskAsync(string fileName)
+        {
+            await JoinAsync();
+            return await QueueFileAsync(fileName, "{\"items\":[1]}");
+        }
+
+        public async Task<PackageView> QueueFileAsync(string fileName, string content)
+        {
+            await File.WriteAllTextAsync(Path.Combine(InDir, fileName), content);
+            Tasks.Refresh();
+            Relay.QueuePendingTasks();
+            return Tasks.GetTasks(PackageStatus.Pending).Single(t => t.File == fileName);
+        }
+
+        /// <summary>Decrypts a bridge→phone envelope with the fake phone key.</summary>
+        public byte[] Decrypt(RelayEnvelope envelope)
+        {
+            var session = Config.Current.RelaySessions[0];
+            var keys = RelayCrypto.DeriveSessionKeys(
+                RelayCrypto.SharedSecret(Phone.PrivateKey, Phone.PublicKey, session.PublicKey), session.Sid);
+            return RelayCrypto.Decrypt(
+                keys.BridgeToPhone, envelope.Nonce, envelope.Ct,
+                RelayCrypto.BuildAad(2, session.Sid, envelope.Id, envelope.Type, envelope.From,
+                    envelope.Ts, envelope.Size, envelope.AckOf));
+        }
+
+        /// <summary>Encrypts a phone→bridge message the same way the Android client does.</summary>
+        public RelayMessage PhoneMessage(string type, byte[] plain)
+        {
+            var session = Config.Current.RelaySessions[0]
+                ?? throw new InvalidOperationException("session is not created");
+            var keys = RelayCrypto.DeriveSessionKeys(
+                RelayCrypto.SharedSecret(Phone.PrivateKey, Phone.PublicKey, session.PublicKey), session.Sid);
+            var id = RelayCrypto.NewUlid();
+            var ts = RelayCrypto.Timestamp(DateTimeOffset.UtcNow);
+            var aad = RelayCrypto.BuildAad(2, session.Sid, id, type, "phone", ts, plain.Length, null);
+            var (nonce, ct) = RelayCrypto.Encrypt(keys.PhoneToBridge, plain, aad);
+            return new RelayMessage(2, id, session.Sid, type, "phone", ts, nonce, ct, plain.Length, null);
+        }
+
+        public void Dispose()
+        {
+            Relay.Dispose();
+            Log.Dispose();
+            Temp.Dispose();
+        }
+    }
+
     private sealed class FakeRelayClient : IRelayClient
     {
         public string? PeerPublicKey { get; set; }
@@ -232,6 +658,7 @@ public sealed class RelayServiceTests
         public Queue<RelayMessage> Inbox { get; } = new();
         public RelayCreatedSession? Created { get; private set; }
         public int PollCount;
+        public int LastWaitSeconds;
 
         public string? LastDeviceId { get; private set; }
 
@@ -256,6 +683,7 @@ public sealed class RelayServiceTests
             string sid, string token, string? after, int waitSeconds, CancellationToken ct)
         {
             Interlocked.Increment(ref PollCount);
+            LastWaitSeconds = waitSeconds;
             if (Inbox.Count == 0)
                 return Task.FromResult(new RelayPollResult(NoContentWithPeer, after, PeerPublicKey,
                     Array.Empty<RelayMessage>(), false, null));

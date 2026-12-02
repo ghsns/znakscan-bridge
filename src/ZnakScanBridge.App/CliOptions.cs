@@ -11,6 +11,7 @@ internal sealed class CliOptions
     public bool Headless { get; private set; }
     public bool Minimized { get; private set; }
     public bool ResetToken { get; private set; }
+    public bool ShowScanKey { get; private set; }
     public int? RunSeconds { get; private set; }
     public bool ShowHelp { get; private set; }
     public string? Error { get; private set; }
@@ -77,6 +78,9 @@ internal sealed class CliOptions
                 case "--reset-token":
                     result.ResetToken = true;
                     break;
+                case "--show-scan-key":
+                    result.ShowScanKey = true;
+                    break;
                 case "--run-seconds":
                     if (int.TryParse(NextValue(), out var seconds) && seconds > 0)
                         result.RunSeconds = seconds;
@@ -112,8 +116,8 @@ internal sealed class CliOptions
     }
 
     public static string HelpText =>
-        """
-        ZnakScan Bridge — локальный мост заданий для 1С/Excel и телефона.
+        $"""
+        {AppInfo.Title} — локальный мост заданий для 1С/Excel и телефона.
 
         Параметры:
           --config <путь>        путь к config.json (по умолчанию %APPDATA%\ZnakScanBridge\config.json)
@@ -128,6 +132,7 @@ internal sealed class CliOptions
           --run-seconds <число>  выйти автоматически через N секунд (headless и GUI)
           --send-task <файл>     отправить CSV/JSON в очередь заданий и выйти
           --reset-token          сгенерировать новый токен при запуске
+          --show-scan-key        показать X-Scan-Key для обработки 1С и выйти
           --help                 эта справка
         """;
 }

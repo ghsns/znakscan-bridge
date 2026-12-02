@@ -116,20 +116,16 @@ public sealed class ConfigStore
         return snapshot;
     }
 
-    public string RegenerateToken()
-    {
-        var token = TokenGenerator.Create();
-        Update(c =>
-        {
-            c.Token = token;
-            c.PairedDevices.Clear();
-        });
-        return token;
-    }
+    /// <summary>
+    /// «Отозвать все» by another name: rotates the shared legacy token and clears
+    /// the device list. Pairing a single phone does not call this.
+    /// </summary>
+    public string RegenerateToken() => RevokeAllDevices();
 
     /// <summary>
-    /// Invalidates every pairing at once: the local token and paired devices, plus
-    /// the stored internet session (the caller recreates it when relay is enabled).
+    /// Full reset: every phone (including legacy ones), the shared token and the
+    /// stored internet sessions. Used only by explicit administrator actions
+    /// (`--reset-token`, «Отозвать все»); the 6-digit code rotation does not call it.
     /// </summary>
     public string ResetPairing()
     {
@@ -139,6 +135,7 @@ public sealed class ConfigStore
             c.Token = token;
             c.PairedDevices.Clear();
             c.RelaySession = null;
+            c.RelaySessions.Clear();
         });
         return token;
     }
@@ -158,11 +155,224 @@ public sealed class ConfigStore
                 PairedAt = DateTimeOffset.UtcNow,
                 UserAgent = userAgent,
                 Platform = platform,
+                Legacy = true,
             });
 
             if (c.PairedDevices.Count > 20)
                 c.PairedDevices = c.PairedDevices.OrderByDescending(d => d.PairedAt).Take(20).ToList();
         });
+    }
+
+    /// <summary>
+    /// Registers a phone at <c>POST /pair</c> and returns its own bearer token.
+    /// Only <see cref="PairedDevice.TokenHash"/> is stored. Re-pairing the same
+    /// device id rotates the token; the previous hash stays valid for a day so a
+    /// racing client does not lock itself out.
+    /// </summary>
+    public (PairedDevice Device, string Token) PairDevice(
+        string? deviceId,
+        string name,
+        string ip,
+        string? userAgent,
+        string? platform)
+    {
+        var id = DeviceTokens.CleanId(deviceId);
+        var cleanName = CleanDeviceName(name);
+        var token = DeviceTokens.Create();
+        var hash = DeviceTokens.Hash(token);
+        var device = new PairedDevice();
+
+        Update(c =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var existing = id.Length > 0
+                ? c.PairedDevices.FirstOrDefault(d =>
+                    string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase))
+                : c.PairedDevices.FirstOrDefault(d =>
+                    d.Id.Length == 0 &&
+                    string.Equals(d.Name, cleanName, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(d.Ip, ip, StringComparison.OrdinalIgnoreCase));
+
+            // Upgrade a pre-1.2.7 record (no device id) instead of leaving a
+            // second «общий (устаревший)» row for the same phone.
+            if (existing is null && id.Length > 0)
+            {
+                existing = c.PairedDevices.FirstOrDefault(d =>
+                    d.Id.Length == 0 &&
+                    string.Equals(d.Ip, ip, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(d.Name, cleanName, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (existing is null)
+            {
+                device = new PairedDevice
+                {
+                    Id = id,
+                    Name = cleanName,
+                    Ip = ip,
+                    PairedAt = now,
+                    LastSeenAt = now,
+                    UserAgent = userAgent,
+                    Platform = platform,
+                    TokenHash = hash,
+                };
+                c.PairedDevices.Add(device);
+            }
+            else
+            {
+                if (existing.TokenHash.Length > 0)
+                {
+                    existing.PreviousTokenHash = existing.TokenHash;
+                    existing.PreviousTokenUntil = now + DeviceTokens.PreviousTokenGrace;
+                }
+
+                existing.Id = id.Length > 0 ? id : existing.Id;
+                existing.Name = cleanName;
+                existing.Ip = ip;
+                existing.UserAgent = userAgent ?? existing.UserAgent;
+                existing.Platform = platform ?? existing.Platform;
+                existing.TokenHash = hash;
+                existing.LastSeenAt = now;
+                existing.Legacy = false;
+                device = existing;
+            }
+
+            TrimDevices(c);
+        });
+
+        return (device.Clone(), token);
+    }
+
+    /// <summary>Revokes one phone: its token stops working, other phones are untouched.</summary>
+    public bool RevokeDevice(string deviceId)
+    {
+        var id = DeviceTokens.CleanId(deviceId);
+        if (id.Length == 0)
+            return false;
+
+        var found = false;
+        lock (_gate)
+        {
+            EnsureLoadedLocked();
+            found = _config.PairedDevices.Any(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!found)
+            return false;
+
+        Update(c => c.PairedDevices.RemoveAll(d =>
+            string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase)));
+        return true;
+    }
+
+    /// <summary>
+    /// «Отозвать все»: removes every phone and rotates the shared legacy token, so
+    /// an old client that never got its own token is cut off too.
+    /// </summary>
+    public string RevokeAllDevices()
+    {
+        var token = TokenGenerator.Create();
+        Update(c =>
+        {
+            c.Token = token;
+            c.PairedDevices.Clear();
+        });
+        return token;
+    }
+
+    /// <summary>Updates «последняя активность» for a device; written at most once a minute.</summary>
+    public void TouchDevice(string deviceId)
+    {
+        var id = DeviceTokens.CleanId(deviceId);
+        if (id.Length == 0)
+            return;
+
+        lock (_gate)
+        {
+            if (!_loaded)
+                return;
+
+            var device = _config.PairedDevices.FirstOrDefault(d =>
+                string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (device is null)
+                return;
+
+            var now = DateTimeOffset.UtcNow;
+            var persist = device.LastSeenAt is not { } last || now - last > TimeSpan.FromSeconds(60);
+            device.LastSeenAt = now;
+            if (!persist)
+                return;
+
+            try
+            {
+                SaveLocked();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _warnings.Add($"Не удалось сохранить активность устройства: {ex.Message}");
+            }
+        }
+    }
+
+    private static string CleanDeviceName(string? name)
+    {
+        var cleaned = new string((name ?? "").Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length > 64)
+            cleaned = cleaned[..64];
+        return cleaned.Length == 0 ? "Устройство" : cleaned;
+    }
+
+    private static void TrimDevices(AppConfig c)
+    {
+        if (c.PairedDevices.Count <= 20)
+            return;
+        var keep = c.PairedDevices
+            .OrderByDescending(d => d.LastSeenAt ?? d.PairedAt)
+            .Take(20)
+            .ToHashSet();
+        c.PairedDevices = c.PairedDevices.Where(keep.Contains).ToList();
+    }
+
+    /// <summary>
+    /// Device records from an older Bridge have no token hash: they are marked
+    /// <see cref="PairedDevice.Legacy"/> and keep working with the shared token.
+    /// Expired «previous token» hashes are dropped, duplicates by device id are
+    /// collapsed.
+    /// </summary>
+    private void NormalizeDevices(AppConfig c)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var normalised = new List<PairedDevice>(c.PairedDevices.Count);
+        foreach (var device in c.PairedDevices)
+        {
+            if (device is null)
+                continue;
+
+            device.Id = DeviceTokens.CleanId(device.Id);
+            device.Name = CleanDeviceName(device.Name);
+            device.TokenHash ??= "";
+            device.Ip ??= "";
+            if (device.TokenHash.Length == 0)
+                device.Legacy = true;
+
+            if (device.PreviousTokenUntil is { } until && until <= now)
+            {
+                device.PreviousTokenHash = null;
+                device.PreviousTokenUntil = null;
+            }
+
+            if (device.PairedAt == default)
+                device.PairedAt = device.LastSeenAt ?? now;
+
+            normalised.Add(device);
+        }
+
+        c.PairedDevices = normalised
+            .GroupBy(d => d.Id.Length > 0 ? "id:" + d.Id.ToLowerInvariant() : "ip:" + d.Ip + "|" + d.Name.ToLowerInvariant())
+            .Select(g => g.OrderByDescending(d => d.LastSeenAt ?? d.PairedAt).First())
+            .OrderByDescending(d => d.LastSeenAt ?? d.PairedAt)
+            .Take(20)
+            .ToList();
     }
 
     private void EnsureLoadedLocked()
@@ -186,11 +396,20 @@ public sealed class ConfigStore
     private static void ProtectSecrets(AppConfig c)
     {
         c.Token = SecretProtector.Protect(c.Token);
+        c.ScanApiKey = SecretProtector.Protect(c.ScanApiKey);
         c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret);
-        if (c.RelaySession is { } session)
+        foreach (var session in c.RelaySessions ?? new List<RelaySession>())
         {
+            if (session is null)
+                continue;
             session.Token = SecretProtector.Protect(session.Token);
             session.PrivateKey = SecretProtector.Protect(session.PrivateKey);
+        }
+
+        if (c.RelaySession is { } legacy)
+        {
+            legacy.Token = SecretProtector.Protect(legacy.Token);
+            legacy.PrivateKey = SecretProtector.Protect(legacy.PrivateKey);
         }
     }
 
@@ -215,6 +434,20 @@ public sealed class ConfigStore
             }
         }
 
+        if (SecretProtector.IsProtected(c.ScanApiKey))
+        {
+            if (SecretProtector.TryUnprotect(c.ScanApiKey, out var scanKey, out var error))
+            {
+                c.ScanApiKey = scanKey;
+            }
+            else
+            {
+                c.ScanApiKey = "";
+                _warnings.Add($"Ключ скана зашифрован для другого пользователя или компьютера ({error}). " +
+                              "Сгенерирован новый — обработку 1С нужно настроить заново.");
+            }
+        }
+
         if (SecretProtector.IsProtected(c.RelayDeviceSecret))
         {
             if (SecretProtector.TryUnprotect(c.RelayDeviceSecret, out var secret, out var error))
@@ -229,9 +462,19 @@ public sealed class ConfigStore
             }
         }
 
-        if (c.RelaySession is not { } session)
-            return;
+        c.RelaySessions ??= new List<RelaySession>();
+        foreach (var session in c.RelaySessions)
+        {
+            if (session is not null)
+                UnprotectRelaySession(session);
+        }
 
+        if (c.RelaySession is { } legacy)
+            UnprotectRelaySession(legacy);
+    }
+
+    private void UnprotectRelaySession(RelaySession session)
+    {
         var broken = false;
         if (SecretProtector.IsProtected(session.Token))
         {
@@ -313,12 +556,18 @@ public sealed class ConfigStore
             _warnings.Add("Токен отсутствовал или был повреждён; сгенерирован новый. Телефон нужно сопрячь заново.");
         }
 
+        if (!TokenGenerator.IsWellFormed(c.ScanApiKey) ||
+            string.Equals(c.ScanApiKey, c.Token, StringComparison.Ordinal))
+        {
+            c.ScanApiKey = TokenGenerator.Create();
+            _warnings.Add("Ключ локальной очереди сканов создан/обновлён (X-Scan-Key для 1С).");
+        }
+
         c.PairedDevices ??= new List<PairedDevice>();
-        c.PairedDevices = c.PairedDevices
-            .Where(d => d is not null && !string.IsNullOrWhiteSpace(d.Name))
-            .OrderByDescending(d => d.PairedAt)
-            .Take(20)
-            .ToList();
+        NormalizeDevices(c);
+
+        // Old config.json has no «notifications» group: all popups stay enabled.
+        c.Notifications ??= new NotificationSettings();
 
         if (c.CreatedAt == default)
             c.CreatedAt = DateTimeOffset.UtcNow;
@@ -333,34 +582,94 @@ public sealed class ConfigStore
         if (!RelayCrypto.TryDecodeSecret(c.RelayDeviceSecret, out _))
             c.RelayDeviceSecret = RelayCrypto.CreateDeviceSecret();
 
-        var s = c.RelaySession;
-        if (s is null)
-            return;
+        c.RelaySessions ??= new List<RelaySession>();
 
-        s.Sid ??= "";
-        s.Token ??= "";
-        s.PublicKey ??= "";
-        s.PrivateKey ??= "";
-        s.ShortCode ??= "";
-        s.Fingerprint ??= "";
-        s.Sas ??= "";
-        var sidOk = s.Sid.Length == 32 && s.Sid.All(Uri.IsHexDigit);
-        var tokenOk = !string.IsNullOrWhiteSpace(s.Token) && s.Token.StartsWith("v2.", StringComparison.Ordinal);
-        var pubOk = RelayCrypto.TryDecodePublicKey(s.PublicKey, out _);
-        var privOk = RelayCrypto.TryDecodePrivateKey(s.PrivateKey, out _);
-        if (!sidOk || !tokenOk || !pubOk || !privOk)
+        // ≤1.3.0 kept exactly one session in `relaySession`: move it into the list.
+        if (c.RelaySession is { } legacy)
         {
+            var duplicate = c.RelaySessions.Any(s =>
+                s is not null && string.Equals(s.Sid, legacy.Sid, StringComparison.Ordinal));
+            if (!duplicate)
+                c.RelaySessions.Add(legacy);
             c.RelaySession = null;
-            _warnings.Add("Сохранённая relay-сессия повреждена; будет создана новая при включении интернет-режима.");
-            return;
+            _warnings.Add("Настройки интернет-режима обновлены: телефон перенесён в список телефонов.");
         }
 
-        s.ShortCode = NormalizeShortCode(s.ShortCode);
-        s.Label = string.IsNullOrWhiteSpace(s.Label) ? RelayDefaults.ProductLabel : s.Label.Trim();
-        if (s.CreatedAt == default)
-            s.CreatedAt = DateTimeOffset.UtcNow;
-        if (s.ExpiresAt == default || s.ExpiresAt <= s.CreatedAt)
-            s.ExpiresAt = s.CreatedAt.AddDays(30);
+        var valid = new List<RelaySession>(c.RelaySessions.Count);
+        var dropped = 0;
+        foreach (var s in c.RelaySessions)
+        {
+            if (s is null)
+                continue;
+
+            s.Sid ??= "";
+            s.Token ??= "";
+            s.PublicKey ??= "";
+            s.PrivateKey ??= "";
+            s.ShortCode ??= "";
+            s.Fingerprint ??= "";
+            s.Sas ??= "";
+            s.Name ??= "";
+            var sidOk = s.Sid.Length == 32 && s.Sid.All(Uri.IsHexDigit);
+            var tokenOk = !string.IsNullOrWhiteSpace(s.Token) && s.Token.StartsWith("v2.", StringComparison.Ordinal);
+            var pubOk = RelayCrypto.TryDecodePublicKey(s.PublicKey, out _);
+            var privOk = RelayCrypto.TryDecodePrivateKey(s.PrivateKey, out _);
+            if (!sidOk || !tokenOk || !pubOk || !privOk)
+            {
+                dropped++;
+                continue;
+            }
+
+            if (valid.Any(v => string.Equals(v.Sid, s.Sid, StringComparison.Ordinal)))
+            {
+                dropped++;
+                continue;
+            }
+
+            s.ShortCode = NormalizeShortCode(s.ShortCode);
+            s.Label = string.IsNullOrWhiteSpace(s.Label) ? RelayDefaults.ProductLabel : s.Label.Trim();
+            s.Name = CleanRelayPhoneName(s.Name);
+            if (s.CreatedAt == default)
+                s.CreatedAt = DateTimeOffset.UtcNow;
+            if (s.ExpiresAt == default || s.ExpiresAt <= s.CreatedAt)
+                s.ExpiresAt = s.CreatedAt.AddDays(30);
+            valid.Add(s);
+        }
+
+        if (dropped > 0)
+            _warnings.Add("Часть сохранённых relay-сессий повреждена и удалена; телефон нужно подключить заново.");
+
+        c.RelaySessions = valid
+            .OrderBy(s => s.CreatedAt)
+            .ThenBy(s => s.Sid, StringComparer.Ordinal)
+            .Take(RelayDefaults.MaxPhones)
+            .ToList();
+        EnsureRelayPhoneNames(c);
+    }
+
+    /// <summary>Gives stored phones stable spoken names («Телефон 1», «Телефон 2», …).</summary>
+    private static void EnsureRelayPhoneNames(AppConfig c)
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var index = 1;
+        foreach (var session in c.RelaySessions)
+        {
+            if (session.Name.Length > 0 && used.Add(session.Name))
+                continue;
+
+            string name;
+            do
+            {
+                name = $"Телефон {index++}";
+            } while (!used.Add(name));
+            session.Name = name;
+        }
+    }
+
+    private static string CleanRelayPhoneName(string? value)
+    {
+        var cleaned = new string((value ?? "").Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+        return cleaned.Length <= 32 ? cleaned : cleaned[..32];
     }
 
     private string NormalizeRelayUrl(string? value)

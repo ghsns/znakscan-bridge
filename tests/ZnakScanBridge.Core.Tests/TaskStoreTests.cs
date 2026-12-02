@@ -75,6 +75,10 @@ public sealed class TaskStoreTests
         f.WriteTask("other.csv");
         f.WriteTask("task002.txt");
         File.WriteAllText(Path.Combine(f.In, "~$task003.csv"), "lock");
+        File.WriteAllText(Path.Combine(f.In, ".hidden.csv"), "hidden");
+        File.WriteAllText(Path.Combine(f.In, "download.csv.part"), "partial");
+        File.WriteAllText(Path.Combine(f.In, "thumbs.db"), "junk");
+        File.WriteAllText(Path.Combine(f.In, "notes"), "no extension");
 
         var tasks = f.Store.GetTasks();
 
@@ -144,6 +148,34 @@ public sealed class TaskStoreTests
         Assert.Null(pending.ClaimedByName);
         Assert.Equal(ClaimStatus.Ok, f.Store.Claim(id, "phone-B").Status);
         Assert.Null(f.Store.GetTaskView(id)!.ClaimedByName);
+    }
+
+    [Fact]
+    public void MarkSentToPhone_ClaimsWithoutTtl_AndReleaseReopens()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task010.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+
+        var releasedIds = new List<string>();
+        f.Store.Released += ids => releasedIds.AddRange(ids);
+
+        Assert.True(f.Store.MarkSentToPhone(id));
+        var claimed = f.Store.GetTaskView(id)!;
+        Assert.Equal(PackageStatus.Claimed, claimed.Status);
+        Assert.Equal(TaskStore.RelayDevice, claimed.ClaimedBy);
+        Assert.Equal(TaskStore.RelayDeviceName, claimed.ClaimedByName);
+        Assert.Null(claimed.ClaimExpiresAt);
+        Assert.DoesNotContain(f.Store.GetTasks(PackageStatus.Pending), v => v.Id == id);
+
+        // No TTL: a scan hours later keeps the package claimed (no silent resend).
+        f.Clock.Advance(TimeSpan.FromHours(2));
+        Assert.Equal(PackageStatus.Claimed, f.Store.GetTaskView(id)!.Status);
+
+        var release = f.Store.Release(id);
+        Assert.Equal(ReleaseStatus.Ok, release.Status);
+        Assert.Equal(PackageStatus.Pending, f.Store.GetTaskView(id)!.Status);
+        Assert.Contains(id, releasedIds);
     }
 
     [Fact]

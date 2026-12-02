@@ -15,7 +15,10 @@ public sealed record PackageView(
     string? ResultName,
     DateTimeOffset? DoneAt,
     string? ProcessedName,
-    string? Doc = null);
+    string? Doc = null,
+    string Kind = TaskKind.Task,
+    string? RequestId = null,
+    string? Title = null);
 
 public sealed record PackageChange(
     IReadOnlyList<string> AddedPending,
@@ -107,6 +110,10 @@ public sealed class TaskStoreOptions
     public TimeSpan ClaimTtl { get; init; } = TimeSpan.FromMinutes(10);
     public int MaxListed { get; init; } = 200;
     public int HashCacheLimit { get; init; } = 2000;
+    /// <summary>Hard cap for any In file; larger files are moved to In\rejected without reading.</summary>
+    public long MaxTaskFileBytes { get; init; } = 20 * 1024 * 1024;
+    /// <summary>Meta-only collect request cap (JSON/CSV header, no code list).</summary>
+    public long MaxCollectRequestBytes { get; init; } = CollectTask.MaxBytes;
     /// <summary>
     /// 1С compatibility: after ack copy the last result to <c>Out\result.csv</c>.
     /// The task store also exposes a mutable <see cref="TaskStore.PublishResultAlias"/>.

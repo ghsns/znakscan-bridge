@@ -32,6 +32,8 @@ public sealed class TaskStore
     private long _version;
     private DateTimeOffset _lastPrune = DateTimeOffset.MinValue;
     private readonly HashSet<string> _unstableLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _rejectedLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _quarantineFailed = new(StringComparer.OrdinalIgnoreCase);
     private bool _publishResultAlias;
 
     public TaskStore(
@@ -57,6 +59,19 @@ public sealed class TaskStore
     }
 
     public event Action<PackageChange>? Changed;
+
+    /// <summary>
+    /// Raised (outside the store lock) after packages were released back to
+    /// <see cref="PackageStatus.Pending"/>. The relay uses it to allow sending the
+    /// same package to the phone again.
+    /// </summary>
+    public event Action<IReadOnlyList<string>>? Released;
+
+    /// <summary>Owner id of a package handed over through the relay (internet mode).</summary>
+    public const string RelayDevice = "relay";
+
+    /// <summary>Human name shown in the queue for a relay claim.</summary>
+    public const string RelayDeviceName = "Телефон (интернет)";
 
     public string InDir { get { lock (_gate) return _inDir; } }
     public string OutDir { get { lock (_gate) return _outDir; } }
@@ -237,6 +252,98 @@ public sealed class TaskStore
     }
 
     /// <summary>
+    /// Internet mode: the phone never calls <c>/task/claim</c>, so the Bridge marks the
+    /// package as handed over right after a successful relay POST. The claim has no TTL
+    /// — it must not revert on its own, otherwise the same file would be sent twice.
+    /// The operator can release it from the queue at any time.
+    /// </summary>
+    public bool MarkSentToPhone(string id, string? deviceName = null)
+    {
+        PackageChange change;
+        bool marked;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+
+            var state = _states.Get(id);
+            marked = state is not null &&
+                     state.Status is not (PackageStatus.Done or PackageStatus.Missing);
+            if (marked && state is not null)
+            {
+                state.Status = PackageStatus.Claimed;
+                state.ClaimedBy = RelayDevice;
+                state.ClaimedByName = string.IsNullOrWhiteSpace(deviceName)
+                    ? RelayDeviceName
+                    : deviceName.Trim();
+                state.ClaimedAt = now;
+                state.ClaimExpiresAt = null;
+                _states.Put(state);
+                _states.SaveIfDirty();
+                _log?.Info($"Задание {state.FileName} отправлено в интернет: ожидание результата.");
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: marked);
+            if (marked)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (marked)
+            RaiseChanged(change);
+        return marked;
+    }
+
+    /// <summary>
+    /// Atomically hands a pending package to one internet-mode phone. Returns false
+    /// when the package is no longer free (another session or a local phone took it),
+    /// so the same file can never be sent to two phones.
+    /// </summary>
+    public bool TryClaimForRelay(string id, string ownerId, string? ownerName)
+    {
+        PackageChange change;
+        bool claimed;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+
+            var state = _states.Get(id);
+            claimed = state is not null &&
+                      state.Status == PackageStatus.Pending &&
+                      state.ResultReceivedAt is null;
+            if (claimed && state is not null)
+            {
+                state.Status = PackageStatus.Claimed;
+                state.ClaimedBy = string.IsNullOrWhiteSpace(ownerId) ? RelayDevice : ownerId.Trim();
+                state.ClaimedByName = string.IsNullOrWhiteSpace(ownerName)
+                    ? RelayDeviceName
+                    : ownerName.Trim();
+                state.ClaimedAt = now;
+                state.ClaimExpiresAt = null;
+                _states.Put(state);
+                _states.SaveIfDirty();
+                _log?.Info($"Задание {state.FileName} отправлено в интернет ({state.ClaimedByName}).");
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: claimed);
+            if (claimed)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (claimed)
+            RaiseChanged(change);
+        return claimed;
+    }
+
+    /// <summary>
     /// Manual release: clears the claim regardless of TTL. Idempotent for an already
     /// pending package. Does not reopen a package whose result was already received
     /// (that one must be acked) or a done package.
@@ -294,7 +401,117 @@ public sealed class TaskStore
         }
 
         RaiseChanged(change);
+        if (outcome.Status == ReleaseStatus.Ok && outcome.Task is { } releasedTask)
+            RaiseReleased(new[] { releasedTask.Id });
         return outcome;
+    }
+
+    /// <summary>
+    /// Frees every claim this device holds. Called when the phone is revoked: its
+    /// token no longer works, so it can never ack — the packages would otherwise
+    /// hang until the claim TTL (10 minutes). Matches by device id and, because an
+    /// older client sent its operator name as the claim owner, by that name too.
+    /// </summary>
+    public int ReleaseClaimsByDevice(string deviceId, string? deviceName = null)
+    {
+        var id = (deviceId ?? "").Trim();
+        var name = (deviceName ?? "").Trim();
+        if (id.Length == 0 && name.Length == 0)
+            return 0;
+
+        var released = 0;
+        var releasedIds = new List<string>();
+        PackageChange change;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+            foreach (var state in _states.All())
+            {
+                if (state.Status != PackageStatus.Claimed || state.ResultReceivedAt is not null)
+                    continue;
+                var matches = (id.Length > 0 && SameDevice(state.ClaimedBy, id)) ||
+                              (name.Length > 0 && SameDevice(state.ClaimedBy, name)) ||
+                              (name.Length > 0 && SameDevice(state.ClaimedByName, name));
+                if (!matches)
+                    continue;
+
+                var previous = state.ClaimedByName is { Length: > 0 }
+                    ? $"{state.ClaimedByName} / {state.ClaimedBy}"
+                    : state.ClaimedBy;
+                state.Status = PackageStatus.Pending;
+                state.ClaimedBy = null;
+                state.ClaimedByName = null;
+                state.ClaimedAt = null;
+                state.ClaimExpiresAt = null;
+                _states.Put(state);
+                _log?.Info($"Задание {state.FileName} освобождено: устройство отозвано (было: {previous ?? "—"}).");
+                releasedIds.Add(state.Id);
+                released++;
+            }
+
+            if (released > 0)
+                _states.SaveIfDirty();
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: released > 0);
+            if (released > 0)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (released > 0)
+        {
+            RaiseChanged(change);
+            RaiseReleased(releasedIds);
+        }
+        return released;
+    }
+
+    /// <summary>Frees all claims (revoke-all); returns how many packages came back.</summary>
+    public int ReleaseAllClaims()
+    {
+        var released = 0;
+        var releasedIds = new List<string>();
+        PackageChange change;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            ScanLocked(now);
+            foreach (var state in _states.All())
+            {
+                if (state.Status != PackageStatus.Claimed || state.ResultReceivedAt is not null)
+                    continue;
+                state.Status = PackageStatus.Pending;
+                state.ClaimedBy = null;
+                state.ClaimedByName = null;
+                state.ClaimedAt = null;
+                state.ClaimExpiresAt = null;
+                _states.Put(state);
+                releasedIds.Add(state.Id);
+                released++;
+            }
+
+            if (released > 0)
+                _states.SaveIfDirty();
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: released > 0);
+            if (released > 0)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (released > 0)
+        {
+            RaiseChanged(change);
+            RaiseReleased(releasedIds);
+        }
+        return released;
     }
 
     public AckOutcome Ack(string id, bool? deleteOverride = null)
@@ -381,7 +598,8 @@ public sealed class TaskStore
         string? uploadFileName,
         string? contentType,
         string device,
-        string? deviceName = null)
+        string? deviceName = null,
+        string? requestId = null)
     {
         ResultOutcome outcome;
         PackageChange change;
@@ -442,10 +660,26 @@ public sealed class TaskStore
                 return outcome;
             }
 
+            // Defence against hostile results: bounded rows/columns/fields/header.
+            if (string.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase))
+            {
+                var check = CsvGuard.Validate(payload);
+                if (!check.Ok)
+                {
+                    _log?.Warn($"Результат отклонён ({check.Error}): {state.FileName}.");
+                    outcome = new ResultOutcome(ResultStatus.Conflict, null, check.Error);
+                    var v4 = BuildWaitingViewsLocked();
+                    change = BuildChangeLocked(v4, force: false);
+                    return outcome;
+                }
+            }
+
             try
             {
                 Directory.CreateDirectory(_outDir);
-                var baseName = FileNames.BuildResultBaseName(state.FileName, now);
+                var baseName = string.Equals(state.Kind, TaskKind.Collect, StringComparison.Ordinal)
+                    ? FileNames.BuildCollectResultBaseName(state.RequestId ?? requestId, now)
+                    : FileNames.BuildResultBaseName(state.FileName, now);
                 var finalPath = FileNames.UniquePath(_outDir, baseName + ext);
                 var tempPath = Path.Combine(_outDir, $".tmp-{Guid.NewGuid():N}{ext}");
 
@@ -595,6 +829,9 @@ public sealed class TaskStore
 
         foreach (var path in EnumerateTaskFiles())
         {
+            if (_quarantineFailed.Contains(path))
+                continue;
+
             try
             {
                 var fi = new FileInfo(path);
@@ -604,6 +841,17 @@ public sealed class TaskStore
                     continue;
                 if (fi.Length <= 0)
                     continue;
+
+                // Never read a huge or sparse file: check the length first.
+                if (fi.Length > _options.MaxTaskFileBytes)
+                {
+                    QuarantineLocked(path, fi.Name,
+                        $"размер больше {_options.MaxTaskFileBytes / (1024 * 1024)} МБ");
+                    continue;
+                }
+
+                var ext = Path.GetExtension(fi.Name);
+                var isJson = string.Equals(ext, ".json", StringComparison.OrdinalIgnoreCase);
 
                 var lengthBefore = fi.Length;
                 var ticksBefore = fi.LastWriteTimeUtc.Ticks;
@@ -629,10 +877,49 @@ public sealed class TaskStore
                 if (_unstableLogged.Remove(path))
                     _log?.Info($"Файл {fi.Name} стабилен, задание добавлено в очередь.");
 
-                var doc = TaskDocument.ReadFromTaskFile(path) ?? TaskDocument.FromFileName(fi.Name);
+                // Meta-only «сбор кодов» request: no code list, only request_id/title.
+                var collect = CollectTask.TryRead(path);
+                if (collect.IsCollect && !collect.IsValid)
+                {
+                    QuarantineLocked(path, fi.Name, collect.Error ?? "некорректный запрос сбора");
+                    continue;
+                }
+
+                // A JSON task must be either a valid collect request, a known object
+                // without `type` (legacy ordinary task), or it is rejected.
+                if (isJson)
+                {
+                    var allowedJson = collect.IsValid ||
+                                      (collect.IsJson && !collect.JsonBroken &&
+                                       collect.JsonType is null && !collect.IsCollect);
+                    if (!allowedJson)
+                    {
+                        QuarantineLocked(path, fi.Name,
+                            collect.Error ?? "JSON не является заданием");
+                        continue;
+                    }
+                }
+
+                if (collect.IsValid && fi.Length > _options.MaxCollectRequestBytes)
+                {
+                    QuarantineLocked(path, fi.Name, "запрос сбора больше 64 КБ");
+                    continue;
+                }
+
+                var doc = collect.IsValid
+                    ? null
+                    : TaskDocument.ReadFromTaskFile(path) ?? TaskDocument.FromFileName(fi.Name);
 
                 var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
                 var state = _states.Get(id);
+
+                if (collect.IsValid && HasActiveCollectLocked(collect.RequestId!, id))
+                {
+                    if (_rejectedLogged.Add(path))
+                        _log?.Warn($"Файл {fi.Name}: запрос сбора «{collect.RequestId}» уже активен; " +
+                                   "задание не создано, дождитесь результата.");
+                    continue;
+                }
 
                 if (state is null)
                 {
@@ -643,6 +930,9 @@ public sealed class TaskStore
                         Size = fi.Length,
                         Sha256 = sha,
                         Doc = doc,
+                        Kind = collect.IsValid ? TaskKind.Collect : TaskKind.Task,
+                        RequestId = collect.IsValid ? collect.RequestId : null,
+                        Title = collect.IsValid ? collect.Title : null,
                         CreatedAt = SafeCreatedAt(fi, now),
                         FirstSeenAt = now,
                         Status = PackageStatus.Pending,
@@ -676,6 +966,25 @@ public sealed class TaskStore
                         dirty = true;
                     }
 
+                    var kind = collect.IsValid ? TaskKind.Collect : TaskKind.Task;
+                    var requestId = collect.IsValid ? collect.RequestId : null;
+                    var title = collect.IsValid ? collect.Title : null;
+                    if (!string.Equals(state.Kind, kind, StringComparison.Ordinal))
+                    {
+                        state.Kind = kind;
+                        dirty = true;
+                    }
+                    if (!string.Equals(state.RequestId, requestId, StringComparison.Ordinal))
+                    {
+                        state.RequestId = requestId;
+                        dirty = true;
+                    }
+                    if (!string.Equals(state.Title, title, StringComparison.Ordinal))
+                    {
+                        state.Title = title;
+                        dirty = true;
+                    }
+
                     if (state.FirstSeenAt == default)
                     {
                         state.FirstSeenAt = now;
@@ -704,6 +1013,13 @@ public sealed class TaskStore
             {
                 // File is being written or removed; retry on the next scan.
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // One hostile file must never stop the scan loop.
+                _hashCache.Remove(path);
+                if (_rejectedLogged.Add(path))
+                    _log?.Warn($"Файл {Path.GetFileName(path)} пропущен ({ex.GetType().Name}).");
+            }
         }
 
         foreach (var state in _states.All())
@@ -731,6 +1047,29 @@ public sealed class TaskStore
         {
             _lastPrune = now;
             _states.Prune(now);
+        }
+    }
+
+    /// <summary>
+    /// Moves a hostile/oversized file out of In so it is not re-read on every scan.
+    /// If the move fails (file locked), the path is ignored for this session.
+    /// </summary>
+    private void QuarantineLocked(string path, string fileName, string reason)
+    {
+        _log?.Warn($"Файл {fileName} отклонён: {reason}.");
+        try
+        {
+            var dir = Path.Combine(_inDir, "rejected");
+            Directory.CreateDirectory(dir);
+            var destination = FileNames.UniquePath(dir, fileName);
+            File.Move(path, destination);
+            _hashCache.Remove(path);
+            _log?.Info($"Файл {fileName} перемещён в In\\rejected.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _quarantineFailed.Add(path);
+            _log?.Warn($"Не удалось переместить {fileName} в In\\rejected ({ex.Message}); файл игнорируется.");
         }
     }
 
@@ -791,6 +1130,16 @@ public sealed class TaskStore
         }
         catch { /* ignore */ }
         return now;
+    }
+
+    /// <summary>Another active collect package with the same request_id is not allowed.</summary>
+    private bool HasActiveCollectLocked(string requestId, string exceptId)
+    {
+        return _states.All().Any(s =>
+            !string.Equals(s.Id, exceptId, StringComparison.Ordinal) &&
+            string.Equals(s.Kind, TaskKind.Collect, StringComparison.Ordinal) &&
+            string.Equals(s.RequestId, requestId, StringComparison.OrdinalIgnoreCase) &&
+            s.Status is PackageStatus.Pending or PackageStatus.Claimed);
     }
 
     private PackageState? ResolveTaskLocked(string? taskId, string? taskFileName)
@@ -877,7 +1226,10 @@ public sealed class TaskStore
         s.ResultName,
         s.DoneAt,
         s.ProcessedPath is null ? null : Path.GetFileName(s.ProcessedPath),
-        s.Doc);
+        s.Doc,
+        string.IsNullOrWhiteSpace(s.Kind) ? TaskKind.Task : s.Kind,
+        s.RequestId,
+        s.Title);
 
     /// <summary>
     /// 1С compatibility: publishes the last result under the fixed name
@@ -941,6 +1293,13 @@ public sealed class TaskStore
     private void RaiseChanged(PackageChange change)
     {
         try { Changed?.Invoke(change); } catch { /* subscriber must not break the queue */ }
+    }
+
+    private void RaiseReleased(IReadOnlyList<string> ids)
+    {
+        if (ids.Count == 0)
+            return;
+        try { Released?.Invoke(ids); } catch { /* subscriber must not break the queue */ }
     }
 }
 

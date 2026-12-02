@@ -28,6 +28,7 @@ public sealed class RelaySessionWorker : IDisposable
     private readonly object _statusGate = new();
     private readonly SemaphoreSlim _pollGate = new(1, 1);
     private readonly SemaphoreSlim _pollWake = new(0, 1);
+    private readonly RelayTrafficMeter _traffic = new();
     private DateTimeOffset _lastActivityUtc;
     private volatile bool _sparseMode;
     private CancellationTokenSource? _cts;
@@ -86,6 +87,7 @@ public sealed class RelaySessionWorker : IDisposable
 
     public RelayStateStore State => _state;
     public RelayStatus Status { get { lock (_statusGate) return _status; } }
+    public RelayTrafficStats Traffic => _traffic.Snapshot(_time.GetUtcNow());
     public bool IsConnected => !string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey);
     public bool IsUsable => IsSessionUsable(_session, out _);
 
@@ -129,12 +131,17 @@ public sealed class RelaySessionWorker : IDisposable
                 return false;
 
             var state = _state.Current;
-            var client = _clientFactory(_config.Current);
-            // While the phone is unknown the relay only reports it at the end of the
-            // window, so poll with a short wait until phone_pub shows up.
-            var waitSeconds = _pollPolicy.WaitSecondsFor(state.PhonePublicKey);
-            var result = await client.GetMessagesAsync(
-                session!.Sid, session.Token, state.After, waitSeconds, ct).ConfigureAwait(false);
+            var cfg = _config.Current;
+            var client = _clientFactory(cfg);
+            // Short window only while the QR is fresh and the phone never connected.
+            var phoneKnown = !string.IsNullOrWhiteSpace(state.PhonePublicKey);
+            var everConnected = phoneKnown || state.EverConnected;
+            var fastWindow = TimeSpan.FromMinutes(Math.Clamp(cfg.RelayQrFastMinutes, 0, 60));
+            var sinceShown = _time.GetUtcNow() - _session.CreatedAt;
+            var waitSeconds = _pollPolicy.WaitSeconds(phoneKnown, everConnected, sinceShown, fastWindow);
+
+            var result = await PollWithTrafficAsync(client, session!, state.After, waitSeconds, ct)
+                .ConfigureAwait(false);
 
             if (result.Lost)
             {
@@ -149,7 +156,11 @@ public sealed class RelaySessionWorker : IDisposable
                 if (!string.IsNullOrWhiteSpace(result.PeerPublicKey) &&
                     !string.Equals(state.PhonePublicKey, result.PeerPublicKey, StringComparison.Ordinal))
                 {
-                    _state.Update(st => st.PhonePublicKey = result.PeerPublicKey);
+                    _state.Update(st =>
+                    {
+                        st.PhonePublicKey = result.PeerPublicKey;
+                        st.EverConnected = true;
+                    });
                     gotPeer = true;
                     TouchActivity();
                     _ops.Add("relay.join", $"Интернет-режим: телефон «{DisplayName}» подключён");
@@ -168,7 +179,11 @@ public sealed class RelaySessionWorker : IDisposable
             if (!string.IsNullOrWhiteSpace(result.PeerPublicKey) &&
                 !string.Equals(state.PhonePublicKey, result.PeerPublicKey, StringComparison.Ordinal))
             {
-                _state.Update(st => st.PhonePublicKey = result.PeerPublicKey);
+                _state.Update(st =>
+                {
+                    st.PhonePublicKey = result.PeerPublicKey;
+                    st.EverConnected = true;
+                });
                 peerChanged = true;
                 _ops.Add("relay.join", $"Интернет-режим: телефон «{DisplayName}» подключён");
                 _log.Info($"Relay: телефон «{DisplayName}» подключён к сессии {ShortSid(Sid)}.");
@@ -190,7 +205,7 @@ public sealed class RelaySessionWorker : IDisposable
                 if (string.Equals(message.From, "phone", StringComparison.Ordinal) &&
                     string.Equals(message.Type, "result", StringComparison.Ordinal))
                 {
-                    var handled = HandleResultMessage(session, message);
+                    var handled = HandleResultMessage(session!, message);
                     if (!handled)
                         throw new IOException("Не удалось сохранить результат из relay; повторю запрос.");
 
@@ -209,7 +224,7 @@ public sealed class RelaySessionWorker : IDisposable
                 if (string.Equals(message.From, "phone", StringComparison.Ordinal) &&
                     string.Equals(message.Type, RelayLicense.ProgressType, StringComparison.Ordinal))
                 {
-                    HandleProgressMessage(session, message);
+                    HandleProgressMessage(session!, message);
                     _state.Update(st =>
                     {
                         if (!st.Processed.Contains(message.Id, StringComparer.Ordinal))
@@ -232,7 +247,7 @@ public sealed class RelaySessionWorker : IDisposable
                     st.After = lastId;
             });
 
-            if (result.ExpiresAt is { } expires && expires != session.ExpiresAt)
+            if (result.ExpiresAt is { } expires && expires != session!.ExpiresAt)
                 UpdateSessionExpiry(expires);
 
             await FlushAcksAsync(ct).ConfigureAwait(false);
@@ -307,7 +322,7 @@ public sealed class RelaySessionWorker : IDisposable
         {
             var envelope = CreateEnvelope(session!, "task", plain, keys.BridgeToPhone, ackOf: null);
             var client = _clientFactory(_config.Current);
-            await client.PostMessageAsync(session!.Sid, session.Token, envelope, ct).ConfigureAwait(false);
+            await PostWithTrafficAsync(client, session!, envelope, ct).ConfigureAwait(false);
 
             _state.Update(st =>
             {
@@ -351,7 +366,7 @@ public sealed class RelaySessionWorker : IDisposable
             var client = _clientFactory(_config.Current);
             try
             {
-                await client.PostMessageAsync(session!.Sid, session.Token, envelope, ct).ConfigureAwait(false);
+                await PostWithTrafficAsync(client, session!, envelope, ct).ConfigureAwait(false);
                 _state.Update(st => st.PendingAcks.RemoveAll(id => string.Equals(id, ackOf, StringComparison.Ordinal)));
             }
             catch (RelayApiException ex) when (ex.Status is 404 or 410)
@@ -363,6 +378,43 @@ public sealed class RelaySessionWorker : IDisposable
                 _log.Warn($"Relay: ack не отправлен ({ex.Message}); повторю позже.");
                 break;
             }
+        }
+    }
+
+    private async Task<RelayPollResult> PollWithTrafficAsync(
+        IRelayClient client, RelaySession session, string? after, int waitSeconds, CancellationToken ct)
+    {
+        // Request estimate: method+path+auth/UA headers and the query string.
+        var requestBytes = 420L + session.Sid.Length + (after?.Length ?? 0) +
+                           waitSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture).Length;
+        try
+        {
+            var result = await client.GetMessagesAsync(session.Sid, session.Token, after, waitSeconds, ct)
+                .ConfigureAwait(false);
+            _traffic.Record(requestBytes, result.ResponseBytes, _time.GetUtcNow());
+            return result;
+        }
+        catch
+        {
+            _traffic.Record(requestBytes, 0, _time.GetUtcNow());
+            throw;
+        }
+    }
+
+    private async Task PostWithTrafficAsync(
+        IRelayClient client, RelaySession session, RelayEnvelope envelope, CancellationToken ct)
+    {
+        // Ciphertext dominates the body; headers are a small fixed overhead.
+        var bodyBytes = 300L + envelope.Ct.Length + envelope.Nonce.Length;
+        try
+        {
+            await client.PostMessageAsync(session.Sid, session.Token, envelope, ct).ConfigureAwait(false);
+            _traffic.Record(400 + bodyBytes, 200, _time.GetUtcNow());
+        }
+        catch
+        {
+            _traffic.Record(400 + bodyBytes, 0, _time.GetUtcNow());
+            throw;
         }
     }
 

@@ -207,6 +207,9 @@ public sealed class RelayRuntimeState
     /// <summary>Last license status reported by the phone; informational only.</summary>
     public RelayLicenseReport? License { get; set; }
 
+    /// <summary>True once a phone ever joined this session (never returns to the 4 s QR window).</summary>
+    public bool EverConnected { get; set; }
+
     public RelayRuntimeState Clone() => new()
     {
         Sid = Sid,
@@ -220,5 +223,6 @@ public sealed class RelayRuntimeState
         LastTransferName = LastTransferName,
         LastTransferDirection = LastTransferDirection,
         License = License,
+        EverConnected = EverConnected,
     };
 }

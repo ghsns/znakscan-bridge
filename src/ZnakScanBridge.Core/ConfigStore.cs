@@ -579,6 +579,7 @@ public sealed class ConfigStore
     {
         c.RelayUrl = NormalizeRelayUrl(c.RelayUrl);
         c.RelayBridgeKey = (c.RelayBridgeKey ?? "").Trim();
+        c.RelayQrFastMinutes = Math.Clamp(c.RelayQrFastMinutes, 0, 60);
         if (!RelayCrypto.TryDecodeSecret(c.RelayDeviceSecret, out _))
             c.RelayDeviceSecret = RelayCrypto.CreateDeviceSecret();
 

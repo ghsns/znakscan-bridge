@@ -41,7 +41,8 @@ public sealed record RelayPollResult(
     string? PeerPublicKey,
     IReadOnlyList<RelayMessage> Messages,
     bool Lost,
-    DateTimeOffset? ExpiresAt);
+    DateTimeOffset? ExpiresAt,
+    long ResponseBytes = 0);
 
 public sealed class RelayApiException : Exception
 {
@@ -184,7 +185,8 @@ public sealed record RelayPhone(
     string Sid,
     string Name,
     RelayStatus Status,
-    DateTimeOffset ExpiresAt);
+    DateTimeOffset ExpiresAt,
+    RelayTrafficStats Traffic = default);
 
 /// <summary>
 /// Long-poll cadence. Currently (with no messages and no files in In) the poller
@@ -207,6 +209,30 @@ public sealed record RelayPollPolicy(TimeSpan IdleAfter, TimeSpan SparseDelay)
 
     /// <summary>Long-poll <c>wait</c> while the phone public key is not known yet.</summary>
     public int WaitingPhoneWaitSeconds { get; init; } = DefaultWaitingPhoneWaitSeconds;
+
+    /// <summary>How long after the QR/code is shown the short window stays active.</summary>
+    public TimeSpan QrFastWindow { get; init; } = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// Pure choice of the next long-poll window. Short (4 s) only while the QR is
+    /// fresh and the phone has never connected; 25 s otherwise (joined, ever joined,
+    /// or the code has been shown for longer than the window).
+    /// </summary>
+    public int WaitSeconds(bool phoneKnown, bool everConnected, TimeSpan sinceCodeShown, TimeSpan? qrWindow = null)
+    {
+        if (phoneKnown || everConnected)
+            return MaxWaitSeconds;
+
+        var window = qrWindow ?? QrFastWindow;
+        if (window <= TimeSpan.Zero)
+            return MaxWaitSeconds;
+        if (sinceCodeShown < TimeSpan.Zero)
+            sinceCodeShown = TimeSpan.Zero;
+
+        return sinceCodeShown < window
+            ? Math.Clamp(WaitingPhoneWaitSeconds, 1, MaxWaitSeconds)
+            : MaxWaitSeconds;
+    }
 
     /// <summary>
     /// Pure choice of the next long-poll window: short until <c>phone_pub</c> arrives,

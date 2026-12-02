@@ -106,12 +106,14 @@ public sealed class RelayClient : IRelayClient
             string? peerHeader = null;
             if (response.Headers.TryGetValues("X-Peer-Pub", out var peerValues))
                 peerHeader = peerValues.FirstOrDefault();
-            return new RelayPollResult(true, after, peerHeader, Array.Empty<RelayMessage>(), false, null);
+            var bytes204 = HeaderBytes(response) + (response.Content.Headers.ContentLength ?? 0);
+            return new RelayPollResult(true, after, peerHeader, Array.Empty<RelayMessage>(), false, null, bytes204);
         }
         if (!response.IsSuccessStatusCode)
             await ThrowApiErrorAsync(response, ct).ConfigureAwait(false);
 
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(body);
         var root = doc.RootElement;
         var messages = new List<RelayMessage>();
         if (root.TryGetProperty("messages", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -145,7 +147,17 @@ public sealed class RelayClient : IRelayClient
             GetString(root, "peer_pub"),
             messages,
             root.TryGetProperty("lost", out var lost) && lost.ValueKind == JsonValueKind.True,
-            GetDate(root, "expires_at"));
+            GetDate(root, "expires_at"),
+            HeaderBytes(response) + Encoding.UTF8.GetByteCount(body));
+    }
+
+    /// <summary>Rough HTTP header overhead, used only for the traffic estimate.</summary>
+    private static long HeaderBytes(HttpResponseMessage response)
+    {
+        long bytes = 200; // status line + typical headers
+        foreach (var header in response.Headers)
+            bytes += header.Key.Length + 4 + header.Value.Sum(v => (long)v.Length) + 2;
+        return bytes;
     }
 
     public async Task PostMessageAsync(string sid, string token, RelayEnvelope envelope, CancellationToken ct)

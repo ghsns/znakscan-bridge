@@ -13,6 +13,7 @@ internal sealed class AppBootstrap : IDisposable
     private bool _started;
     private bool _disposed;
     private bool? _lastAutostart;
+    private bool? _lastDiscovery;
     private (string In, string Out, string Processed, bool Delete)? _lastFolders;
     private (string Dir, bool Delete, int Days)? _lastArchive;
     private (string Dir, int Days)? _lastOutRetention;
@@ -102,6 +103,7 @@ internal sealed class AppBootstrap : IDisposable
         _lastArchive = (cfg.ProcessedDir, cfg.DeleteAfterProcess, cfg.ProcessedRetentionDays);
         _lastOutRetention = (cfg.OutDir, cfg.OutRetentionDays);
         _lastAcl = AclSignature(cfg);
+        _lastDiscovery = cfg.LanDiscoveryEnabled;
     }
 
     public ConfigStore Config { get; }
@@ -116,6 +118,32 @@ internal sealed class AppBootstrap : IDisposable
     public UpdateService Updates { get; }
     public TransferActivity Transfers { get; }
     public bool FirstRun => Config.CreatedNew;
+
+    /// <summary>UDP discovery beacon state (LAN auto-discovery only).</summary>
+    public bool IsDiscoveryRunning => _discovery.IsRunning;
+
+    /// <summary>
+    /// Applies the «Обнаружение в локальной сети» switch without touching the HTTP
+    /// server or the relay loops: only the UDP beacon is started/stopped.
+    /// </summary>
+    internal void ApplyDiscoverySetting(AppConfig cfg)
+    {
+        _lastDiscovery = cfg.LanDiscoveryEnabled;
+
+        if (cfg.LanDiscoveryEnabled)
+        {
+            if (!_discovery.IsRunning)
+            {
+                _discovery.Start();
+                Log.Info("Discovery: включено.");
+            }
+        }
+        else if (_discovery.IsRunning)
+        {
+            _discovery.Stop();
+            Log.Info("Discovery: выключено в настройках (UDP-анонс не отправляется).");
+        }
+    }
 
     public event Action<PackageChange>? PackagesChanged;
     public event Action? ConfigChanged;
@@ -136,7 +164,7 @@ internal sealed class AppBootstrap : IDisposable
         _watcher.Start();
 
         Server.Start();
-        _discovery.Start();
+        ApplyDiscoverySetting(Config.Current);
         Relay.Start();
         Updates.Start();
         var cfg = Config.Current;
@@ -231,6 +259,12 @@ internal sealed class AppBootstrap : IDisposable
         {
             _lastAutostart = cfg.Autostart;
             SyncAutostart(cfg.Autostart);
+        }
+
+        if (_started && _lastDiscovery != cfg.LanDiscoveryEnabled)
+        {
+            _lastDiscovery = cfg.LanDiscoveryEnabled;
+            ApplyDiscoverySetting(cfg);
         }
 
         var archive = (cfg.ProcessedDir, cfg.DeleteAfterProcess, cfg.ProcessedRetentionDays);

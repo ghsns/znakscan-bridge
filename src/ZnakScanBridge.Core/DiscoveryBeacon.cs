@@ -50,6 +50,8 @@ public sealed class DiscoveryBeacon : IDisposable
 
     public int Port { get; init; } = DefaultPort;
 
+    public bool IsRunning { get { lock (_gate) return _started; } }
+
     public void Start()
     {
         lock (_gate)

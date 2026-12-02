@@ -453,6 +453,11 @@ internal sealed class TrayAppContext : ApplicationContext
         };
         _menu.Items.Add(new ToolStripMenuItem { Text = relayText, Enabled = false });
         _menu.Items.Add(new ToolStripMenuItem("Открыть окно", null, (_, _) => ShowMain()));
+        _menu.Items.Add(new ToolStripMenuItem("Ключ для 1С…", null, (_, _) =>
+        {
+            ShowMain();
+            _main?.ShowScanKeySection();
+        }));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Выход", null, (_, _) => ExitApp()));
     }

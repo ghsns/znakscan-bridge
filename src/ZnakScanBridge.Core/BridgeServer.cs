@@ -376,7 +376,7 @@ public sealed class BridgeServer : IDisposable
                 return;
             }
 
-            if (path is "/scan" or "/scan/next" or "/scan/state")
+            if (path is "/scan" or "/scan/next" or "/scan/state" or "/scan/info" or "/scan/task")
             {
                 if (!IsLoopbackRequest(context))
                 {
@@ -404,6 +404,20 @@ public sealed class BridgeServer : IDisposable
                 {
                     if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
                     await HandleScanNextAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/scan/info")
+                {
+                    if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                    await HandleScanInfoAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/scan/task")
+                {
+                    if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                    await HandleScanTaskPostAsync(context, ip).ConfigureAwait(false);
                     return;
                 }
 
@@ -809,6 +823,335 @@ public sealed class BridgeServer : IDisposable
             lost = batch.Lost,
             earliest_id = batch.EarliestId,
         }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Where 1С should drop task files and what this Bridge is running with.
+    /// Loopback + <c>X-Scan-Key</c> only; no secrets, only paths and flags.
+    /// </summary>
+    private async Task HandleScanInfoAsync(HttpListenerContext context)
+    {
+        var cfg = _config.Current;
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            version = _options.Version,
+            in_dir = _tasks.InDir,
+            out_dir = _tasks.OutDir,
+            processed_dir = _tasks.ProcessedDir,
+            port = cfg.Port,
+            relay = new
+            {
+                enabled = cfg.RelayEnabled,
+                configured = IsRelayConfigured(cfg),
+            },
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Relay is usable when there is a valid HTTP(S) address and the shared
+    /// <c>X-Bridge-Key</c>. No secret is returned — only the flag.
+    /// </summary>
+    internal static bool IsRelayConfigured(AppConfig cfg)
+    {
+        if (string.IsNullOrWhiteSpace(cfg.RelayBridgeKey))
+            return false;
+
+        return Uri.TryCreate((cfg.RelayUrl ?? "").Trim(), UriKind.Absolute, out var uri) &&
+               (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp) &&
+               !string.IsNullOrWhiteSpace(uri.Host);
+    }
+
+    /// <summary>
+    /// Creates a collect task over HTTP for a remote phone: writes exactly the same
+    /// JSON file into In that 1С can drop by hand, so the file channel and the relay
+    /// see one and the same package.
+    /// </summary>
+    private async Task HandleScanTaskPostAsync(HttpListenerContext context, string ip)
+    {
+        byte[] body;
+        try
+        {
+            body = await MultipartFormParser.ReadBodyAsync(
+                context.Request.InputStream,
+                context.Request.ContentLength64,
+                CollectTask.MaxBytes).ConfigureAwait(false);
+        }
+        catch (MultipartLimitException)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = CollectTask.MaxBytes,
+                detail = "a collect request must be <= 64 KB",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (body.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "empty_body" }).ConfigureAwait(false);
+            return;
+        }
+
+        string? type = null;
+        string? rawRequestId = null;
+        string? rawTitle = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(TrimBom(body));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (root.TryGetProperty("type", out var typeElement) &&
+                typeElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                if (typeElement.ValueKind != JsonValueKind.String)
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "unsupported_type",
+                        detail = "type must be \"collect\"",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                type = typeElement.GetString();
+            }
+
+            if (root.TryGetProperty("request_id", out var idElement) &&
+                idElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                rawRequestId = idElement.ValueKind switch
+                {
+                    JsonValueKind.String => idElement.GetString(),
+                    JsonValueKind.Number => idElement.GetRawText(),
+                    _ => null,
+                };
+                if (rawRequestId is null)
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "bad_request_id",
+                        detail = "request_id must be a string",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            if (root.TryGetProperty("title", out var titleElement) &&
+                titleElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                if (titleElement.ValueKind != JsonValueKind.String)
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "bad_json",
+                        detail = "title must be a string",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                rawTitle = titleElement.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (type is not null &&
+            !string.Equals(type.Trim(), CollectTask.TypeName, StringComparison.OrdinalIgnoreCase))
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "unsupported_type",
+                detail = "only \"collect\" is supported",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawRequestId))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "request_id_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (!CollectTask.TryNormalizeRequestId(rawRequestId, out var requestId, out var idError) ||
+            requestId is null)
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "bad_request_id",
+                detail = idError,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        string? title = null;
+        if (!string.IsNullOrWhiteSpace(rawTitle))
+        {
+            string? full;
+            try
+            {
+                full = CollectTask.CleanTitle(rawTitle, int.MaxValue);
+            }
+            catch (ArgumentException)
+            {
+                // Lone surrogate or another invalid Unicode sequence.
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (full is not null && full.Length > CollectTask.MaxTitle)
+            {
+                await WriteJsonAsync(context, 400, new
+                {
+                    ok = false,
+                    error = "title_too_long",
+                    max_length = CollectTask.MaxTitle,
+                }).ConfigureAwait(false);
+                return;
+            }
+
+            title = full;
+        }
+
+        // Duplicate before writing: the answer carries the package 1С should poll.
+        var active = _tasks.FindActiveCollect(requestId);
+        if (active is not null)
+        {
+            await WriteJsonAsync(context, 409, RequestActivePayload(requestId, active.Id)).ConfigureAwait(false);
+            return;
+        }
+
+        string fileName;
+        try
+        {
+            fileName = WriteCollectRequestFile(requestId, title);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Error($"Не удалось создать запрос сбора «{requestId}» в In", ex);
+            await WriteJsonAsync(context, 500, new
+            {
+                ok = false,
+                error = "write_failed",
+                detail = ex.Message,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // The file is complete, so the package is registered at once instead of
+        // waiting for the watcher's stable-age window. A duplicate that appeared
+        // between the check and the write loses here and removes its own file.
+        var registered = _tasks.TryRegisterCollectFile(fileName, requestId, title);
+        if (registered is null)
+        {
+            try { File.Delete(Path.Combine(_tasks.InDir, fileName)); } catch { /* ignore */ }
+            var winner = _tasks.FindActiveCollect(requestId);
+            if (winner is not null)
+            {
+                await WriteJsonAsync(context, 409, RequestActivePayload(requestId, winner.Id)).ConfigureAwait(false);
+                return;
+            }
+
+            await WriteJsonAsync(context, 500, new
+            {
+                ok = false,
+                error = "write_failed",
+                detail = "the collect file was written but not registered",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        _tasks.Refresh();
+        var view = _tasks.GetTasks()
+                       .FirstOrDefault(v => string.Equals(v.File, fileName, StringComparison.OrdinalIgnoreCase))
+                   ?? _tasks.GetTaskView(registered.Id)
+                   ?? registered;
+
+        _ops.Add("scan.task", $"запрос сбора «{requestId}»", ip, true, path: view.File);
+        _log.Info($"Запрос сбора «{requestId}» создан по HTTP: {view.File} ({view.Id}).");
+
+        await WriteJsonAsync(context, 201, new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["request_id"] = requestId,
+            ["file"] = view.File,
+            ["package_id"] = view.Id,
+            ["created_at"] = view.CreatedAt,
+        }).ConfigureAwait(false);
+    }
+
+    private static Dictionary<string, object?> RequestActivePayload(string requestId, string? packageId) => new()
+    {
+        ["ok"] = false,
+        ["error"] = "request_active",
+        ["request_id"] = requestId,
+        ["package_id"] = packageId,
+    };
+
+    /// <summary>
+    /// Writes <c>collect_&lt;safe_id&gt;_&lt;yyyyMMdd-HHmmss&gt;.json</c> into In:
+    /// a hidden temp file, flushed, then renamed — the watcher never sees a half-written
+    /// request. A name taken in the same second gets a <c>-2</c>, <c>-3</c>… suffix.
+    /// </summary>
+    private string WriteCollectRequestFile(string requestId, string? title)
+    {
+        var inDir = _tasks.InDir;
+        Directory.CreateDirectory(inDir);
+
+        var payload = new
+        {
+            type = CollectTask.TypeName,
+            request_id = requestId,
+            title,
+        };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api);
+        var stem = $"collect_{FileNames.SafeStem(requestId, 48)}_{DateTimeOffset.Now:yyyyMMdd-HHmmss}";
+        var temp = Path.Combine(inDir, $".tmp-{Guid.NewGuid():N}.json");
+
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
+            for (var i = 1; i <= 1000; i++)
+            {
+                var name = i == 1 ? stem + ".json" : $"{stem}-{i}.json";
+                var final = Path.Combine(inDir, name);
+                try
+                {
+                    File.Move(temp, final);
+                    return name;
+                }
+                catch (IOException) when (File.Exists(final))
+                {
+                    // Same request id and second: try the next suffix.
+                }
+            }
+
+            throw new IOException("Не удалось подобрать уникальное имя для запроса сбора.");
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { /* ignore */ }
+        }
     }
 
     private async Task HandlePairGetAsync(HttpListenerContext context, string ip)

@@ -495,6 +495,27 @@ public sealed class TaskStoreTests
     }
 
     [Fact]
+    public void RewrittenFile_GetsNewPackage_OldOneBecomesMissing()
+    {
+        using var f = new Fixture();
+        var path = f.WriteTask("taskRewrite.csv", "code,value\r\n111,ok\r\n");
+        var first = Assert.Single(f.Store.GetTasks());
+
+        // 1С overwrites the same name with different content and a new mtime.
+        f.WriteTask("taskRewrite.csv", "code,value\r\n222,ok\r\n999,ok\r\n");
+        var tasks = f.Store.GetTasks();
+
+        var current = Assert.Single(tasks);
+        Assert.NotEqual(first.Id, current.Id);
+        Assert.Equal("taskRewrite.csv", current.File);
+        Assert.Equal(PackageStatus.Pending, current.Status);
+
+        var old = f.Store.GetTaskDetails(first.Id)!;
+        Assert.Equal(PackageStatus.Missing, old.Task.Status);
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
     public void SaveUpload_WritesSafeNameToOut_AndRepeatedUploadCreatesNewFile()
     {
         using var f = new Fixture();

@@ -220,6 +220,25 @@ public sealed class RestartAfterUpdateTests
         Assert.Contains("вручную", result.UserMessage);
         Assert.Contains("неизвестен путь к exe", result.Error);
     }
+
+    [Fact]
+    public void Schedule_LaunchersThrow_ReturnsFailureAndManualStartWithoutThrowing()
+    {
+        var exe = @"C:\ZnakScan\Bridge\ZnakScanBridge.exe";
+
+        var result = UpdateRestart.Schedule(
+            exe, null, null, 4242, TimeSpan.FromSeconds(120), afterUpdate: true,
+            primary: (string _, string? _, string? _, int _, TimeSpan _, out string? _) =>
+                throw new FileNotFoundException("Process assembly missing", "System.Diagnostics.Process"),
+            fallback: (string _, string? _, string? _, int _, TimeSpan _, out string? _) =>
+                throw new TypeLoadException("fallback type load failed"));
+
+        Assert.False(result.Started);
+        Assert.Contains("FileNotFoundException", result.Error);
+        Assert.Contains("TypeLoadException", result.Error);
+        Assert.Contains("запустите вручную", result.UserMessage);
+        Assert.Contains(exe, result.UserMessage);
+    }
 }
 
 public sealed class ErrorDiagnosticsTests

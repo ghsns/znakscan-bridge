@@ -40,16 +40,36 @@ internal static class UpdateRestart
                 ManualMessage(null, null, afterUpdate));
         }
 
-        if (primary(exePath, arguments, directory, processId, timeout, out var primaryError))
+        if (TryDeferred(primary, exePath, arguments, directory, processId, timeout, out var primaryError))
             return new Result(true, false, null, null, null);
 
-        if (fallback(exePath, arguments, directory, processId, timeout, out var fallbackError))
+        if (TryDeferred(fallback, exePath, arguments, directory, processId, timeout, out var fallbackError))
             return new Result(true, true, primaryError, null, null);
 
         var error = "основной помощник: " + (primaryError ?? "неизвестная ошибка") +
                     "; резервный помощник: " + (fallbackError ?? "неизвестная ошибка");
         return new Result(false, false, primaryError, error,
             ManualMessage(exePath, error, afterUpdate));
+    }
+
+    /// <summary>
+    /// Runs one deferred launcher and converts any exception into a normal failure:
+    /// the process is already exiting, so an invalid path or a broken helper must end
+    /// with the manual-start message, never with an unhandled exception.
+    /// </summary>
+    private static bool TryDeferred(
+        DeferredStart launcher, string exePath, string? arguments, string? directory,
+        int processId, TimeSpan timeout, out string? error)
+    {
+        try
+        {
+            return launcher(exePath, arguments, directory, processId, timeout, out error);
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
     }
 
     /// <summary>

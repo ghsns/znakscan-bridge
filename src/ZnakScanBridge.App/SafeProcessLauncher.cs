@@ -111,17 +111,132 @@ internal static class SafeProcessLauncher
         string exePath, string? arguments, string? workingDirectory, TimeSpan readinessTimeout, out string? error)
     {
         error = null;
-        if (!WaitForReady(exePath, readinessTimeout, out error))
+        try
+        {
+            // Lambdas, not method groups: the reference to TryManaged lives inside the
+            // lambda body, so it is resolved when TryStartCore invokes it - within its
+            // try/catch - not while building the arguments here.
+            return TryStartCore(
+                exePath, arguments, workingDirectory, readinessTimeout,
+                IsManagedProcessAvailable,
+                static (string exe, string? args, string? dir, out string? err) =>
+                    TryManaged(exe, args, dir, out err),
+                static (string exe, string? args, string? dir, out string? err) =>
+                    TryShellExecute(exe, args, dir, out err),
+                out error);
+        }
+        catch (Exception ex)
+        {
+            // Last line of defence; the file was not confirmed ready here, so do not
+            // start it blindly. Report and let the caller show the manual-start text.
+            error = DescribeStartFailure(ex);
+            return false;
+        }
+    }
+
+    /// <summary>A start attempt (managed or shell); injectable so tests can simulate a JIT failure.</summary>
+    internal delegate bool StartAttempt(
+        string exePath, string? arguments, string? workingDirectory, out string? error);
+
+    /// <summary>
+    /// Testable core of <see cref="TryStart"/>. The managed attempt is guarded here, at
+    /// the call site, because that is where a JIT failure surfaces: when the runtime
+    /// compiles <c>TryManaged</c> it resolves every member reference in its body before
+    /// executing the first instruction, so a <c>Type.GetType</c> check inside the method
+    /// cannot protect it. A missing <c>System.Diagnostics.Process</c> assembly therefore
+    /// throws <see cref="FileNotFoundException"/> out of the call itself; catching it
+    /// here keeps the fallback to ShellExecute alive.
+    /// </summary>
+    internal static bool TryStartCore(
+        string exePath, string? arguments, string? workingDirectory, TimeSpan readinessTimeout,
+        Func<bool> managedAvailable, StartAttempt managed, StartAttempt shell, out string? error)
+    {
+        error = null;
+        bool ready;
+        try
+        {
+            ready = WaitForReady(exePath, readinessTimeout, out error);
+        }
+        catch (Exception ex)
+        {
+            // Invalid path characters, a too-long path, etc.: report instead of throwing.
+            error = DescribeStartFailure(ex);
+            return false;
+        }
+
+        if (!ready)
             return false;
 
-        if (TryManaged(exePath, arguments, workingDirectory, out var managedError))
-            return true;
+        string? managedError;
+        try
+        {
+            if (!managedAvailable())
+            {
+                managedError = "System.Diagnostics.Process недоступен";
+            }
+            else if (managed(exePath, arguments, workingDirectory, out var startedError))
+            {
+                return true;
+            }
+            else
+            {
+                managedError = startedError;
+            }
+        }
+        catch (Exception ex)
+        {
+            // FileNotFoundException / FileLoadException / TypeLoadException from the
+            // JIT, plus anything else the managed path may throw. Never propagate: the
+            // process is exiting and must still try ShellExecute.
+            managedError = DescribeStartFailure(ex);
+        }
 
-        if (TryShellExecute(exePath, arguments, workingDirectory, out var shellError))
-            return true;
+        string? shellError;
+        try
+        {
+            if (shell(exePath, arguments, workingDirectory, out var startedError))
+                return true;
+            shellError = startedError;
+        }
+        catch (Exception ex)
+        {
+            shellError = DescribeStartFailure(ex);
+        }
 
         error = string.IsNullOrWhiteSpace(shellError) ? managedError : shellError;
         return false;
+    }
+
+    /// <summary>
+    /// True when the single-file bundle can load <c>System.Diagnostics.Process</c>.
+    /// Deliberately kept in its own method that references the assembly only by *name*:
+    /// no <c>Process</c>/<c>ProcessStartInfo</c> tokens, so this method always JITs even
+    /// when the assembly is missing. Callers must still catch around the actual
+    /// <c>TryManaged</c> call - the check narrows the window but cannot close it.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static bool IsManagedProcessAvailable()
+    {
+        try
+        {
+            var process = Type.GetType(
+                "System.Diagnostics.Process, System.Diagnostics.Process", throwOnError: false);
+            var startInfo = Type.GetType(
+                "System.Diagnostics.ProcessStartInfo, System.Diagnostics.Process", throwOnError: false);
+            return process is not null && startInfo is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string DescribeStartFailure(Exception ex)
+    {
+        var text = $"{ex.GetType().Name}: {ex.Message}";
+        if (ex is FileNotFoundException notFound && !string.IsNullOrWhiteSpace(notFound.FileName))
+            text += $" (не найден: {notFound.FileName})";
+        return text;
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -130,14 +245,6 @@ internal static class SafeProcessLauncher
         error = null;
         try
         {
-            // If the single-file bundle cannot load System.Diagnostics.Process, skip
-            // straight to ShellExecute instead of provoking a FileNotFoundException.
-            if (Type.GetType("System.Diagnostics.Process, System.Diagnostics.Process", throwOnError: false) is null)
-            {
-                error = "System.Diagnostics.Process недоступен";
-                return false;
-            }
-
             var info = new ProcessStartInfo
             {
                 FileName = exePath,

@@ -28,6 +28,9 @@ internal sealed class TrayAppContext : ApplicationContext
     /// <summary>Set when the exe was replaced on exit; Program starts the new build afterwards.</summary>
     public bool RestartRequested { get; private set; }
 
+    /// <summary>True when the restart follows an installed update (not a portable switch).</summary>
+    public bool RestartIsUpdate { get; private set; }
+
     /// <summary>Command line for the restarted instance (null = keep the current one).</summary>
     public string[]? RestartArguments { get; private set; }
 
@@ -638,6 +641,7 @@ internal sealed class TrayAppContext : ApplicationContext
     /// <summary>Portable switch / explicit restart: keep the new arguments and exit.</summary>
     private void OnRestartRequested()
     {
+        RestartIsUpdate = false;
         RestartArguments = _app.PendingRestartArguments;
         RestartRequested = true;
         ExitApp(confirmUnfinished: true);
@@ -645,6 +649,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             // The user cancelled the exit dialog: do not restart later.
             RestartRequested = false;
+            RestartIsUpdate = false;
             RestartArguments = null;
         }
     }
@@ -703,7 +708,8 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             case UpdateApplyStatus.Ok:
                 RestartRequested = true;
-                _app.Log.Info($"Обновление {result.Version} установлено; запускаю новую версию.");
+                RestartIsUpdate = true;
+                _app.Log.Info($"Обновление {result.Version} установлено; новая версия будет запущена после выхода.");
                 break;
 
             case UpdateApplyStatus.Deferred:

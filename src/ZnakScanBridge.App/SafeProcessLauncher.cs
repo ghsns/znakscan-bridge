@@ -16,7 +16,7 @@ internal static class SafeProcessLauncher
     private const int SW_SHOWNORMAL = 1;
     private const int SW_HIDE = 0;
 
-    /// <summary>Prefix of the temporary batch files used by <see cref="TryStartAfterExit"/>.</summary>
+    /// <summary>Prefix of the batch files used by the deferred restart helpers.</summary>
     internal const string RestartScriptPrefix = "znakscan-restart-";
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -190,19 +190,74 @@ internal static class SafeProcessLauncher
     /// <summary>
     /// Starts <paramref name="exePath"/> only after process <paramref name="waitPid"/>
     /// has exited. The current process is usually that PID: starting the new exe from a
-    /// still-shutting-down instance races with its config/log/mutex handles (the update
-    /// leaves "*.exe.old" behind and the new process dies before writing a log).
+    /// still-shutting-down instance races with its config/log/mutex handles — the new
+    /// instance sees <c>createdNew=false</c> and exits without a window, while the
+    /// update leaves "*.exe.old" behind.
     ///
     /// A small hidden .cmd helper is written to %TEMP%, started through
     /// <c>cmd.exe /c</c> with <c>SW_HIDE</c> (no console window, no dependency on
     /// System.Diagnostics.Process), waits up to <paramref name="timeout"/> for the PID
     /// to disappear, then runs <c>start "" "&lt;exe&gt;" &lt;args&gt;</c> and deletes itself.
-    /// Returns false with a reason instead of throwing; the caller may then fall back
-    /// to an immediate <see cref="TryStart"/>.
+    /// Returns false with a reason instead of throwing; the caller then tries
+    /// <see cref="TryStartAfterExitFallback"/> and must not start the exe directly.
     /// </summary>
     public static bool TryStartAfterExit(
         string exePath, string? arguments, string? workingDirectory, int waitPid,
         TimeSpan timeout, out string? error)
+    {
+        if (!ValidateDeferred(exePath, waitPid, out error))
+            return false;
+
+        // The installer has just moved the file into place; make sure it is complete
+        // and readable before the helper is created (antivirus may hold it briefly).
+        if (!WaitForReady(exePath, TimeSpan.FromSeconds(5), out error))
+            return false;
+
+        return StartHelper(exePath, arguments, workingDirectory, waitPid, timeout,
+            Path.GetTempPath(), launchThroughCmdExe: true, out error);
+    }
+
+    /// <summary>
+    /// Second, independent way to schedule the restart when the primary helper could not
+    /// be created or started. The same waiting .cmd is written next to the exe (falls
+    /// back to %TEMP% when that folder is read-only) and started by <c>ShellExecuteW</c>
+    /// with the "open" verb on the script file itself — <c>cmd.exe</c> is not involved,
+    /// so a missing or blocked ComSpec does not break this path. Returns false with a
+    /// reason instead of throwing; the caller must not start the exe directly.
+    /// </summary>
+    public static bool TryStartAfterExitFallback(
+        string exePath, string? arguments, string? workingDirectory, int waitPid,
+        TimeSpan timeout, out string? error)
+    {
+        if (!ValidateDeferred(exePath, waitPid, out error))
+            return false;
+
+        // The program folder is read-only in Program Files: try it first, then %TEMP%.
+        var exeDirectory = Path.GetDirectoryName(exePath);
+        string? nearError = null;
+        if (!string.IsNullOrWhiteSpace(exeDirectory) && Directory.Exists(exeDirectory))
+        {
+            if (StartHelper(exePath, arguments, workingDirectory, waitPid, timeout,
+                    exeDirectory, launchThroughCmdExe: false, out nearError))
+            {
+                error = null;
+                return true;
+            }
+        }
+
+        if (StartHelper(exePath, arguments, workingDirectory, waitPid, timeout,
+                Path.GetTempPath(), launchThroughCmdExe: false, out var tempError))
+        {
+            error = null;
+            return true;
+        }
+
+        error = "рядом с exe: " + (nearError ?? "папка недоступна") +
+                "; %TEMP%: " + tempError;
+        return false;
+    }
+
+    private static bool ValidateDeferred(string exePath, int waitPid, out string? error)
     {
         error = null;
         if (string.IsNullOrWhiteSpace(exePath))
@@ -223,40 +278,59 @@ internal static class SafeProcessLauncher
             return false;
         }
 
-        // The installer has just moved the file into place; make sure it is complete
-        // and readable before the helper is created (antivirus may hold it briefly).
-        if (!WaitForReady(exePath, TimeSpan.FromSeconds(5), out error))
-            return false;
+        return true;
+    }
 
+    private static bool StartHelper(
+        string exePath, string? arguments, string? workingDirectory, int waitPid,
+        TimeSpan timeout, string scriptDirectory, bool launchThroughCmdExe, out string? error)
+    {
+        error = null;
         string? script = null;
         try
         {
             // A previous helper normally deletes itself; remove leftovers if it could not.
-            CleanupStaleScripts(TimeSpan.FromHours(1));
+            CleanupStaleScripts(scriptDirectory, TimeSpan.FromHours(1));
 
-            script = Path.Combine(Path.GetTempPath(),
+            script = Path.Combine(scriptDirectory,
                 RestartScriptPrefix + waitPid.ToString(CultureInfo.InvariantCulture) + "-" +
                 Guid.NewGuid().ToString("N") + ".cmd");
             File.WriteAllBytes(script,
                 EncodeScript(BuildRestartScript(exePath, arguments, waitPid, timeout)));
 
-            var command = Environment.GetEnvironmentVariable("ComSpec");
-            if (string.IsNullOrWhiteSpace(command) || !File.Exists(command))
-                command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-
-            // cmd /c ""path"" — the doubled quotes are required when the batch path
-            // contains spaces (cmd strips the outer pair, the inner pair stays).
-            var parameters = $"/c \"\"{script}\"\"";
             var directory = string.IsNullOrWhiteSpace(workingDirectory)
                 ? Path.GetDirectoryName(exePath)
                 : workingDirectory;
 
-            var result = (long)ShellExecuteW(
-                IntPtr.Zero, null, command, parameters, directory, SW_HIDE);
-            if (result > 32)
-                return true;
+            long result;
+            if (launchThroughCmdExe)
+            {
+                var command = Environment.GetEnvironmentVariable("ComSpec");
+                if (string.IsNullOrWhiteSpace(command) || !File.Exists(command))
+                    command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
 
-            error = $"ShellExecuteW(cmd.exe): {result}";
+                // cmd /c ""path"" — the doubled quotes are required when the batch path
+                // contains spaces (cmd strips the outer pair, the inner pair stays).
+                var parameters = $"/c \"\"{script}\"\"";
+                result = (long)ShellExecuteW(
+                    IntPtr.Zero, null, command, parameters, directory, SW_HIDE);
+                if (result > 32)
+                    return true;
+
+                error = $"ShellExecuteW(cmd.exe): {result}";
+            }
+            else
+            {
+                // Let the shell start the .cmd through its association: a different
+                // code path from cmd.exe /c, so the two attempts fail independently.
+                result = (long)ShellExecuteW(
+                    IntPtr.Zero, "open", script, null, directory, SW_HIDE);
+                if (result > 32)
+                    return true;
+
+                error = $"ShellExecuteW(open .cmd): {result}";
+            }
+
             TryDelete(script);
             script = null;
             return false;
@@ -332,13 +406,12 @@ internal static class SafeProcessLauncher
     private static string QuoteForCmd(string value) =>
         "\"" + value.Replace("%", "%%", StringComparison.Ordinal) + "\"";
 
-    private static void CleanupStaleScripts(TimeSpan olderThan)
+    private static void CleanupStaleScripts(string directory, TimeSpan olderThan)
     {
         try
         {
             var cutoff = DateTime.UtcNow - olderThan;
-            foreach (var file in Directory.EnumerateFiles(
-                         Path.GetTempPath(), RestartScriptPrefix + "*.cmd"))
+            foreach (var file in Directory.EnumerateFiles(directory, RestartScriptPrefix + "*.cmd"))
             {
                 try
                 {

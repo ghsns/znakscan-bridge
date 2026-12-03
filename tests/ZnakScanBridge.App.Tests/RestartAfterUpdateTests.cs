@@ -74,14 +74,151 @@ public sealed class RestartAfterUpdateTests
     }
 
     [Fact]
-    public void AfterExit_InvalidPid_ReturnsFalse()
+    public void AfterExit_InvalidPid_ReturnsFalseAndCreatesNoHelperScript()
     {
+        var pattern = SafeProcessLauncher.RestartScriptPrefix + "*.cmd";
+        var before = Directory.GetFiles(Path.GetTempPath(), pattern).Length;
+
         var started = SafeProcessLauncher.TryStartAfterExit(
             Path.Combine(Environment.SystemDirectory, "cmd.exe"), null, null, 0,
             TimeSpan.FromSeconds(1), out var error);
 
         Assert.False(started);
         Assert.False(string.IsNullOrWhiteSpace(error));
+        // The helper is only written once the PID/arguments are valid.
+        Assert.Equal(before, Directory.GetFiles(Path.GetTempPath(), pattern).Length);
+
+        var fallback = SafeProcessLauncher.TryStartAfterExitFallback(
+            Path.Combine(Environment.SystemDirectory, "cmd.exe"), null, null, 0,
+            TimeSpan.FromSeconds(1), out var fallbackError);
+
+        Assert.False(fallback);
+        Assert.False(string.IsNullOrWhiteSpace(fallbackError));
+        Assert.Equal(before, Directory.GetFiles(Path.GetTempPath(), pattern).Length);
+    }
+
+    [Fact]
+    public void Schedule_BothHelpersFail_DoesNotStartExeAndExplainsManualStart()
+    {
+        var exe = @"C:\ZnakScan\Bridge\ZnakScanBridge.exe";
+        var calls = new List<int>();
+
+        var result = UpdateRestart.Schedule(
+            exe, "--data-dir \"C:\\Data\"", @"C:\ZnakScan\Bridge", 4242,
+            TimeSpan.FromSeconds(120), afterUpdate: true,
+            primary: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                calls.Add(pid);
+                error = "ComSpec не найден";
+                return false;
+            },
+            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                calls.Add(pid);
+                error = "ShellExecuteW(open .cmd): 5";
+                return false;
+            });
+
+        // No launcher was called with "start now": every attempt waits for our PID.
+        Assert.Equal(new[] { 4242, 4242 }, calls);
+        Assert.False(result.Started);
+        Assert.False(result.UsedFallback);
+        Assert.Contains("ComSpec", result.Error);
+        Assert.Contains("ShellExecuteW(open .cmd): 5", result.Error);
+
+        Assert.StartsWith("Обновление установлено, закройте это окно и запустите вручную:",
+            result.UserMessage);
+        Assert.Contains(exe, result.UserMessage);
+        Assert.DoesNotContain("запущена новая версия", result.UserMessage);
+    }
+
+    [Fact]
+    public void Schedule_PrimaryFails_UsesFallbackAndNeverStartsImmediately()
+    {
+        var exe = @"C:\ZnakScan\Bridge\ZnakScanBridge.exe";
+        var primaryPids = new List<int>();
+        var fallbackPids = new List<int>();
+
+        var result = UpdateRestart.Schedule(
+            exe, null, @"C:\ZnakScan\Bridge", 777, TimeSpan.FromSeconds(120), afterUpdate: true,
+            primary: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                primaryPids.Add(pid);
+                error = "не удалось создать .cmd";
+                return false;
+            },
+            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                fallbackPids.Add(pid);
+                error = null;
+                return true;
+            });
+
+        Assert.True(result.Started);
+        Assert.True(result.UsedFallback);
+        Assert.Equal(new[] { 777 }, primaryPids);
+        Assert.Equal(new[] { 777 }, fallbackPids);
+        Assert.Contains("не удалось создать .cmd", result.PrimaryError);
+        Assert.Null(result.Error);
+        Assert.Null(result.UserMessage);
+    }
+
+    [Fact]
+    public void Schedule_PrimaryWorks_DoesNotCallFallback()
+    {
+        var fallbackCalls = 0;
+
+        var result = UpdateRestart.Schedule(
+            @"C:\a\b.exe", null, null, 5, TimeSpan.FromSeconds(10), afterUpdate: false,
+            primary: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                error = null;
+                return true;
+            },
+            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                fallbackCalls++;
+                error = null;
+                return true;
+            });
+
+        Assert.True(result.Started);
+        Assert.False(result.UsedFallback);
+        Assert.Equal(0, fallbackCalls);
+    }
+
+    [Fact]
+    public void Schedule_UnknownExe_DoesNotCallAnyLauncher()
+    {
+        var calls = 0;
+
+        var result = UpdateRestart.Schedule(
+            null, null, null, 5, TimeSpan.FromSeconds(10), afterUpdate: true,
+            primary: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                calls++;
+                error = null;
+                return true;
+            },
+            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+                out string? error) =>
+            {
+                calls++;
+                error = null;
+                return true;
+            });
+
+        Assert.False(result.Started);
+        Assert.Equal(0, calls);
+        Assert.Contains("вручную", result.UserMessage);
+        Assert.Contains("неизвестен путь к exe", result.Error);
     }
 }
 

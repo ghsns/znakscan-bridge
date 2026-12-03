@@ -244,7 +244,8 @@ internal static class Program
             LogLifecycle("Application.Run returned normally");
 
             if (tray.RestartRequested)
-                RestartAfterUpdate(mutex, tray.RestartArguments ?? RestartArguments(), app.Errors);
+                RestartAfterUpdate(tray.RestartArguments ?? RestartArguments(), app.Errors,
+                    tray.RestartIsUpdate);
 
             return 0;
         }
@@ -260,57 +261,53 @@ internal static class Program
     }
 
     /// <summary>
-    /// The exe was replaced on exit. The new build is started by a hidden helper that
-    /// waits for this PID to exit: starting it from a still-living process raced with
-    /// the old instance's config/log/mutex handles. Falls back to an immediate start
-    /// and never throws — the update is already applied, so the user can start the app
-    /// manually.
+    /// The exe was replaced on exit (or a portable switch asks for a restart). The new
+    /// build is started by a hidden helper that waits for this PID to exit. The new exe
+    /// is never started from the live process: it would hit the single-instance mutex
+    /// (<c>createdNew=false</c>), exit silently, and the log would still claim success —
+    /// that is the field report «не запускается после обновления». When no helper can be
+    /// scheduled the user is told to start the exe manually and the reason goes to the
+    /// journal and crash log.
     /// </summary>
-    private static void RestartAfterUpdate(Mutex mutex, string[] arguments, ErrorReporter? reporter)
+    private static void RestartAfterUpdate(string[] arguments, ErrorReporter? reporter, bool afterUpdate)
     {
         var exe = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exe))
-        {
-            try { mutex.ReleaseMutex(); } catch { /* not owned */ }
-            LogLifecycle("Не удалось перезапустить: неизвестен путь к exe.");
-            reporter?.ReportMessage("Не удалось перезапустить: неизвестен путь к exe.",
-                null, "update", "restart");
-            return;
-        }
-
         var argString = arguments.Length == 0
             ? null
             : string.Join(' ', arguments.Select(QuoteArgument));
-        var directory = Path.GetDirectoryName(exe);
+        var directory = string.IsNullOrWhiteSpace(exe) ? null : Path.GetDirectoryName(exe);
 
         // Keep the mutex while the helper waits; exiting the process releases it.
-        if (SafeProcessLauncher.TryStartAfterExit(
-                exe, argString, directory, Environment.ProcessId,
-                TimeSpan.FromSeconds(120), out var helperError))
+        var result = UpdateRestart.Schedule(
+            exe, argString, directory, Environment.ProcessId, TimeSpan.FromSeconds(120),
+            afterUpdate,
+            SafeProcessLauncher.TryStartAfterExit,
+            SafeProcessLauncher.TryStartAfterExitFallback);
+
+        if (result.Started)
         {
-            LogLifecycle("Обновление применено: новая версия будет запущена после выхода.");
+            var logPrefix = afterUpdate ? "Обновление применено" : "Перезапуск подготовлен";
+            LogLifecycle(result.UsedFallback
+                ? $"{logPrefix}: новая версия будет запущена после выхода " +
+                  $"(резервный помощник; основной не сработал: {result.PrimaryError})."
+                : $"{logPrefix}: новая версия будет запущена после выхода.");
             return;
         }
 
-        LogLifecycle($"Отложенный запуск после обновления не удался ({helperError}); запускаю сразу.");
-        try { mutex.ReleaseMutex(); } catch { /* not owned */ }
-
-        if (SafeProcessLauncher.TryStart(
-                exe, argString, directory, TimeSpan.FromSeconds(20), out var error))
-        {
-            LogLifecycle("Обновление применено: запущена новая версия (немедленный запуск).");
-            return;
-        }
-
-        LogLifecycle($"Не удалось перезапустить Bridge после обновления: {error}");
-        reporter?.ReportMessage("Не удалось перезапустить Bridge после обновления: " + error,
+        var subject = afterUpdate ? "после обновления" : "с новыми настройками";
+        LogLifecycle($"Не удалось запланировать перезапуск {subject}: {result.Error}. " +
+                     "Новый exe не запускался — нужен ручной запуск.");
+        TryLogCrash(new InvalidOperationException(
+            $"Не удалось запланировать перезапуск {subject}: " + result.Error));
+        reporter?.ReportMessage($"Не удалось перезапустить Bridge {subject}: " + result.Error,
             null, "update", "restart");
+
         try
         {
             MessageBox.Show(
-                "Обновление установлено, но не удалось запустить новую версию автоматически.\n\n" +
-                "Запустите " + AppInfo.Title + " вручную.\n\n" + error +
-                "\n\nЖурнал: " + Path.Combine(LogDirectory, "bridge-*.log"),
+                (result.UserMessage ?? UpdateRestart.ManualMessage(exe, result.Error, afterUpdate)) +
+                "\n\nЖурнал: " + Path.Combine(LogDirectory, "bridge-*.log") +
+                "\nЖурнал сбоев: " + Path.Combine(LogDirectory, "crash-*.log"),
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch { /* exiting anyway */ }

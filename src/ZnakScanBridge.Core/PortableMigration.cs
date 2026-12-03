@@ -32,9 +32,11 @@ public sealed record PortableMigrationResult(
 }
 
 /// <summary>
-/// «Сделать переносимым»: moves the Bridge data folder (config/state/logs) into the
-/// target and brings the task folders In/Out/Processed along with it, then rewrites
-/// <c>&lt;target&gt;\config.json</c> so it points at <c>&lt;target&gt;\In|Out|Processed</c>.
+/// «Сделать переносимым»: copies the Bridge data folder (config/state/logs) into the
+/// target, rewrites <c>&lt;target&gt;\config.json</c> so it points at
+/// <c>&lt;target&gt;\In|Out|Processed</c> and verifies it reads back, and only then
+/// brings the task folders In/Out/Processed along. If the config cannot be written,
+/// the task files are not touched at all.
 ///
 /// A 1С infobase folder (<c>1Cv8.1CD</c>/<c>1Cv8Log</c> in the folder or one of its
 /// three parents) is never modified: files are only copied there, originals stay.
@@ -100,16 +102,30 @@ public static class PortableMigration
 
     /// <summary>
     /// Copies <paramref name="sourceDataDir"/> (config/state/relay/error-queue/logs) into
-    /// <paramref name="targetDir"/>, then copies or moves the task/result/archive files
-    /// from the current <paramref name="currentConfig"/> folders into the target
-    /// In/Out/Processed, and finally rewrites the target config.json.
-    /// On failure <paramref name="error"/> is set and the target config is left as copied.
+    /// <paramref name="targetDir"/>, points the target config.json at the new
+    /// In/Out/Processed folders and verifies it can be read back, and only then copies or
+    /// moves the task/result/archive files. If the config cannot be written or verified,
+    /// the task files are left untouched and an error is returned.
     /// </summary>
     public static PortableMigrationResult Apply(
         string sourceDataDir,
         string targetDir,
         AppConfig? currentConfig,
         bool moveFiles,
+        out string? error) =>
+        ApplyCore(sourceDataDir, targetDir, currentConfig, moveFiles, WriteTargetConfig, out error);
+
+    /// <summary>
+    /// <see cref="Apply"/> with an injectable target-config writer (returns an error text
+    /// or null). Internal so a test can simulate a failed config write and prove that no
+    /// task file is moved: the write/verify step runs before the folders are migrated.
+    /// </summary>
+    internal static PortableMigrationResult ApplyCore(
+        string sourceDataDir,
+        string targetDir,
+        AppConfig? currentConfig,
+        bool moveFiles,
+        Func<PortableMigrationPlan, List<string>, string?> writeTargetConfig,
         out string? error)
     {
         error = null;
@@ -157,6 +173,13 @@ public static class PortableMigration
             return Build(plan, counts, warnings, error);
         }
 
+        // Write and verify the target config BEFORE moving any task file. The old order
+        // emptied In/Out/Processed first; a failed config write then left the source
+        // config pointing at empty folders (split-brain, looks like data loss).
+        error = writeTargetConfig(plan, warnings);
+        if (error is not null)
+            return Build(plan, counts, warnings, error);
+
         var inSource = SourceDir(currentConfig?.InDir, Path.Combine(sourceRoot, "In"));
         var outSource = SourceDir(currentConfig?.OutDir, Path.Combine(sourceRoot, "Out"));
         var processedSource = SourceDir(currentConfig?.ProcessedDir, Path.Combine(sourceRoot, "Processed"));
@@ -182,7 +205,24 @@ public static class PortableMigration
         counts.ProcessedCopied = processedCounts.Copied;
         counts.ProcessedMoved = processedCounts.Moved;
 
-        // Only now, with the data in place, point the target config at the new folders.
+        return Build(plan, counts, warnings, null);
+
+        void WarnOneC(string label, string dir, bool isOneC)
+        {
+            if (!isOneC || !Directory.Exists(dir))
+                return;
+            warnings.Add($"{label}: папка 1С — файлы только скопированы, оригиналы оставлены ({dir}).");
+        }
+    }
+
+    /// <summary>
+    /// Rewrites <c>&lt;target&gt;\config.json</c> to the target In/Out/Processed and reads
+    /// it back. <see cref="ConfigStore.Update"/> swallows a failed save into Warnings, so
+    /// the file itself is the source of truth: a restart must not land on the old paths.
+    /// Returns an error text or null.
+    /// </summary>
+    internal static string? WriteTargetConfig(PortableMigrationPlan plan, List<string> warnings)
+    {
         try
         {
             var store = new ConfigStore(
@@ -197,32 +237,26 @@ public static class PortableMigration
             });
             warnings.AddRange(store.Warnings);
 
-            // ConfigStore.Update swallows a failed save into Warnings, so read the file
-            // back: a restart must not silently land on the old folders.
-            var saved = File.Exists(store.ConfigPath)
-                ? JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(store.ConfigPath), JsonDefaults.Config)
-                : null;
+            if (!File.Exists(store.ConfigPath))
+                return "Файл config.json не создан в целевой папке: " + store.ConfigPath;
+
+            var saved = JsonSerializer.Deserialize<AppConfig>(
+                File.ReadAllText(store.ConfigPath), JsonDefaults.Config);
             if (saved is null ||
                 !SameDir(saved.InDir, plan.InDir) ||
                 !SameDir(saved.OutDir, plan.OutDir) ||
                 !SameDir(saved.ProcessedDir, plan.ProcessedDir))
             {
-                error = "Не удалось записать новые папки In/Out/Processed в config.json: " + store.ConfigPath;
+                return "Не удалось записать новые папки In/Out/Processed в config.json: " +
+                       store.ConfigPath;
             }
+
+            return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
                                       or InvalidOperationException or ArgumentException)
         {
-            error = "Не удалось обновить config.json в целевой папке: " + ex.Message;
-        }
-
-        return Build(plan, counts, warnings, error);
-
-        void WarnOneC(string label, string dir, bool isOneC)
-        {
-            if (!isOneC || !Directory.Exists(dir))
-                return;
-            warnings.Add($"{label}: папка 1С — файлы только скопированы, оригиналы оставлены ({dir}).");
+            return "Не удалось обновить config.json в целевой папке: " + ex.Message;
         }
     }
 

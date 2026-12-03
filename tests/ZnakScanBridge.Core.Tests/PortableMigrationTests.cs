@@ -308,4 +308,100 @@ public sealed class PortableMigrationTests
         Assert.False(Directory.Exists(Path.Combine(target, "Processed", "2025-11")));
         Assert.Contains(result.Warnings, w => w.Contains("подпапки", StringComparison.OrdinalIgnoreCase));
     }
+
+    [Fact]
+    public void Apply_ConfigWriteFailure_LeavesSourceFoldersAndConfigUntouched()
+    {
+        using var temp = new TempDir();
+        var source = temp.Combine("source");
+        Directory.CreateDirectory(source);
+        var inDir = temp.Combine("old-in");
+        var outDir = temp.Combine("old-out");
+        var processedDir = temp.Combine("old-processed");
+        Directory.CreateDirectory(inDir);
+        Directory.CreateDirectory(outDir);
+        Directory.CreateDirectory(processedDir);
+        File.WriteAllText(Path.Combine(inDir, "task_a.csv"), "task");
+        File.WriteAllText(Path.Combine(outDir, "result.csv"), "result");
+        File.WriteAllText(Path.Combine(processedDir, "result_1.csv"), "old");
+
+        var store = new ConfigStore(Path.Combine(source, "config.json"), source);
+        store.Load();
+        store.Update(c =>
+        {
+            c.InDir = inDir;
+            c.OutDir = outDir;
+            c.ProcessedDir = processedDir;
+        });
+        var sourceConfigBefore = File.ReadAllText(store.ConfigPath);
+
+        var target = temp.Combine("portable");
+        var result = PortableMigration.ApplyCore(
+            source, target, store.Current, moveFiles: true,
+            (_, _) => "тестовый сбой записи config.json", out var error);
+
+        Assert.NotNull(error);
+        Assert.Contains("тестовый сбой записи config.json", error);
+        Assert.False(result.Ok);
+        Assert.Equal(0, result.Total);
+
+        // The config write runs first, so nothing was moved out of the old folders.
+        Assert.Equal("task", File.ReadAllText(Path.Combine(inDir, "task_a.csv")));
+        Assert.Equal("result", File.ReadAllText(Path.Combine(outDir, "result.csv")));
+        Assert.Equal("old", File.ReadAllText(Path.Combine(processedDir, "result_1.csv")));
+
+        Assert.Empty(Directory.GetFiles(Path.Combine(target, "In")));
+        Assert.Empty(Directory.GetFiles(Path.Combine(target, "Out")));
+        Assert.Empty(Directory.GetFiles(Path.Combine(target, "Processed")));
+
+        // The source config still points at the old folders, byte for byte.
+        Assert.Equal(sourceConfigBefore, File.ReadAllText(store.ConfigPath));
+        var reloaded = new ConfigStore(store.ConfigPath, source).Load();
+        Assert.Equal(inDir, reloaded.InDir);
+        Assert.Equal(outDir, reloaded.OutDir);
+        Assert.Equal(processedDir, reloaded.ProcessedDir);
+    }
+
+    [Fact]
+    public void WriteTargetConfig_UnwritableConfig_ReturnsErrorInsteadOfAssumingSuccess()
+    {
+        using var temp = new TempDir();
+        var target = temp.Combine("portable");
+        var plan = PortableMigration.Plan(target);
+        Directory.CreateDirectory(plan.InDir);
+        Directory.CreateDirectory(plan.OutDir);
+        Directory.CreateDirectory(plan.ProcessedDir);
+
+        var oldIn = temp.Combine("old-in");
+        var oldOut = temp.Combine("old-out");
+        var oldProcessed = temp.Combine("old-processed");
+        Directory.CreateDirectory(oldIn);
+        Directory.CreateDirectory(oldOut);
+        Directory.CreateDirectory(oldProcessed);
+
+        var store = new ConfigStore(Path.Combine(plan.TargetDir, "config.json"), plan.TargetDir);
+        store.Load();
+        store.Update(c =>
+        {
+            c.InDir = oldIn;
+            c.OutDir = oldOut;
+            c.ProcessedDir = oldProcessed;
+        });
+
+        File.SetAttributes(store.ConfigPath, FileAttributes.ReadOnly);
+        try
+        {
+            var error = PortableMigration.WriteTargetConfig(plan, new List<string>());
+
+            Assert.NotNull(error);
+            Assert.Contains("config.json", error);
+            // The old values are what the file still contains: the check must not pass.
+            var saved = new ConfigStore(store.ConfigPath, plan.TargetDir).Load();
+            Assert.Equal(oldIn, saved.InDir);
+        }
+        finally
+        {
+            File.SetAttributes(store.ConfigPath, FileAttributes.Normal);
+        }
+    }
 }

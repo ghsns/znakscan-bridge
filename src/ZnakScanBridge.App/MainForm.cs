@@ -2025,7 +2025,10 @@ internal sealed class MainForm : DpiForm
 
         if (error is not null)
         {
-            MessageBox.Show(this, "Не удалось перенести данные:\n\n" + error,
+            MessageBox.Show(this,
+                "Не удалось подготовить перенос. Данные не перенесены: исходные папки In/Out/Processed " +
+                "и исходный config.json не изменены, программа продолжает работать со старыми путями.\n\n" +
+                error,
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }

@@ -19,16 +19,18 @@ internal sealed class AppBootstrap : IDisposable
     private (string Dir, bool Delete, int Days)? _lastArchive;
     private (string Dir, int Days)? _lastOutRetention;
     private string? _lastAcl;
+    private readonly object _oneCGate = new();
+    private readonly string _oneCSettingsPath;
+    private (int Port, string Key, bool Enabled)? _lastOneC;
 
-    public AppBootstrap(CliOptions cli)
+    public AppBootstrap(CliOptions cli, string? oneCSettingsDirectory = null)
     {
-        DataLocation = DataDirectory.Resolve(
-            cli.ConfigPath,
-            cli.DataDir,
-            Environment.GetEnvironmentVariable(DataDirectory.EnvVariable),
-            Path.GetDirectoryName(Environment.ProcessPath ?? AppContext.BaseDirectory) ?? AppContext.BaseDirectory,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge"),
-            forcePortable: cli.Portable);
+        DataLocation = ResolveDataLocation(cli);
+        _oneCSettingsPath = Path.Combine(
+            string.IsNullOrWhiteSpace(oneCSettingsDirectory)
+                ? OneCSettingsWriter.ExecutableDirectory
+                : oneCSettingsDirectory,
+            OneCSettingsWriter.FileName);
         Config = new ConfigStore(DataLocation.ConfigPath);
         Config.Load();
         if (DataLocation.CreatedFresh)
@@ -67,6 +69,8 @@ internal sealed class AppBootstrap : IDisposable
         Log.Info($"{AppInfo.Title} {AppInfo.Version} запускается.");
         Log.Info($"Папки: In={cfg.InDir}; Out={cfg.OutDir}; Processed={cfg.ProcessedDir}; " +
                  $"удалять после обработки={cfg.DeleteAfterProcess}.");
+        _lastOneC = OneCSignature(cfg);
+        WriteOneCSettings(cfg);
 
         Operations = new OperationLog();
         Tasks = new TaskStore(
@@ -135,8 +139,24 @@ internal sealed class AppBootstrap : IDisposable
         _lastDiscovery = cfg.LanDiscoveryEnabled;
     }
 
+    /// <summary>
+    /// Same config location rules as a normal start: --config, --data-dir,
+    /// ZNAKSCAN_BRIDGE_DATA, portable (config.json next to the exe), AppData.
+    /// Shared with one-shot CLI commands such as <c>--print-scan-settings</c>.
+    /// </summary>
+    internal static DataDirectoryLocation ResolveDataLocation(CliOptions cli) =>
+        DataDirectory.Resolve(
+            cli.ConfigPath,
+            cli.DataDir,
+            Environment.GetEnvironmentVariable(DataDirectory.EnvVariable),
+            Path.GetDirectoryName(Environment.ProcessPath ?? AppContext.BaseDirectory) ?? AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge"),
+            forcePortable: cli.Portable);
+
     public ConfigStore Config { get; }
     public DataDirectoryLocation DataLocation { get; }
+    /// <summary><c>1c_scan_settings.txt</c> next to the executable (or a test override).</summary>
+    public string OneCSettingsPath => _oneCSettingsPath;
     public PairingCode PairingCode { get; }
     /// <summary>One-time QR secret (5 minutes, burns on the first pairing).</summary>
     public PairingTicket PairingTicket { get; }
@@ -333,6 +353,13 @@ internal sealed class AppBootstrap : IDisposable
             SecureFolders(cfg);
         }
 
+        var oneC = OneCSignature(cfg);
+        if (_lastOneC != oneC)
+        {
+            _lastOneC = oneC;
+            WriteOneCSettings(cfg);
+        }
+
         ConfigChanged?.Invoke();
     }
 
@@ -455,6 +482,46 @@ internal sealed class AppBootstrap : IDisposable
     private static string AclSignature(AppConfig cfg) =>
         cfg.SecureFolders + "|" + cfg.OneCGroup + "|" + string.Join(";", cfg.SecuredExtraDirs ?? new List<string>()) +
         "|" + cfg.OutDir + "|" + cfg.ProcessedDir;
+
+    private static (int Port, string Key, bool Enabled) OneCSignature(AppConfig cfg) =>
+        (cfg.Port, cfg.ScanApiKey, cfg.OneCScanSettingsEnabled);
+
+    /// <summary>
+    /// Re-writes <c>1c_scan_settings.txt</c> next to the exe for the 1С processing.
+    /// Called at start and from <see cref="OnConfigChanged"/> when Port or ScanApiKey
+    /// changes. The key never reaches the journal; the ACL is not touched.
+    /// </summary>
+    public OneCSettingsResult WriteOneCSettingsNow() => WriteOneCSettings(Config.Current);
+
+    private OneCSettingsResult WriteOneCSettings(AppConfig cfg)
+    {
+        if (!cfg.OneCScanSettingsEnabled)
+        {
+            return new OneCSettingsResult(true, false, _oneCSettingsPath,
+                "1С: автообновление файла настроек выключено");
+        }
+
+        OneCSettingsResult result;
+        lock (_oneCGate)
+        {
+            try
+            {
+                result = OneCSettingsWriter.Write(_oneCSettingsPath, cfg.Port, cfg.ScanApiKey);
+            }
+            catch (Exception ex)
+            {
+                result = new OneCSettingsResult(false, false, _oneCSettingsPath,
+                    "1С: файл настроек не обновлён: " + ex.Message);
+            }
+        }
+
+        if (result.Ok && result.Changed)
+            Log.Info(result.Message);
+        else if (!result.Ok)
+            Log.Warn("1С: файл настроек не обновлён: " + result.Path + " — " + result.Message);
+
+        return result;
+    }
 
     private void SyncAutostart(bool enabled)
     {

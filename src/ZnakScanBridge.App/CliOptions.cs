@@ -12,6 +12,9 @@ internal sealed class CliOptions
     public bool Minimized { get; private set; }
     public bool ResetToken { get; private set; }
     public bool ShowScanKey { get; private set; }
+    /// <summary>Export the scan API address/key for 1С to a JSON file and exit.</summary>
+    public bool PrintScanSettings { get; private set; }
+    public string? PrintScanSettingsPath { get; private set; }
     public int? RunSeconds { get; private set; }
     public bool ShowHelp { get; private set; }
     public bool Health { get; private set; }
@@ -97,6 +100,10 @@ internal sealed class CliOptions
                 case "--show-scan-key":
                     result.ShowScanKey = true;
                     break;
+                case "--print-scan-settings":
+                    result.PrintScanSettings = true;
+                    result.PrintScanSettingsPath = NextValue();
+                    break;
                 case "--run-seconds":
                     if (int.TryParse(NextValue(), out var seconds) && seconds > 0)
                         result.RunSeconds = seconds;
@@ -152,6 +159,8 @@ internal sealed class CliOptions
           --send-task <файл>     отправить CSV/JSON в очередь заданий и выйти
           --reset-token          сгенерировать новый токен при запуске
           --show-scan-key        показать X-Scan-Key для обработки 1С и выйти
+          --print-scan-settings <файл.json>
+                                 записать адрес и ключ скана для 1С в JSON и выйти
           --help                 эта справка
         """;
 }

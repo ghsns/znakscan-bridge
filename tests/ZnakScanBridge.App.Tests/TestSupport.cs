@@ -60,6 +60,17 @@ internal sealed class TestEnvironment : IDisposable
             "--out", outDir,
             "--processed", processedDir,
         });
+        // Keep tests away from the real Bridge folder (1c_scan_settings.txt next to
+        // the exe); the auto-write itself is covered by OneCSettingsAutoWriteTests.
+        File.WriteAllText(Path.Combine(_root, "config.json"),
+            System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 2,
+                inDir,
+                outDir,
+                processedDir,
+                oneCScanSettingsEnabled = false,
+            }));
 
         App = new AppBootstrap(cli);
         if (withForm)

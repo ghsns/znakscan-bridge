@@ -210,6 +210,12 @@ public sealed class RelayRuntimeState
     /// <summary>True once a phone ever joined this session (never returns to the 4 s QR window).</summary>
     public bool EverConnected { get; set; }
 
+    /// <summary>
+    /// Phone asked to stop internet task delivery (<c>progress kind="pause"</c>);
+    /// cleared by <c>resume</c>. Persisted so a Bridge restart does not reset it.
+    /// </summary>
+    public bool Paused { get; set; }
+
     public RelayRuntimeState Clone() => new()
     {
         Sid = Sid,
@@ -224,5 +230,6 @@ public sealed class RelayRuntimeState
         LastTransferDirection = LastTransferDirection,
         License = License,
         EverConnected = EverConnected,
+        Paused = Paused,
     };
 }

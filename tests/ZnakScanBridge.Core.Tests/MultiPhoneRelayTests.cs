@@ -453,6 +453,121 @@ public sealed class MultiPhoneRelayTests
     }
 
     [Fact]
+    public async Task Pause_StopsDispatch_KeepsClaim_AndResumeRestarts()
+    {
+        using var f = new Fixture();
+        var a = await f.Relay.AddPhoneAsync("A");
+        var phone = f.Join(a.Sid);
+        await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None);
+
+        var claimed = await f.QueueTaskAsync("task_pause_claim.json");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Single(f.Fake.AllTaskPosts());
+
+        var pause = f.PhoneMessage(a.Sid, phone, RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"pause\"}"));
+        f.Fake.For(a.Sid).Inbox.Enqueue(pause);
+        Assert.True(await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None));
+
+        Assert.True(f.Relay.Phones.Single().Status.Paused);
+        Assert.Contains(f.Fake.For(a.Sid).Posted, e => e.Type == "ack" && e.AckOf == pause.Id);
+
+        // Pause never releases an already claimed package.
+        var view = f.Tasks.GetTaskView(claimed.Id)!;
+        Assert.Equal(PackageStatus.Claimed, view.Status);
+        Assert.Equal("relay:" + a.Sid, view.ClaimedBy);
+
+        // A new package waits while the phone is in the local channel.
+        var pending = await f.QueueTaskAsync("task_pause_pending.json");
+        Assert.False(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Single(f.Fake.AllTaskPosts());
+        Assert.Equal(PackageStatus.Pending, f.Tasks.GetTaskView(pending.Id)!.Status);
+
+        var resume = f.PhoneMessage(a.Sid, phone, RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"resume\"}"));
+        f.Fake.For(a.Sid).Inbox.Enqueue(resume);
+        Assert.True(await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None));
+
+        Assert.False(f.Relay.Phones.Single().Status.Paused);
+        Assert.Contains(f.Fake.For(a.Sid).Posted, e => e.Type == "ack" && e.AckOf == resume.Id);
+
+        // Resume makes the same session eligible again.
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        var posts = f.Fake.AllTaskPosts();
+        Assert.Equal(2, posts.Count);
+        Assert.Equal(pending.Id, f.DecryptTask(a.Sid, phone, posts[1].Envelope).TaskId);
+    }
+
+    [Fact]
+    public async Task Pause_DoesNotAffectOtherPhone()
+    {
+        using var f = new Fixture();
+        var a = await f.Relay.AddPhoneAsync("A");
+        var b = await f.Relay.AddPhoneAsync("B");
+        var phoneA = f.Join(a.Sid);
+        var phoneB = f.Join(b.Sid);
+        await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None);
+        await f.Relay.PollOnceAsync(b.Sid, CancellationToken.None);
+
+        var pause = f.PhoneMessage(a.Sid, phoneA, RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"pause\"}"));
+        f.Fake.For(a.Sid).Inbox.Enqueue(pause);
+        Assert.True(await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None));
+
+        Assert.True(f.Relay.Phones.Single(p => p.Sid == a.Sid).Status.Paused);
+        Assert.False(f.Relay.Phones.Single(p => p.Sid == b.Sid).Status.Paused);
+
+        // The dispatcher skips the paused session and uses the other phone.
+        var task = await f.QueueTaskAsync("task_pause_other_phone.json");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        var post = Assert.Single(f.Fake.AllTaskPosts());
+        Assert.Equal(b.Sid, post.Sid);
+        Assert.Equal(task.Id, f.DecryptTask(b.Sid, phoneB, post.Envelope).TaskId);
+        Assert.DoesNotContain(f.Fake.For(a.Sid).Posted, e => e.Type == "task");
+    }
+
+    [Fact]
+    public async Task Pause_SurvivesRestart_AndResumeAfterRestartDispatches()
+    {
+        using var f = new Fixture();
+        var a = await f.Relay.AddPhoneAsync("A");
+        var phone = f.Join(a.Sid);
+        await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None);
+
+        var pause = f.PhoneMessage(a.Sid, phone, RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"pause\"}"));
+        f.Fake.For(a.Sid).Inbox.Enqueue(pause);
+        Assert.True(await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None));
+        Assert.True(f.Relay.Phones.Single().Status.Paused);
+
+        var statePath = f.Temp.Combine("relay-state.json");
+        Assert.Contains("\"paused\": true", File.ReadAllText(statePath));
+
+        f.Relay.Dispose();
+        using var restarted = new RelayService(
+            f.Config, f.Tasks, f.Log, new OperationLog(), statePath, _ => f.Fake);
+
+        Assert.True(restarted.Phones.Single().Status.Paused);
+
+        var task = await f.QueueTaskAsync("task_pause_restart.json");
+        restarted.QueuePendingTasks();
+        Assert.False(await restarted.SendNextTaskAsync(CancellationToken.None));
+        Assert.Empty(f.Fake.AllTaskPosts());
+
+        var resume = f.PhoneMessage(a.Sid, phone, RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"resume\"}"));
+        f.Fake.For(a.Sid).Inbox.Enqueue(resume);
+        Assert.True(await restarted.PollOnceAsync(a.Sid, CancellationToken.None));
+
+        Assert.False(restarted.Phones.Single().Status.Paused);
+        Assert.Contains(f.Fake.For(a.Sid).Posted, e => e.Type == "ack" && e.AckOf == resume.Id);
+
+        Assert.True(await restarted.SendNextTaskAsync(CancellationToken.None));
+        var post = Assert.Single(f.Fake.AllTaskPosts());
+        Assert.Equal(task.Id, f.DecryptTask(a.Sid, phone, post.Envelope).TaskId);
+    }
+
+    [Fact]
     public void TaskStore_ConcurrentClaim_OnlyOneWinner()
     {
         using var temp = new TempDir();

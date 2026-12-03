@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows.Forms;
 using ZnakScanBridge.Core;
 
@@ -102,7 +103,8 @@ internal static class Program
     private static int ShowScanKey(CliOptions cli)
     {        try
         {
-            var config = new ConfigStore(cli.ConfigPath).Load();
+            var location = AppBootstrap.ResolveDataLocation(cli);
+            var config = new ConfigStore(location.ConfigPath).Load();
             MessageBox.Show(
                 "Ключ для обработки 1С (заголовок X-Scan-Key):\n\n" + config.ScanApiKey +
                 "\n\nАдрес: http://127.0.0.1:" + config.Port +
@@ -126,15 +128,34 @@ internal static class Program
     /// </summary>
     private static int RunSendTask(CliOptions cli)
     {
-        AppConfig config;
-        try
+        var location = AppBootstrap.ResolveDataLocation(cli);
+        var running = SingleInstanceGuard.IsRunning(location.DataDir);
+
+        // Never load (and therefore re-save) config.json when another instance
+        // owns the folder: its DPAPI secrets belong to that Windows user. The
+        // inbox path is plain text and is enough for «Отправить».
+        AppConfig? config = null;
+        if (!running)
         {
-            config = new ConfigStore(cli.ConfigPath).Load();
+            try
+            {
+                config = new ConfigStore(location.ConfigPath).Load();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось прочитать настройки " + AppInfo.Title + ":\n\n" + ex.Message,
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 2;
+            }
         }
-        catch (Exception ex)
+
+        var inDir = config?.InDir ?? ReadInDirReadOnly(location.ConfigPath);
+        if (string.IsNullOrWhiteSpace(inDir))
         {
-            MessageBox.Show("Не удалось прочитать настройки " + AppInfo.Title + ":\n\n" + ex.Message,
-                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(
+                "Не удалось определить папку In: " + location.ConfigPath + "\n\n" +
+                "Запустите МОСТ и проверьте «Настройки → Папки».",
+                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 2;
         }
 
@@ -144,7 +165,7 @@ internal static class Program
         {
             try
             {
-                var result = TaskInbox.Send(file, config.InDir);
+                var result = TaskInbox.Send(file, inDir);
                 if (result.Status == TaskInboxStatus.Added)
                     added++;
                 else if (result.Status == TaskInboxStatus.Rejected)
@@ -166,26 +187,45 @@ internal static class Program
         if (added == 0)
             return problems.Count > 0 ? 1 : 0;
 
-        if (!IsInstanceRunning())
-            StartBridge(cli);
+        if (!running && added > 0)
+            StartBridge(location);
 
         return 0;
     }
 
-    private static bool IsInstanceRunning()
+    /// <summary>
+    /// Reads only the plain <c>inDir</c> field. Used when another process owns the
+    /// data folder: ConfigStore.Load would decrypt (and re-save) DPAPI secrets
+    /// that belong to that other Windows user.
+    /// </summary>
+    private static string? ReadInDirReadOnly(string configPath)
     {
         try
         {
-            using var existing = Mutex.OpenExisting(AppInfo.MutexName);
-            return true;
+            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+            if (!doc.RootElement.TryGetProperty("inDir", out var element) ||
+                element.ValueKind != JsonValueKind.String)
+                return null;
+
+            var value = element.GetString();
+            if (string.IsNullOrWhiteSpace(value))
+                return null;
+
+            value = Environment.ExpandEnvironmentVariables(value.Trim().Trim('"'));
+            return Path.GetFullPath(value);
         }
         catch
         {
-            return false;
+            return null;
         }
     }
 
-    private static void StartBridge(CliOptions cli)
+    /// <summary>
+    /// Starts the GUI after Explorer's «Отправить». The child must use the same
+    /// data folder as this one-shot process, otherwise it lands in a different
+    /// config and the task never reaches the phone.
+    /// </summary>
+    private static void StartBridge(DataDirectoryLocation location)
     {
         try
         {
@@ -193,9 +233,10 @@ internal static class Program
             if (string.IsNullOrWhiteSpace(exe))
                 return;
 
-            var arguments = string.IsNullOrWhiteSpace(cli.ConfigPath)
+            var startup = DataDirectory.StartupArguments(location);
+            var arguments = startup.Length == 0
                 ? null
-                : $"--config \"{cli.ConfigPath}\"";
+                : string.Join(' ', startup.Select(QuoteArgument));
             if (!SafeProcessLauncher.TryStart(
                     exe, arguments, Path.GetDirectoryName(exe), TimeSpan.FromSeconds(8), out var error))
             {
@@ -213,6 +254,20 @@ internal static class Program
         AttachToParentConsole();
         try
         {
+            var location = AppBootstrap.ResolveDataLocation(cli);
+            using var guard = SingleInstanceGuard.Acquire(location.DataDir);
+            if (!guard.IsAcquired)
+            {
+                var owner = string.IsNullOrWhiteSpace(guard.Owner) ? "другой процесс" : guard.Owner;
+                if (!string.IsNullOrWhiteSpace(guard.Error))
+                    Console.Error.WriteLine(
+                        $"{AppInfo.Title}: папка данных {guard.DataDir} недоступна: {guard.Error}.");
+                else
+                    Console.Error.WriteLine(
+                        $"{AppInfo.Title}: уже запущен для папки {guard.DataDir} ({owner}).");
+                return 2;
+            }
+
             Console.WriteLine($"{AppInfo.Title} {AppInfo.Version} — headless");
             using var app = new AppBootstrap(cli);
             Console.WriteLine($"In: {app.Config.Current.InDir}");
@@ -233,25 +288,23 @@ internal static class Program
 
     private static int RunGui(CliOptions cli)
     {
-        using var mutex = new Mutex(true, AppInfo.MutexName, out var createdNew);
-        if (!createdNew)
-        {
-            try
-            {
-                using var existing = EventWaitHandle.OpenExisting(AppInfo.ShowEventName);
-                existing.Set();
-            }
-            catch
-            {
-                // First instance may still be starting; nothing else to do.
-            }
-            return 0;
-        }
-
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.SetDefaultFont(SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont);
+
+        var location = AppBootstrap.ResolveDataLocation(cli);
+        using var guard = SingleInstanceGuard.Acquire(location.DataDir);
+        if (!guard.IsAcquired)
+        {
+            LogLifecycle($"Второй экземпляр для {guard.DataDir} отклонён: " +
+                         (guard.Owner ?? "владелец неизвестен") + ".");
+            // Same session: bring the existing window up, as before. Another
+            // session/user: explain why the copy cannot start.
+            if (!TryActivateExistingWindow(location.DataDir))
+                ShowStartRefused(guard);
+            return 0;
+        }
 
         LogLifecycle("RunGui: enter");
         Application.ApplicationExit += (_, _) => LogLifecycle("ApplicationExit: message loop ended");
@@ -261,7 +314,8 @@ internal static class Program
 
         try
         {
-            using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppInfo.ShowEventName);
+            using var showEvent = new EventWaitHandle(
+                false, EventResetMode.AutoReset, SingleInstanceGuard.ShowEventName(location.DataDir));
             using var app = new AppBootstrap(cli);
 
             TaskScheduler.UnobservedTaskException += (_, e) =>
@@ -312,6 +366,64 @@ internal static class Program
                 AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
+    }
+
+    /// <summary>
+    /// Activates the window of an instance that owns the same data folder. The
+    /// event is Local\ (per session), so it only works for the same user session;
+    /// another RDS session gets <see cref="ShowAlreadyRunning"/> instead.
+    /// </summary>
+    private static bool TryActivateExistingWindow(string dataDir)
+    {
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            try
+            {
+                using var existing = EventWaitHandle.OpenExisting(
+                    SingleInstanceGuard.ShowEventName(dataDir));
+                existing.Set();
+                return true;
+            }
+            catch (WaitHandleCannotBeOpenedException)
+            {
+                // The owner is still starting up; give it a moment.
+            }
+            catch
+            {
+                return false;
+            }
+            Thread.Sleep(100);
+        }
+        return false;
+    }
+
+    private static void ShowStartRefused(SingleInstanceGuard guard)
+    {
+        if (!string.IsNullOrWhiteSpace(guard.Error))
+        {
+            MessageBox.Show(
+                "Не удалось открыть папку данных МОСТа.\n\n" +
+                "Папка: " + guard.DataDir + "\n" +
+                "Причина: " + guard.Error + "\n\n" +
+                "Выберите папку, доступную на запись, или запустите с другой:\n" +
+                "  ZnakScanBridge.exe --data-dir \"C:\\ZnakScan\\Bridge\"",
+                AppInfo.Title + " — папка данных",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var owner = string.IsNullOrWhiteSpace(guard.Owner) ? "сведения недоступны" : guard.Owner;
+        MessageBox.Show(
+            AppInfo.Title + " уже запущен для этой папки данных.\n\n" +
+            "Папка: " + guard.DataDir + "\n" +
+            "Экземпляр: " + owner + "\n\n" +
+            "Второй экземпляр в той же папке не сможет расшифровать ключи (DPAPI)\n" +
+            "и будет перезаписывать config.json, state.json и журнал.\n\n" +
+            "Закройте работающий экземпляр — в том числе в другом сеансе — или\n" +
+            "запустите этот с отдельной папкой данных и своим портом:\n" +
+            "  ZnakScanBridge.exe --data-dir \"C:\\ZnakScan\\Bridge-2\"",
+            AppInfo.Title + " — уже запущен",
+            MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     /// <summary>

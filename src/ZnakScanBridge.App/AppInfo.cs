@@ -22,6 +22,4 @@ internal static class AppInfo
     /// <summary>Window title, tray tooltip and dialog captions. One line to rename the program.</summary>
     public const string Title = BridgeInfo.UiProductName;
     public const string Tagline = BridgeInfo.UiTagline;
-    public const string MutexName = @"Local\ZnakScanBridge.SingleInstance";
-    public const string ShowEventName = @"Local\ZnakScanBridge.Show";
 }

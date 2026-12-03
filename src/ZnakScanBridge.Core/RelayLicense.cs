@@ -93,6 +93,12 @@ public static class RelayProgress
 {
     public const string ReleaseKind = "release";
 
+    /// <summary>Phone switched to the local channel: stop handing internet tasks to it.</summary>
+    public const string PauseKind = "pause";
+
+    /// <summary>Phone is back on the internet channel: dispatch tasks to it again.</summary>
+    public const string ResumeKind = "resume";
+
     public static RelayProgressMessage? Parse(byte[] plain)
     {
         if (plain.Length == 0 || plain.Length > 8 * 1024)

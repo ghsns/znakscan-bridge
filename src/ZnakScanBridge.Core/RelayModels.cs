@@ -161,7 +161,8 @@ public sealed record RelayStatus(
     int Queued,
     bool Sparse = false,
     string? Sas = null,
-    RelayLicenseReport? License = null)
+    RelayLicenseReport? License = null,
+    bool Paused = false)
 {
     public bool Enabled => State != RelayState.Disabled;
     public bool IsConnected => State == RelayState.Connected;

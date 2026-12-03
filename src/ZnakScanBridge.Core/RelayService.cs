@@ -388,7 +388,7 @@ public sealed class RelayService : IDisposable
             return false;
 
         var workers = SnapshotWorkers()
-            .Where(w => w.IsConnected && w.IsUsable)
+            .Where(w => w.IsConnected && w.IsUsable && !w.IsPaused)
             .OrderBy(w => w.Session.CreatedAt)
             .ToArray();
         if (workers.Length == 0)
@@ -687,6 +687,7 @@ public sealed class RelayService : IDisposable
             _activity,
             OnWorkerInvalidated);
         worker.Changed += OnWorkerChanged;
+        worker.PausedChanged += OnWorkerPausedChanged;
         return worker;
     }
 
@@ -722,12 +723,27 @@ public sealed class RelayService : IDisposable
         try
         {
             worker.Changed -= OnWorkerChanged;
+            worker.PausedChanged -= OnWorkerPausedChanged;
             worker.Dispose();
         }
         catch { /* best effort */ }
     }
 
     private void OnWorkerChanged(RelaySessionWorker worker) => RefreshStatus();
+
+    /// <summary>
+    /// Phone sent <c>progress kind="resume"</c>: wake the dispatcher at once so queued
+    /// packages go out without waiting for the 1 s loop tick. Pause itself needs no
+    /// wake — the dispatcher simply stops choosing that session.
+    /// </summary>
+    private void OnWorkerPausedChanged(RelaySessionWorker worker)
+    {
+        if (_disposed)
+            return;
+        if (!worker.IsPaused)
+            SignalSend();
+        RefreshStatus();
+    }
 
     /// <summary>
     /// The relay refused the session (expired/revoked): replace it with a new one for
@@ -780,6 +796,7 @@ public sealed class RelayService : IDisposable
                 _status.Queued != status.Queued ||
                 !string.Equals(_status.Sas, status.Sas, StringComparison.Ordinal) ||
                 _status.Sparse != status.Sparse ||
+                _status.Paused != status.Paused ||
                 !Equals(_status.License, status.License))
             {
                 _status = status;
@@ -807,12 +824,15 @@ public sealed class RelayService : IDisposable
             return phones[0].Status;
 
         var connected = phones.Count(p => p.Status.State == RelayState.Connected);
+        var paused = phones.Count(p => p.Status.Paused);
         var waiting = phones.Count(p => p.Status.State == RelayState.WaitingPhone);
         var starting = phones.Count(p => p.Status.State == RelayState.Starting);
         var error = phones.FirstOrDefault(p => p.Status.State == RelayState.Error);
 
         var (state, detail) =
-            connected > 0 ? (RelayState.Connected, $"Телефонов на связи: {connected} из {phones.Count}")
+            connected > 0 ? (RelayState.Connected, paused > 0
+                    ? $"Телефонов на связи: {connected} из {phones.Count}, на паузе: {paused}"
+                    : $"Телефонов на связи: {connected} из {phones.Count}")
             : waiting > 0 ? (RelayState.WaitingPhone, $"Ожидание телефонов: {waiting} из {phones.Count}")
             : starting > 0 ? (RelayState.Starting, "Подключение…")
             : error is not null ? (RelayState.Error, error.Status.Detail)
@@ -829,7 +849,8 @@ public sealed class RelayService : IDisposable
             lastTransfer?.Status.LastTransferAt,
             lastTransfer?.Status.LastTransferName,
             lastTransfer?.Status.LastTransferDirection,
-            phones.All(p => p.Status.Sparse));
+            phones.All(p => p.Status.Sparse),
+            phones.All(p => p.Status.Paused));
     }
 
     private RelayStatus BuildStatus(
@@ -841,7 +862,8 @@ public sealed class RelayService : IDisposable
         DateTimeOffset? lastTransferAt = null,
         string? lastTransferName = null,
         string? lastTransferDirection = null,
-        bool sparse = false)
+        bool sparse = false,
+        bool paused = false)
     {
         return new RelayStatus(
             state,
@@ -853,7 +875,8 @@ public sealed class RelayService : IDisposable
             0,
             sparse,
             sas,
-            license);
+            license,
+            paused);
     }
 
     private void SetStatus(RelayState state, string detail)

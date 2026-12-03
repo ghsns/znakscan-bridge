@@ -13,6 +13,7 @@ public sealed class RelaySessionWorker : IDisposable
     private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(1);
     /// <summary>Base64url ciphertext bigger than this is dropped before decryption.</summary>
     private const int MaxCipherChars = 28 * 1024 * 1024;
+    private const string PausedDetail = "Пауза: телефон в локальной сети, задания через интернет не отправляются";
 
     private readonly RelaySession _session;
     private readonly RelayStateStore _state;
@@ -91,8 +92,20 @@ public sealed class RelaySessionWorker : IDisposable
     public bool IsConnected => !string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey);
     public bool IsUsable => IsSessionUsable(_session, out _);
 
+    /// <summary>
+    /// Phone switched to the local channel and asked not to receive internet tasks
+    /// (<c>progress kind="pause"</c>). Polling, acks and results keep working.
+    /// </summary>
+    public bool IsPaused => _state.Current.Paused;
+
     /// <summary>Raised after this worker's own status changed (SAS, join, transfer).</summary>
     public event Action<RelaySessionWorker>? Changed;
+
+    /// <summary>
+    /// Raised after a <c>pause</c>/<c>resume</c> progress message. The service listens
+    /// to wake its dispatcher immediately when a phone comes back to the internet.
+    /// </summary>
+    public event Action<RelaySessionWorker>? PausedChanged;
 
     public void Start()
     {
@@ -169,7 +182,7 @@ public sealed class RelaySessionWorker : IDisposable
 
                 await FlushAcksAsync(ct).ConfigureAwait(false);
                 if (gotPeer)
-                    SetStatus(RelayState.Connected, "Подключено");
+                    SetStatus(RelayState.Connected, ConnectedDetail());
                 else
                     RefreshStatus();
                 return gotPeer;
@@ -252,7 +265,7 @@ public sealed class RelaySessionWorker : IDisposable
 
             await FlushAcksAsync(ct).ConfigureAwait(false);
             if (peerChanged)
-                SetStatus(RelayState.Connected, "Подключено");
+                SetStatus(RelayState.Connected, ConnectedDetail());
             else
                 RefreshStatus();
 
@@ -273,7 +286,7 @@ public sealed class RelaySessionWorker : IDisposable
     public async Task<bool> SendTaskAsync(PackageView task, CancellationToken ct)
     {
         using var transfer = _activity.Track("relay-send");
-        if (!_config.Current.RelayEnabled || !IsSessionUsable(_session, out var session))
+        if (!_config.Current.RelayEnabled || _state.Current.Paused || !IsSessionUsable(_session, out var session))
             return false;
 
         var state = _state.Current;
@@ -321,6 +334,15 @@ public sealed class RelaySessionWorker : IDisposable
         try
         {
             var envelope = CreateEnvelope(session!, "task", plain, keys.BridgeToPhone, ackOf: null);
+
+            // The phone may have switched to the local channel after the dispatcher
+            // selected it. Do not post: the caller returns the package to the pool.
+            if (_state.Current.Paused)
+            {
+                _log.Info($"Relay: «{DisplayName}» на паузе — задание {task.File} не отправлено.");
+                return false;
+            }
+
             var client = _clientFactory(_config.Current);
             await PostWithTrafficAsync(client, session!, envelope, ct).ConfigureAwait(false);
 
@@ -335,7 +357,7 @@ public sealed class RelaySessionWorker : IDisposable
             _ops.Add("relay.task", $"Отправлено в интернет «{DisplayName}»: {task.File}", ok: true);
             _log.Info($"Relay: отправлено задание {task.File} на «{DisplayName}» ({data.Length} Б).");
             TouchActivity();
-            SetStatus(RelayState.Connected, "Подключено");
+            SetStatus(RelayState.Connected, ConnectedDetail());
             return true;
         }
         catch (RelayApiException ex) when (ex.Status is 400 or 409 or 413 or 415 or 422)
@@ -552,9 +574,9 @@ public sealed class RelaySessionWorker : IDisposable
     private void TouchActivity() => _lastActivityUtc = _time.GetUtcNow();
 
     /// <summary>
-    /// type="progress" from the phone: currently only the license report is known.
-    /// Never throws — a broken or unknown message must not stop the poll loop, and
-    /// its content is never written to the log (only the tier).
+    /// type="progress" from the phone: license report, phone-initiated release and
+    /// the channel pause/resume handshake. Never throws — a broken or unknown message
+    /// must not stop the poll loop, and its content is never written to the log.
     /// </summary>
     private void HandleProgressMessage(RelaySession session, RelayMessage message)
     {
@@ -596,17 +618,69 @@ public sealed class RelaySessionWorker : IDisposable
                 return;
             }
 
+            // The phone switched its active channel. Pausing only stops *new* task
+            // delivery; existing claims, polling, acks and results are untouched.
+            if (string.Equals(progress.Kind, RelayProgress.PauseKind, StringComparison.Ordinal))
+            {
+                SetPaused(true);
+                return;
+            }
+
+            if (string.Equals(progress.Kind, RelayProgress.ResumeKind, StringComparison.Ordinal))
+            {
+                SetPaused(false);
+                return;
+            }
+
             var report = RelayLicense.Parse(plain, _time.GetUtcNow());
             if (report is null)
                 return; // непривычный kind — тихо игнорируем
 
             _state.Update(st => st.License = report);
             _ops.Add("relay.license", $"Лицензия телефона «{DisplayName}»: {report.Tier}", ok: true);
-            _log.Info($"Relay: «{DisplayName}» — статус лицензии: tier={report.Tier}.");        }
+            _log.Info($"Relay: «{DisplayName}» — статус лицензии: tier={report.Tier}.");
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.Warn($"Relay: сообщение progress пропущено ({ex.GetType().Name}).");
         }
+    }
+
+    /// <summary>
+    /// Phone-initiated pause/resume (<c>progress kind="pause|resume"</c>). The flag is
+    /// persisted in relay-state.json, so a restarted Bridge keeps a paused session
+    /// paused until the phone sends <c>resume</c>. Already claimed packages are never
+    /// released here: pause only affects the dispatcher's choice of phone.
+    /// </summary>
+    private void SetPaused(bool paused)
+    {
+        var wasPaused = _state.Current.Paused;
+        if (wasPaused != paused)
+        {
+            _state.Update(st => st.Paused = paused);
+
+            if (paused)
+            {
+                _ops.Add("relay.pause",
+                    $"Телефон «{DisplayName}» перешёл в локальную сеть: задания через интернет приостановлены",
+                    ok: true);
+                _log.Info($"Relay: «{DisplayName}» поставил сессию {ShortSid(Sid)} на паузу " +
+                          "(локальный канал); новые задания не отправляются.");
+            }
+            else
+            {
+                _ops.Add("relay.pause",
+                    $"Телефон «{DisplayName}» вернулся в интернет-режим: задания снова отправляются",
+                    ok: true);
+                _log.Info($"Relay: «{DisplayName}» снял паузу сессии {ShortSid(Sid)}; " +
+                          "задания снова отправляются.");
+            }
+        }
+
+        // Wake the dispatcher even when resume repeats: the phone may have sent it
+        // right after the session was restored from disk.
+        if (!paused)
+            PausedChanged?.Invoke(this);
     }
 
     /// <summary>
@@ -775,7 +849,7 @@ public sealed class RelaySessionWorker : IDisposable
         });
         _ops.Add("relay.result", $"Получено из интернета «{DisplayName}»: {savedName}", ok: true, path: savedPath);
         _log.Info($"Relay: получен результат {savedName} от «{DisplayName}» ({data.Length} Б).");
-        SetStatus(RelayState.Connected, "Подключено");
+        SetStatus(RelayState.Connected, ConnectedDetail());
         return true;
     }
 
@@ -872,6 +946,7 @@ public sealed class RelaySessionWorker : IDisposable
                 _status.Queued != status.Queued ||
                 !string.Equals(_status.Sas, status.Sas, StringComparison.Ordinal) ||
                 _status.Sparse != status.Sparse ||
+                _status.Paused != status.Paused ||
                 !Equals(_status.License, status.License))
             {
                 _status = status;
@@ -885,9 +960,13 @@ public sealed class RelaySessionWorker : IDisposable
         }
     }
 
+    private string ConnectedDetail() => _state.Current.Paused ? PausedDetail : "Подключено";
+
     private RelayStatus BuildStatus(RelayState state, string detail)
     {
         var st = _state.Current;
+        if (state == RelayState.Connected && st.Paused)
+            detail = PausedDetail;
         var code = _session.ShortCode;
         if (!string.IsNullOrWhiteSpace(code))
             code = NormalizeCode(code);
@@ -901,7 +980,8 @@ public sealed class RelaySessionWorker : IDisposable
             st.Queue.Count,
             _sparseMode,
             PairSasFor(_session, st.PhonePublicKey),
-            st.License);
+            st.License,
+            st.Paused);
     }
 
     /// <summary>Three-char code the operator compares with the phone after join.</summary>

@@ -54,6 +54,18 @@ public sealed class RelayLicenseTests
         Assert.Null(RelayLicense.Parse(Encoding.UTF8.GetBytes(payload), DateTimeOffset.UtcNow));
     }
 
+    [Theory]
+    [InlineData("{\"kind\":\"pause\"}", "pause")]
+    [InlineData("{\"kind\":\"resume\"}", "resume")]
+    [InlineData("{\"kind\":\"RESUME\"}", "resume")]
+    public void Progress_ParsesChannelKinds(string payload, string expected)
+    {
+        var parsed = RelayProgress.Parse(Encoding.UTF8.GetBytes(payload));
+
+        Assert.NotNull(parsed);
+        Assert.Equal(expected, parsed!.Kind);
+    }
+
     [Fact]
     public void Parse_DropsUnexpectedSourceAndLongPlan()
     {

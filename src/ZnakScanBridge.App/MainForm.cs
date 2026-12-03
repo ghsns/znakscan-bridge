@@ -2379,6 +2379,8 @@ internal sealed class MainForm : DpiForm
                 RelayState.WaitingPhone => status.Sparse
                     ? "Подключено. Ждёт телефон (экономный режим)."
                     : "Подключено. Отсканируйте QR телефоном или введите код.",
+                RelayState.Connected when status.Paused =>
+                    "Подключено. Телефон вернулся в локальную сеть — задания через интернет на паузе.",
                 RelayState.Connected => status.Sparse
                     ? "Подключено. Телефон на связи (экономный режим)."
                     : "Подключено. Телефон на связи.",
@@ -2513,6 +2515,7 @@ internal sealed class MainForm : DpiForm
 
     private static string RelayPhoneStateText(RelayStatus status) => status.State switch
     {
+        RelayState.Connected when status.Paused => "пауза (локально)",
         RelayState.Connected => status.Sparse ? "на связи (экономно)" : "на связи",
         RelayState.WaitingPhone => "ожидает код",
         RelayState.Starting => "подключение…",

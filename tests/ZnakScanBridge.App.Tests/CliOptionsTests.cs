@@ -40,4 +40,35 @@ public sealed class CliOptionsTests
         Assert.Single(cli.TaskFiles);
         Assert.True(cli.Minimized);
     }
+
+    [Fact]
+    public void PrintScanSettings_ReadsThePath()
+    {
+        var cli = CliOptions.Parse(new[] { "--print-scan-settings", @"C:\temp\settings.json" });
+
+        Assert.True(cli.PrintScanSettings);
+        Assert.Equal(@"C:\temp\settings.json", cli.PrintScanSettingsPath);
+        Assert.Null(cli.Error);
+    }
+
+    [Fact]
+    public void PrintScanSettings_AcceptsTheEqualsForm()
+    {
+        var cli = CliOptions.Parse(new[] { @"--print-scan-settings=C:\temp\settings.json" });
+
+        Assert.True(cli.PrintScanSettings);
+        Assert.Equal(@"C:\temp\settings.json", cli.PrintScanSettingsPath);
+        Assert.Null(cli.Error);
+    }
+
+    [Fact]
+    public void PrintScanSettings_MissingPathIsNotAGenericParseError()
+    {
+        // The command reports its own error to stderr (exit 2, no MessageBox).
+        var cli = CliOptions.Parse(new[] { "--print-scan-settings" });
+
+        Assert.True(cli.PrintScanSettings);
+        Assert.Null(cli.PrintScanSettingsPath);
+        Assert.Null(cli.Error);
+    }
 }

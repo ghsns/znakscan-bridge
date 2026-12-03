@@ -19,6 +19,11 @@ internal static class Program
             return 0;
         }
 
+        // No MessageBox and no console window: 1С starts this mode with
+        // ЗапуститьПриложение(..., Истина) and reads the JSON file.
+        if (cli.PrintScanSettings)
+            return PrintScanSettings(cli);
+
         if (cli.Error is not null)
         {
             MessageBox.Show(cli.Error + "\n\n" + CliOptions.HelpText, AppInfo.Title,
@@ -44,9 +49,58 @@ internal static class Program
         return RunGui(cli);
     }
 
-    private static int ShowScanKey(CliOptions cli)
+    /// <summary>
+    /// One-shot export for 1С: reads the same config as a normal start, decrypts
+    /// ScanApiKey (DPAPI via <see cref="ConfigStore.Load"/>) and writes the JSON.
+    /// The key is never printed to stdout/stderr or written to the journal.
+    /// Exit codes: 0 — file written, 2 — error.
+    /// </summary>
+    internal static int PrintScanSettings(CliOptions cli)
     {
+        AttachToParentConsole();
+        return PrintScanSettings(cli, Console.Out, Console.Error);
+    }
+
+    /// <summary>Testable core of <see cref="PrintScanSettings(CliOptions)"/>.</summary>
+    internal static int PrintScanSettings(CliOptions cli, TextWriter stdout, TextWriter stderr)
+    {
+        // Validate before touching config: a typo must not create a new key/config.
+        if (string.IsNullOrWhiteSpace(cli.PrintScanSettingsPath))
+        {
+            stderr.WriteLine("1С: не указан путь для --print-scan-settings");
+            return 2;
+        }
+
         try
+        {
+            var location = AppBootstrap.ResolveDataLocation(cli);
+            var config = new ConfigStore(location.ConfigPath).Load();
+            var port = cli.Port ?? config.Port;
+
+            var result = ScanSettingsExport.Write(
+                cli.PrintScanSettingsPath, port, config.ScanApiKey, AppInfo.Version);
+            if (!result.Ok)
+            {
+                stderr.WriteLine("1С: " + result.Message);
+                LogLifecycle("1С: экспорт настроек не выполнен: " + result.Message);
+                return 2;
+            }
+
+            stdout.WriteLine("1С: настройки выгружены: " + result.Path);
+            LogLifecycle($"1С: настройки выгружены: {result.Path} (порт {port}, версия {AppInfo.Version}).");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            var message = "1С: не удалось прочитать настройки Bridge: " + DescribeError(ex);
+            stderr.WriteLine(message);
+            LogLifecycle(message);
+            return 2;
+        }
+    }
+
+    private static int ShowScanKey(CliOptions cli)
+    {        try
         {
             var config = new ConfigStore(cli.ConfigPath).Load();
             MessageBox.Show(

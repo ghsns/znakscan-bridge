@@ -29,6 +29,8 @@ public sealed class AppConfig
     public bool SecureFolders { get; set; } = true;
     /// <summary>Optional 1С service group granted modify on the secured folders («DOMAIN\Group»).</summary>
     public string OneCGroup { get; set; } = "";
+    /// <summary>Keep <c>1c_scan_settings.txt</c> next to the exe in sync with Port and ScanApiKey.</summary>
+    public bool OneCScanSettingsEnabled { get; set; } = true;
     /// <summary>Extra folders to secure, e.g. the exchange root that holds report.txt.</summary>
     public List<string> SecuredExtraDirs { get; set; } = new();
     /// <summary>Show «Отправить → ZnakScan» in the Explorer SendTo menu.</summary>

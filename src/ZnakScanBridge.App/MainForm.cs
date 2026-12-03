@@ -76,6 +76,9 @@ internal sealed class MainForm : DpiForm
     private readonly Button _scanKeyCopy;
     private readonly Label _scanKeyCopied;
     private readonly Label _scanKeyState;
+    private readonly Label _oneCSettingsPath;
+    private readonly Button _oneCSettingsWrite;
+    private readonly Label _oneCSettingsState;
     private readonly System.Windows.Forms.Timer _scanKeyHintTimer;
     private readonly System.Windows.Forms.Timer _timer;
     private readonly ToolTip _toolTip = new();
@@ -1215,6 +1218,48 @@ internal sealed class MainForm : DpiForm
         };
         scanLayout.Controls.Add(_scanKeyState);
 
+        _oneCSettingsPath = new Label
+        {
+            Text = "Файл для 1С: " + _app.OneCSettingsPath,
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(51, 65, 85),
+            Margin = new Padding(0, 4, 0, 2),
+        };
+        _toolTip.SetToolTip(_oneCSettingsPath,
+            "Bridge сам обновляет этот файл при запуске и при смене порта или ключа. " +
+            "Права на папку настраивает администратор; ключ на диске открытым текстом.");
+        scanLayout.Controls.Add(_oneCSettingsPath);
+
+        var oneCRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0, 0, 0, 2),
+        };
+        _oneCSettingsWrite = new Button
+        {
+            Text = "Записать файл для 1С",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 8, 0),
+        };
+        _oneCSettingsWrite.Click += (_, _) => OnWriteOneCSettings();
+        _toolTip.SetToolTip(_oneCSettingsWrite,
+            "Записать адрес и ключ в файл настроек 1С сейчас. Обычно это происходит автоматически.");
+        oneCRow.Controls.Add(_oneCSettingsWrite);
+
+        _oneCSettingsState = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.FromArgb(22, 101, 52),
+            Margin = new Padding(0, 6, 0, 0),
+            Visible = false,
+        };
+        oneCRow.Controls.Add(_oneCSettingsState);
+        scanLayout.Controls.Add(oneCRow);
+
         scanLayout.Controls.Add(new Label
         {
             Text = "Вставьте адрес и ключ в обработку 1С «Сканы из Bridge» " +
@@ -1834,6 +1879,11 @@ internal sealed class MainForm : DpiForm
         if (_scanAddress.Text != address)
             _scanAddress.Text = address;
 
+        var settingsPath = "Файл для 1С: " + _app.OneCSettingsPath;
+        if (_oneCSettingsPath.Text != settingsPath)
+            _oneCSettingsPath.Text = settingsPath;
+        _oneCSettingsWrite.Enabled = cfg.OneCScanSettingsEnabled;
+
         var key = cfg.ScanApiKey;
         if (!string.Equals(_scanKey.Text, key, StringComparison.Ordinal))
             _scanKey.Text = key;
@@ -1849,9 +1899,20 @@ internal sealed class MainForm : DpiForm
         }
     }
 
-    /// <summary>«Показать»/«Скрыть»: the key stays masked until the user asks.</summary>
-    private void SetScanKeyVisible(bool visible)
+    private void OnWriteOneCSettings()
     {
+        var result = _app.WriteOneCSettingsNow();
+        _oneCSettingsState.Text = result.Ok
+            ? (result.Changed ? "Записано: " + result.Path : "Уже актуально: " + result.Path)
+            : "Не удалось: " + result.Message;
+        _oneCSettingsState.ForeColor = result.Ok
+            ? Color.FromArgb(22, 101, 52)
+            : Color.FromArgb(185, 28, 28);
+        _oneCSettingsState.Visible = true;
+    }
+
+    /// <summary>«Показать»/«Скрыть»: the key stays masked until the user asks.</summary>
+    private void SetScanKeyVisible(bool visible)    {
         _scanKeyVisible = visible;
         _scanKey.UseSystemPasswordChar = !visible;
         _scanKeyToggle.Text = visible ? "Скрыть" : "Показать";

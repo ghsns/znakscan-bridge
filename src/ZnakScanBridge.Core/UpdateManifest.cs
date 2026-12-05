@@ -1,12 +1,27 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
 
 namespace ZnakScanBridge.Core;
 
 public static class UpdateDefaults
 {
-    /// <summary>GET {ManifestUrl} → {"version":"1.2.2","url":"https://…/ZnakScanBridge.exe","sha256":"…"}.</summary>
+    /// <summary>
+    /// GET {ManifestUrl} → {"version":"1.2.2","url":"https://…/ZnakScanBridge.exe",
+    /// "sha256":"…","signature":"…"}. <c>sha256</c> and <c>signature</c> are required:
+    /// the Bridge never installs an exe that is not covered by both.
+    /// </summary>
     public const string ManifestUrl = RelayDefaults.Url + "/bridge-version";
+
+    /// <summary>
+    /// Offline Ed25519 public key (raw 32 bytes, lowercase hex). The private key is
+    /// kept outside the repository/VPS and is used only to sign the manifest.
+    /// Payload signed by the release tool: <c>version|url|sha256</c>.
+    /// </summary>
+    public const string SigningPublicKeyHex =
+        "4d7a394d02710282f42059aaba07580b7ee3bc9b61edd6f35dbfb35c3e51e0bd";
 
     public const string UserAgent = "ZnakScanBridge-Updater/1";
     public const string BackupSuffix = ".old";
@@ -28,9 +43,16 @@ public static class UpdateDefaults
     }
 }
 
-/// <summary>Published build: version, direct exe URL and optional SHA-256 of that exe.</summary>
-public sealed record UpdateManifest(BridgeVersion Version, string Url, string Sha256)
+/// <summary>
+/// Published build: version, direct exe URL, SHA-256 of that exe and the Ed25519
+/// signature over <c>version|url|sha256</c>. An empty signature or hash means the
+/// manifest is unsigned and must not be trusted.
+/// </summary>
+public sealed record UpdateManifest(BridgeVersion Version, string Url, string Sha256, string Signature)
 {
+    /// <summary>Exact bytes covered by the Ed25519 signature.</summary>
+    public string SignedPayload => $"{Version}|{Url}|{Sha256}";
+
     /// <summary>Parses the endpoint body. Returns null for anything that is not a usable manifest.</summary>
     public static UpdateManifest? TryParse(string? json)
     {
@@ -51,16 +73,48 @@ public sealed record UpdateManifest(BridgeVersion Version, string Url, string Sh
             if (!TryParseUrl(urlText, out var url))
                 return null;
 
+            // No hash = no trust. Older servers answered with an empty sha256;
+            // such a manifest is rejected before anything is downloaded.
             var sha = (ReadString(root, "sha256") ?? "").Trim().ToLowerInvariant();
-            if (sha.Length > 0 && !IsHex64(sha))
+            if (!UpdateVerifier.IsHex64(sha))
                 return null;
 
-            return new UpdateManifest(version, url.ToString(), sha);
+            var signature = (ReadString(root, "signature") ?? ReadString(root, "sig") ?? "")
+                .Trim()
+                .ToLowerInvariant();
+            if (signature.Length > 0 && !UpdateVerifier.IsHex(signature, 128))
+                return null;
+
+            return new UpdateManifest(version, url.ToString(), sha, signature);
         }
         catch (JsonException)
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Builds a manifest from already split fields (used when restoring pending.json).
+    /// Requires URL, a 64-hex SHA-256 and a 128-hex signature; returns null otherwise.
+    /// </summary>
+    public static UpdateManifest? TryCreate(
+        BridgeVersion version,
+        string? urlText,
+        string? shaText,
+        string? signatureText)
+    {
+        if (!TryParseUrl(urlText, out var url))
+            return null;
+
+        var sha = (shaText ?? "").Trim().ToLowerInvariant();
+        if (!UpdateVerifier.IsHex64(sha))
+            return null;
+
+        var signature = (signatureText ?? "").Trim().ToLowerInvariant();
+        if (!UpdateVerifier.IsHex(signature, 128))
+            return null;
+
+        return new UpdateManifest(version, url.ToString(), sha, signature);
     }
 
     private static string? ReadString(JsonElement obj, string name)
@@ -94,18 +148,6 @@ public sealed record UpdateManifest(BridgeVersion Version, string Url, string Sh
             return true;
         }
         return false;
-    }
-
-    private static bool IsHex64(string value)
-    {
-        if (value.Length != 64)
-            return false;
-        foreach (var c in value)
-        {
-            if (!Uri.IsHexDigit(c))
-                return false;
-        }
-        return true;
     }
 }
 
@@ -196,23 +238,85 @@ public static class UpdateVerifier
     }
 
     /// <summary>
-    /// True when the file matches the expected hash, or when the server sent no hash
-    /// (empty/absent means "no checksum published", the update is then accepted as-is).
+    /// True only when the file matches a published 64-hex SHA-256. A missing or empty
+    /// hash is never trusted: an update without a checksum must not be installed.
     /// </summary>
     public static bool Matches(string path, string? expectedHex)
     {
-        if (string.IsNullOrWhiteSpace(expectedHex))
-            return true;
+        var expected = (expectedHex ?? "").Trim();
+        if (!IsHex64(expected))
+            return false;
+
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
         try
         {
-            return string.Equals(
-                Sha256Hex(path).Trim(),
-                expectedHex.Trim(),
-                StringComparison.OrdinalIgnoreCase);
+            return string.Equals(Sha256Hex(path), expected, StringComparison.OrdinalIgnoreCase);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Trust check for a manifest: non-empty SHA-256, present signature and a valid
+    /// Ed25519 signature over <see cref="UpdateManifest.SignedPayload"/> with the
+    /// embedded public key. Unsigned/legacy manifests fail closed.
+    /// </summary>
+    public static bool VerifyManifest(UpdateManifest? manifest, string? publicKeyHex = null)
+    {
+        if (manifest is null)
+            return false;
+        if (!IsHex64(manifest.Sha256))
+            return false;
+        if (!IsHex(manifest.Signature, 128))
+            return false;
+
+        return VerifySignature(
+            manifest.SignedPayload,
+            manifest.Signature,
+            publicKeyHex ?? UpdateDefaults.SigningPublicKeyHex);
+    }
+
+    /// <summary>Ed25519 verification (hex signature and raw public key). Never throws.</summary>
+    public static bool VerifySignature(string payload, string signatureHex, string publicKeyHex)
+    {
+        try
+        {
+            if (!IsHex(signatureHex, 128) || !IsHex(publicKeyHex, 64))
+                return false;
+
+            var signature = Convert.FromHexString(signatureHex);
+            var publicKey = Convert.FromHexString(publicKeyHex);
+            if (signature.Length != 64 || publicKey.Length != 32)
+                return false;
+
+            var verifier = new Ed25519Signer();
+            verifier.Init(false, new Ed25519PublicKeyParameters(publicKey, 0));
+            var message = Encoding.UTF8.GetBytes(payload);
+            verifier.BlockUpdate(message, 0, message.Length);
+            return verifier.VerifySignature(signature);
+        }
+        catch
+        {
+            // Malformed key/signature must be a failed verification, not a crash.
+            return false;
+        }
+    }
+
+    public static bool IsHex64(string? value) => IsHex(value, 64);
+
+    public static bool IsHex(string? value, int length)
+    {
+        if (value is null || value.Length != length)
+            return false;
+        foreach (var c in value)
+        {
+            if (!Uri.IsHexDigit(c))
+                return false;
+        }
+        return true;
     }
 }

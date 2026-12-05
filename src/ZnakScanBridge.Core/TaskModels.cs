@@ -104,6 +104,7 @@ public enum ReleaseStatus
     Done,
     Missing,
     ResultReceived,
+    NotOwner,
 }
 
 public sealed record ReleaseOutcome(
@@ -119,6 +120,8 @@ public enum AckStatus
     NotFound,
     FileBusy,
     Error,
+    NotOwner,
+    NotClaimed,
 }
 
 public sealed record AckOutcome(

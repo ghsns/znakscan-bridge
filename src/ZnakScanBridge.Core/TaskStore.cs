@@ -601,9 +601,10 @@ public sealed class TaskStore
     /// <summary>
     /// Manual release: clears the claim regardless of TTL. Idempotent for an already
     /// pending package. Does not reopen a package whose result was already received
-    /// (that one must be acked) or a done package.
+    /// (that one must be acked) or a done package. When <paramref name="owner"/> is
+    /// given, only the device that currently holds the claim may release it.
     /// </summary>
-    public ReleaseOutcome Release(string id)
+    public ReleaseOutcome Release(string id, string? owner = null)
     {
         ReleaseOutcome outcome;
         PackageChange change;
@@ -613,9 +614,18 @@ public sealed class TaskStore
             ScanLocked(now);
 
             var state = _states.Get(id);
+            var ownerMatches = owner is not null && state is not null && SameDevice(state.ClaimedBy, owner);
             if (state is null)
             {
                 outcome = new ReleaseOutcome(ReleaseStatus.NotFound, null, Message: "task not found");
+            }
+            else if (owner is not null &&
+                     state.Status != PackageStatus.Pending &&
+                     state.Status != PackageStatus.Missing &&
+                     !ownerMatches)
+            {
+                outcome = new ReleaseOutcome(ReleaseStatus.NotOwner, ToView(state),
+                    Message: "task is claimed by another device");
             }
             else if (state.Status == PackageStatus.Done)
             {
@@ -769,7 +779,13 @@ public sealed class TaskStore
         return released;
     }
 
-    public AckOutcome Ack(string id, bool? deleteOverride = null)
+    /// <summary>
+    /// Finishes a package: moves its source to Processed (or deletes it) and marks it
+    /// done. When <paramref name="owner"/> is given, only the device holding the claim
+    /// may ack; another device or an unclaimed package is refused without touching
+    /// any file.
+    /// </summary>
+    public AckOutcome Ack(string id, bool? deleteOverride = null, string? owner = null)
     {
         AckOutcome outcome;
         PackageChange change;
@@ -779,9 +795,23 @@ public sealed class TaskStore
             ScanLocked(now);
 
             var state = _states.Get(id);
+            var ownerMatches = owner is not null && state is not null && SameDevice(state.ClaimedBy, owner);
             if (state is null)
             {
                 outcome = new AckOutcome(AckStatus.NotFound, null, Message: "task not found");
+            }
+            else if (owner is not null &&
+                     state.Status is not (PackageStatus.Pending or PackageStatus.Missing) &&
+                     !ownerMatches)
+            {
+                outcome = new AckOutcome(AckStatus.NotOwner, ToView(state),
+                    Message: "task is claimed by another device");
+            }
+            else if (owner is not null &&
+                     state.Status is PackageStatus.Pending or PackageStatus.Missing)
+            {
+                outcome = new AckOutcome(AckStatus.NotClaimed, ToView(state),
+                    Message: "task is not claimed; claim it before ack");
             }
             else if (state.Status == PackageStatus.Done)
             {

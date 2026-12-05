@@ -274,6 +274,70 @@ public sealed class DeviceTokenTests : IDisposable
     }
 
     [Fact]
+    public async Task RevokeAll_FromLanPhone_IsForbidden()
+    {
+        var phone = await PairAsync("id-phone-a", "Phone A");
+        var pairedBefore = _config.Current.PairedDevices.Count;
+
+        try
+        {
+            _server.TreatAsNonLoopbackForTests = true;
+            using var response = await _anon.SendAsync(
+                Request(HttpMethod.Post, "devices/revoke-all", phone.Token));
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("loopback_only", doc.RootElement.GetProperty("error").GetString());
+        }
+        finally
+        {
+            _server.TreatAsNonLoopbackForTests = false;
+        }
+
+        Assert.Equal(pairedBefore, _config.Current.PairedDevices.Count);
+
+        // The PC itself (loopback/UI) may still do it.
+        using var local = await _anon.SendAsync(Request(HttpMethod.Post, "devices/revoke-all", phone.Token));
+        Assert.Equal(HttpStatusCode.OK, local.StatusCode);
+    }
+
+    [Fact]
+    public async Task Ack_UsesTokenBoundDevice_AndRefusesAnotherPhone()
+    {
+        var phoneA = await PairAsync("id-phone-a", "Phone A");
+        var phoneB = await PairAsync("id-phone-b", "Phone B");
+
+        var path = Path.Combine(_config.Current.InDir, "taskTokenOwner.csv");
+        File.WriteAllText(path, "code,value\r\n1,ok\r\n");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(-2));
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+
+        // No X-Device-Id header: the bound token itself identifies the owner.
+        using (var claim = Request(HttpMethod.Post, $"tasks/{id}/claim", phoneA.Token))
+        {
+            var response = await _anon.SendAsync(claim);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("id-phone-a", doc.RootElement.GetProperty("claimed_by").GetString());
+        }
+
+        using (var foreign = Request(HttpMethod.Post, $"tasks/{id}/ack", phoneB.Token))
+        {
+            var response = await _anon.SendAsync(foreign);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        }
+
+        Assert.True(File.Exists(path));
+
+        using (var owner = Request(HttpMethod.Post, $"tasks/{id}/ack", phoneA.Token))
+        {
+            var response = await _anon.SendAsync(owner);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public async Task PairingAnotherPhone_DoesNotChangeExistingToken()
     {
         var phoneA = await PairAsync("id-phone-a", "Phone A");

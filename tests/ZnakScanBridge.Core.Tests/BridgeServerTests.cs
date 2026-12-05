@@ -490,14 +490,18 @@ public sealed class BridgeServerTests : IDisposable
         Assert.NotEqual(JsonValueKind.Null, statusDoc.RootElement.GetProperty("result_received_at").ValueKind);
         Assert.Equal("claimed", statusDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
 
-        // Ack moves to Processed
-        var ackResponse = await _client.PostAsync($"tasks/{id}/ack", null);
-        Assert.Equal(HttpStatusCode.OK, ackResponse.StatusCode);
-        using var ackDoc = await JsonAsync(ackResponse);
-        Assert.Equal("done", ackDoc.RootElement.GetProperty("status").GetString());
-        var processedPath = ackDoc.RootElement.GetProperty("processed_path").GetString()!;
-        Assert.True(File.Exists(processedPath));
-        Assert.False(File.Exists(taskPath));
+        // Ack moves to Processed (same phone that claimed it)
+        using (var ackRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack"))
+        {
+            ackRequest.Headers.Add("X-Device-Id", "phone-A");
+            var ackResponse = await _client.SendAsync(ackRequest);
+            Assert.Equal(HttpStatusCode.OK, ackResponse.StatusCode);
+            using var ackDoc = await JsonAsync(ackResponse);
+            Assert.Equal("done", ackDoc.RootElement.GetProperty("status").GetString());
+            var processedPath = ackDoc.RootElement.GetProperty("processed_path").GetString()!;
+            Assert.True(File.Exists(processedPath));
+            Assert.False(File.Exists(taskPath));
+        }
 
         // Not offered again
         var listAfter = await _client.GetAsync("tasks");
@@ -509,10 +513,14 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal("done", statusAfterDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
 
         // Idempotent ack
-        var ackAgain = await _client.PostAsync($"tasks/{id}/ack", null);
-        Assert.Equal(HttpStatusCode.OK, ackAgain.StatusCode);
-        using var ackAgainDoc = await JsonAsync(ackAgain);
-        Assert.True(ackAgainDoc.RootElement.GetProperty("already_done").GetBoolean());
+        using (var ackAgainRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack"))
+        {
+            ackAgainRequest.Headers.Add("X-Device-Id", "phone-A");
+            var ackAgain = await _client.SendAsync(ackAgainRequest);
+            Assert.Equal(HttpStatusCode.OK, ackAgain.StatusCode);
+            using var ackAgainDoc = await JsonAsync(ackAgain);
+            Assert.True(ackAgainDoc.RootElement.GetProperty("already_done").GetBoolean());
+        }
 
         // No token leaked in status
         var fullStatus = await _client.GetStringAsync("status");
@@ -545,20 +553,28 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal("Приёмка Иван", listed.GetProperty("claimed_by_name").GetString());
         Assert.Equal("phone-A", listed.GetProperty("claimed_by").GetString());
 
-        var releaseResponse = await _client.PostAsync($"tasks/{id}/release", null);
-        Assert.Equal(HttpStatusCode.OK, releaseResponse.StatusCode);
-        using var releaseDoc = await JsonAsync(releaseResponse);
-        Assert.False(releaseDoc.RootElement.GetProperty("already").GetBoolean());
-        Assert.Equal("pending", releaseDoc.RootElement.GetProperty("status").GetString());
-        Assert.Equal("Приёмка Иван / phone-A", releaseDoc.RootElement.GetProperty("released_from").GetString());
-        Assert.Equal("pending", releaseDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
-        Assert.False(releaseDoc.RootElement.GetProperty("task").TryGetProperty("claimed_by", out var releasedBy) &&
-                     releasedBy.ValueKind != JsonValueKind.Null);
+        using (var releaseRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release"))
+        {
+            releaseRequest.Headers.Add("X-Device-Id", "phone-A");
+            var releaseResponse = await _client.SendAsync(releaseRequest);
+            Assert.Equal(HttpStatusCode.OK, releaseResponse.StatusCode);
+            using var releaseDoc = await JsonAsync(releaseResponse);
+            Assert.False(releaseDoc.RootElement.GetProperty("already").GetBoolean());
+            Assert.Equal("pending", releaseDoc.RootElement.GetProperty("status").GetString());
+            Assert.Equal("Приёмка Иван / phone-A", releaseDoc.RootElement.GetProperty("released_from").GetString());
+            Assert.Equal("pending", releaseDoc.RootElement.GetProperty("task").GetProperty("status").GetString());
+            Assert.False(releaseDoc.RootElement.GetProperty("task").TryGetProperty("claimed_by", out var releasedBy) &&
+                         releasedBy.ValueKind != JsonValueKind.Null);
+        }
 
-        var releaseAgain = await _client.PostAsync($"tasks/{id}/release", null);
-        Assert.Equal(HttpStatusCode.OK, releaseAgain.StatusCode);
-        using var releaseAgainDoc = await JsonAsync(releaseAgain);
-        Assert.True(releaseAgainDoc.RootElement.GetProperty("already").GetBoolean());
+        using (var releaseAgainRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release"))
+        {
+            releaseAgainRequest.Headers.Add("X-Device-Id", "phone-A");
+            var releaseAgain = await _client.SendAsync(releaseAgainRequest);
+            Assert.Equal(HttpStatusCode.OK, releaseAgain.StatusCode);
+            using var releaseAgainDoc = await JsonAsync(releaseAgain);
+            Assert.True(releaseAgainDoc.RootElement.GetProperty("already").GetBoolean());
+        }
 
         using var claimBRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
         claimBRequest.Headers.Add("X-Device-Id", "phone-B");
@@ -574,11 +590,80 @@ public sealed class BridgeServerTests : IDisposable
         _tasks.Claim(id, "phone-A", "Приёмка Иван");
         _tasks.SaveResult(id, null, Encoding.UTF8.GetBytes("a,b\r\n"), "r.csv", "text/csv", "phone-A");
 
-        var response = await _client.PostAsync($"tasks/{id}/release", null);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release");
+        request.Headers.Add("X-Device-Id", "phone-A");
+        var response = await _client.SendAsync(request);
 
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         using var doc = await JsonAsync(response);
         Assert.Equal("result_received", doc.RootElement.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task Ack_ByAnotherPhone_IsForbiddenAndDoesNotMoveFile()
+    {
+        var taskPath = WriteTask("taskAckOwner.csv");
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+        _tasks.Claim(id, "phone-A", "Приёмка Иван");
+
+        using (var foreign = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack"))
+        {
+            foreign.Headers.Add("X-Device-Id", "phone-B");
+            foreign.Content = new StringContent("{\"delete\":true}", Encoding.UTF8, "application/json");
+            var response = await _client.SendAsync(foreign);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("not_owner", doc.RootElement.GetProperty("error").GetString());
+        }
+
+        Assert.True(File.Exists(taskPath), "a foreign ack must not move or delete the task file");
+        var view = _tasks.GetTaskView(id)!;
+        Assert.Equal("claimed", view.Status);
+        Assert.Equal("phone-A", view.ClaimedBy);
+        if (Directory.Exists(_config.Current.ProcessedDir))
+            Assert.Empty(Directory.GetFiles(_config.Current.ProcessedDir));
+
+        using var owner = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack");
+        owner.Headers.Add("X-Device-Id", "phone-A");
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(owner)).StatusCode);
+        Assert.False(File.Exists(taskPath));
+    }
+
+    [Fact]
+    public async Task Release_ByAnotherPhone_IsForbiddenAndKeepsClaim()
+    {
+        WriteTask("taskReleaseOwner.csv");
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+        _tasks.Claim(id, "phone-A", "Приёмка Иван");
+
+        using var foreign = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release");
+        foreign.Headers.Add("X-Device-Id", "phone-B");
+        var response = await _client.SendAsync(foreign);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("not_owner", doc.RootElement.GetProperty("error").GetString());
+        var view = _tasks.GetTaskView(id)!;
+        Assert.Equal("claimed", view.Status);
+        Assert.Equal("phone-A", view.ClaimedBy);
+    }
+
+    [Fact]
+    public async Task Ack_UnclaimedTask_IsRejectedWithoutMovingFile()
+    {
+        var taskPath = WriteTask("taskAckUnclaimed.csv");
+        var id = Assert.Single(_tasks.GetTasks()).Id;
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack");
+        request.Headers.Add("X-Device-Id", "phone-A");
+        request.Content = new StringContent("{\"delete\":true}", Encoding.UTF8, "application/json");
+        var response = await _client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal("not_claimed", doc.RootElement.GetProperty("error").GetString());
+        Assert.True(File.Exists(taskPath));
+        Assert.Equal("pending", _tasks.GetTaskView(id)!.Status);
     }
 
     [Fact]

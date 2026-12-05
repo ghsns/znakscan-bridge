@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Xunit;
 
 namespace ZnakScanBridge.Core.Tests;
@@ -62,30 +63,58 @@ public sealed class BridgeVersionTests
 public sealed class UpdateManifestTests
 {
     [Fact]
-    public void ParsesEndpointBody()
+    public void ParsesSignedEndpointBody()
     {
-        var manifest = UpdateManifest.TryParse(
-            """{"ok":true,"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"ABC"}""");
+        var sha = new string('a', 64);
+        var url = "https://example.test/ZnakScanBridge.exe";
+        var json = TestUpdateSigning.Manifest("1.2.2", url, sha);
 
-        // "ABC" is not a 64-char hex digest → the manifest is not trustworthy.
-        Assert.Null(manifest);
+        var manifest = UpdateManifest.TryParse(json);
 
-        manifest = UpdateManifest.TryParse(
-            """{"ok":true,"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":""}""");
         Assert.NotNull(manifest);
         Assert.Equal(new BridgeVersion(1, 2, 2), manifest!.Version);
-        Assert.Equal("https://example.test/ZnakScanBridge.exe", manifest.Url);
-        Assert.Equal("", manifest.Sha256);
+        Assert.Equal(url, manifest.Url);
+        Assert.Equal(sha, manifest.Sha256);
+        Assert.Equal(TestUpdateSigning.Sign("1.2.2", url, sha), manifest.Signature);
+        Assert.Equal($"1.2.2|{url}|{sha}", manifest.SignedPayload);
+        Assert.True(UpdateVerifier.VerifyManifest(manifest, TestUpdateSigning.PublicKeyHex));
     }
 
     [Fact]
-    public void LowercasesSha256()
+    public void MissingOrEmptySha256IsRejected()
     {
-        var sha = new string('a', 64).ToUpperInvariant();
+        Assert.Null(UpdateManifest.TryParse(
+            """{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","signature":"aa"}"""));
+        Assert.Null(UpdateManifest.TryParse(
+            """{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":""}"""));
+        Assert.Null(UpdateManifest.TryParse(
+            """{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"ABC"}"""));
+    }
+
+    [Fact]
+    public void MissingSignatureParsesButIsNotTrusted()
+    {
+        var sha = new string('b', 64);
         var manifest = UpdateManifest.TryParse(
-            $$"""{"version":"1.3.0","url":"https://example.test/b.exe","sha256":"{{sha}}"}""");
+            $$"""{"version":"1.2.3","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""");
+
         Assert.NotNull(manifest);
-        Assert.Equal(sha.ToLowerInvariant(), manifest!.Sha256);
+        Assert.Equal("", manifest!.Signature);
+        Assert.False(UpdateVerifier.VerifyManifest(manifest, TestUpdateSigning.PublicKeyHex));
+    }
+
+    [Fact]
+    public void LowercasesSha256AndSignature()
+    {
+        var sha = new string('a', 64);
+        var url = "https://example.test/b.exe";
+        var signature = TestUpdateSigning.Sign("1.3.0", url, sha).ToUpperInvariant();
+        var manifest = UpdateManifest.TryParse(
+            $$"""{"version":"1.3.0","url":"{{url}}","sha256":"{{sha.ToUpperInvariant()}}","signature":"{{signature}}"}""");
+
+        Assert.NotNull(manifest);
+        Assert.Equal(sha, manifest!.Sha256);
+        Assert.Equal(signature.ToLowerInvariant(), manifest.Signature);
     }
 
     [Theory]
@@ -98,6 +127,7 @@ public sealed class UpdateManifestTests
     [InlineData("""{"version":"1.2.2","url":"http://example.test/b.exe"}""")]
     [InlineData("""{"version":"nope","url":"https://example.test/b.exe"}""")]
     [InlineData("""{"version":"1.2.2","url":"https://example.test/b.exe","sha256":"zz"}""")]
+    [InlineData("""{"version":"1.2.2","url":"https://example.test/b.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","signature":"not-hex"}""")]
     [InlineData("not json")]
     public void RejectsBadManifest(string json)
     {
@@ -107,9 +137,37 @@ public sealed class UpdateManifestTests
     [Fact]
     public void AcceptsLoopbackHttpForLocalMirror()
     {
-        var manifest = UpdateManifest.TryParse(
-            """{"version":"9.9.9","url":"http://127.0.0.1:8080/ZnakScanBridge.exe"}""");
+        var sha = new string('c', 64);
+        var url = "http://127.0.0.1:8080/ZnakScanBridge.exe";
+        var manifest = UpdateManifest.TryParse(TestUpdateSigning.Manifest("9.9.9", url, sha));
         Assert.NotNull(manifest);
+        Assert.Equal(url, manifest!.Url);
+    }
+
+    [Fact]
+    public void RejectsManifestWhenSignedFieldIsChanged()
+    {
+        var sha = new string('a', 64);
+        var url = "https://example.test/ZnakScanBridge.exe";
+        var version = "1.2.2";
+        var signature = TestUpdateSigning.Sign(version, url, sha);
+
+        string Body(string v, string u, string s) =>
+            $$"""{"version":"{{v}}","url":"{{u}}","sha256":"{{s}}","signature":"{{signature}}"}""";
+
+        // Baseline is trusted.
+        Assert.True(UpdateVerifier.VerifyManifest(
+            UpdateManifest.TryParse(Body(version, url, sha)), TestUpdateSigning.PublicKeyHex));
+
+        // Any changed byte of version/url/sha256 breaks the signature.
+        Assert.False(UpdateVerifier.VerifyManifest(
+            UpdateManifest.TryParse(Body("2.0.0", url, sha)), TestUpdateSigning.PublicKeyHex));
+        Assert.False(UpdateVerifier.VerifyManifest(
+            UpdateManifest.TryParse(Body(version, "https://evil.test/ZnakScanBridge.exe", sha)),
+            TestUpdateSigning.PublicKeyHex));
+        Assert.False(UpdateVerifier.VerifyManifest(
+            UpdateManifest.TryParse(Body(version, url, new string('b', 64))),
+            TestUpdateSigning.PublicKeyHex));
     }
 }
 
@@ -139,14 +197,46 @@ public sealed class UpdateVerifierTests
     }
 
     [Fact]
-    public void SkipsEmptyHash()
+    public void RejectsEmptyHash()
     {
         using var dir = new TempDir("update-verify-empty");
         var path = dir.Combine("payload.exe");
         File.WriteAllText(path, "bridge-binary");
 
-        Assert.True(UpdateVerifier.Matches(path, ""));
-        Assert.True(UpdateVerifier.Matches(path, null));
+        // No hash = no trust: an update without a checksum must never be installed.
+        Assert.False(UpdateVerifier.Matches(path, ""));
+        Assert.False(UpdateVerifier.Matches(path, null));
+        Assert.False(UpdateVerifier.Matches(path, "   "));
+    }
+
+    [Fact]
+    public void VerifiesEd25519Signature()
+    {
+        const string payload = "1.2.2|https://example.test/ZnakScanBridge.exe|abc";
+        var signature = TestUpdateSigning.Sign(
+            "1.2.2", "https://example.test/ZnakScanBridge.exe", "abc");
+
+        Assert.True(UpdateVerifier.VerifySignature(payload, signature, TestUpdateSigning.PublicKeyHex));
+        Assert.False(UpdateVerifier.VerifySignature(payload + "x", signature, TestUpdateSigning.PublicKeyHex));
+        Assert.False(UpdateVerifier.VerifySignature(payload, new string('0', 128), TestUpdateSigning.PublicKeyHex));
+        Assert.False(UpdateVerifier.VerifySignature(payload, "zz", TestUpdateSigning.PublicKeyHex));
+    }
+
+    [Fact]
+    public void RejectsManifestWithEmptyShaOrForeignKey()
+    {
+        var sha = new string('a', 64);
+        var url = "https://example.test/ZnakScanBridge.exe";
+        var manifest = UpdateManifest.TryParse(TestUpdateSigning.Manifest("1.2.2", url, sha));
+
+        Assert.NotNull(manifest);
+        Assert.True(UpdateVerifier.VerifyManifest(manifest, TestUpdateSigning.PublicKeyHex));
+
+        // The production key does not know the test signature.
+        Assert.False(UpdateVerifier.VerifyManifest(manifest));
+
+        var noHash = new UpdateManifest(new BridgeVersion(1, 2, 2), url, "", manifest!.Signature);
+        Assert.False(UpdateVerifier.VerifyManifest(noHash, TestUpdateSigning.PublicKeyHex));
     }
 }
 
@@ -260,6 +350,8 @@ public sealed class TransferActivityTests
 
 public sealed class UpdateServiceTests
 {
+    private const string UpdateUrl = "https://example.test/ZnakScanBridge.exe";
+
     private sealed class FakeFeed : IUpdateFeed
     {
         public string Manifest { get; set; } = "";
@@ -293,6 +385,22 @@ public sealed class UpdateServiceTests
             Feed = feed,
             Activity = activity,
             Enabled = true,
+            UpdatePublicKeyHex = TestUpdateSigning.PublicKeyHex,
+        };
+
+    private static UpdateServiceOptions SecondOptions(
+        TempDir dir,
+        FakeFeed feed,
+        TransferActivity activity,
+        string current = "1.2.1") => new()
+        {
+            CurrentVersion = current,
+            TargetExePath = dir.Combine("ZnakScanBridge.exe"),
+            DownloadDirectory = dir.Combine("update"),
+            Feed = feed,
+            Activity = activity,
+            Enabled = false,
+            UpdatePublicKeyHex = TestUpdateSigning.PublicKeyHex,
         };
 
     private static (byte[] Payload, string Sha) BuildPayload()
@@ -301,14 +409,17 @@ public sealed class UpdateServiceTests
         return (payload, TestFiles.Sha256Hex(payload));
     }
 
+    private static string SignedManifest(string version, byte[] payload) =>
+        TestUpdateSigning.Manifest(version, UpdateUrl, TestFiles.Sha256Hex(payload));
+
     [Fact]
     public async Task DownloadsNewerVersionAndBecomesReady()
     {
         using var dir = new TempDir("update-service");
-        var (payload, sha) = BuildPayload();
+        var (payload, _) = BuildPayload();
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""",
+            Manifest = SignedManifest("1.2.2", payload),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -325,6 +436,10 @@ public sealed class UpdateServiceTests
         Assert.Contains("установится при закрытии", state.Detail!, StringComparison.OrdinalIgnoreCase);
         Assert.True(File.Exists(Path.Combine(dir.Combine("update"), "pending.json")));
         Assert.False(File.Exists(state.FilePath + ".part"));
+
+        var pending = File.ReadAllText(Path.Combine(dir.Combine("update"), "pending.json"));
+        Assert.Contains("\"signature\"", pending);
+        Assert.Contains("\"url\"", pending);
     }
 
     [Fact]
@@ -334,7 +449,7 @@ public sealed class UpdateServiceTests
         var (payload, _) = BuildPayload();
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{new string('0', 64)}}"}""",
+            Manifest = TestUpdateSigning.Manifest("1.2.2", UpdateUrl, new string('0', 64)),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -356,13 +471,32 @@ public sealed class UpdateServiceTests
     }
 
     [Fact]
-    public async Task AcceptsMissingSha()
+    public async Task RejectsMissingShaWithoutDownloading()
     {
         using var dir = new TempDir("update-service-nosha");
-        var (payload, _) = BuildPayload();
         var feed = new FakeFeed
         {
             Manifest = """{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":""}""",
+            Payload = new byte[] { 1, 2, 3 },
+        };
+        var activity = new TransferActivity();
+        using var service = new UpdateService(Options(dir, feed, activity));
+
+        var state = await service.CheckNowAsync();
+
+        Assert.Equal(UpdateStatus.Failed, state.Status);
+        Assert.Equal(0, feed.DownloadCalls);
+        Assert.False(service.HasPendingUpdate);
+    }
+
+    [Fact]
+    public async Task RejectsUnsignedManifestWithoutDownloading()
+    {
+        using var dir = new TempDir("update-service-unsigned");
+        var (payload, sha) = BuildPayload();
+        var feed = new FakeFeed
+        {
+            Manifest = $$"""{"version":"1.2.2","url":"{{UpdateUrl}}","sha256":"{{sha}}"}""",
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -370,8 +504,51 @@ public sealed class UpdateServiceTests
 
         var state = await service.CheckNowAsync();
 
-        Assert.Equal(UpdateStatus.Ready, state.Status);
-        Assert.True(File.Exists(state.FilePath));
+        Assert.Equal(UpdateStatus.Failed, state.Status);
+        Assert.Contains("подпис", state.Detail!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, feed.DownloadCalls);
+        Assert.False(service.HasPendingUpdate);
+    }
+
+    [Fact]
+    public async Task RejectsBadSignatureWithoutDownloading()
+    {
+        using var dir = new TempDir("update-service-badsig");
+        var (payload, sha) = BuildPayload();
+        var feed = new FakeFeed
+        {
+            Manifest = $$"""{"version":"1.2.2","url":"{{UpdateUrl}}","sha256":"{{sha}}","signature":"{{new string('0', 128)}}"}""",
+            Payload = payload,
+        };
+        var activity = new TransferActivity();
+        using var service = new UpdateService(Options(dir, feed, activity));
+
+        var state = await service.CheckNowAsync();
+
+        Assert.Equal(UpdateStatus.Failed, state.Status);
+        Assert.Contains("подпис", state.Detail!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, feed.DownloadCalls);
+    }
+
+    [Fact]
+    public async Task RejectsManifestSignedForAnotherUrl()
+    {
+        using var dir = new TempDir("update-service-url");
+        var (payload, sha) = BuildPayload();
+        var signature = TestUpdateSigning.Sign("1.2.2", "https://example.test/original.exe", sha);
+        var feed = new FakeFeed
+        {
+            Manifest = $$"""{"version":"1.2.2","url":"{{UpdateUrl}}","sha256":"{{sha}}","signature":"{{signature}}"}""",
+            Payload = payload,
+        };
+        var activity = new TransferActivity();
+        using var service = new UpdateService(Options(dir, feed, activity));
+
+        var state = await service.CheckNowAsync();
+
+        Assert.Equal(UpdateStatus.Failed, state.Status);
+        Assert.Contains("подпис", state.Detail!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, feed.DownloadCalls);
     }
 
     [Theory]
@@ -381,10 +558,11 @@ public sealed class UpdateServiceTests
     public async Task DoesNotDownloadWhenCurrentVersionIsNewerOrEqual(string published)
     {
         using var dir = new TempDir("update-service-same");
+        var (payload, _) = BuildPayload();
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"{{published}}","url":"https://example.test/ZnakScanBridge.exe","sha256":""}""",
-            Payload = new byte[] { 1, 2, 3 },
+            Manifest = SignedManifest(published, payload),
+            Payload = payload,
         };
         var activity = new TransferActivity();
         using var service = new UpdateService(Options(dir, feed, activity));
@@ -414,9 +592,10 @@ public sealed class UpdateServiceTests
     public async Task ReportsFailureWhenDownloadFails()
     {
         using var dir = new TempDir("update-service-dl");
+        var (payload, _) = BuildPayload();
         var feed = new FakeFeed
         {
-            Manifest = """{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":""}""",
+            Manifest = SignedManifest("1.2.2", payload),
             DownloadError = new IOException("сеть недоступна"),
         };
         var activity = new TransferActivity();
@@ -432,12 +611,12 @@ public sealed class UpdateServiceTests
     public async Task AppliesDownloadedUpdateOnExit()
     {
         using var dir = new TempDir("update-service-apply");
-        var (payload, sha) = BuildPayload();
+        var (payload, _) = BuildPayload();
         var exe = dir.Combine("ZnakScanBridge.exe");
         File.WriteAllText(exe, "old-binary");
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""",
+            Manifest = SignedManifest("1.2.2", payload),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -458,12 +637,12 @@ public sealed class UpdateServiceTests
     public async Task DefersApplyWhileTransferIsActive()
     {
         using var dir = new TempDir("update-service-busy");
-        var (payload, sha) = BuildPayload();
+        var (payload, _) = BuildPayload();
         var exe = dir.Combine("ZnakScanBridge.exe");
         File.WriteAllText(exe, "old-binary");
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""",
+            Manifest = SignedManifest("1.2.2", payload),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -502,14 +681,14 @@ public sealed class UpdateServiceTests
     public async Task RestoresPendingUpdateAndCleansBackupOnNextStart()
     {
         using var dir = new TempDir("update-service-restore");
-        var (payload, sha) = BuildPayload();
+        var (payload, _) = BuildPayload();
         var exe = dir.Combine("ZnakScanBridge.exe");
         File.WriteAllText(exe, "current-binary");
         File.WriteAllText(exe + ".old", "previous-binary");
 
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""",
+            Manifest = SignedManifest("1.2.2", payload),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -521,15 +700,7 @@ public sealed class UpdateServiceTests
         }
 
         // A second run must find the pending file without re-downloading.
-        using var second = new UpdateService(new UpdateServiceOptions
-        {
-            CurrentVersion = "1.2.1",
-            TargetExePath = exe,
-            DownloadDirectory = dir.Combine("update"),
-            Feed = feed,
-            Activity = activity,
-            Enabled = false,
-        });
+        using var second = new UpdateService(SecondOptions(dir, feed, activity));
         second.Start();
 
         var state = second.State;
@@ -547,13 +718,13 @@ public sealed class UpdateServiceTests
     public async Task DoesNotRestorePendingForOlderVersion()
     {
         using var dir = new TempDir("update-service-old-pending");
-        var (payload, sha) = BuildPayload();
+        var (payload, _) = BuildPayload();
         var exe = dir.Combine("ZnakScanBridge.exe");
         File.WriteAllText(exe, "current-binary");
 
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""",
+            Manifest = SignedManifest("1.2.2", payload),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -561,15 +732,7 @@ public sealed class UpdateServiceTests
             await first.CheckNowAsync();
 
         // The app was already upgraded manually: the pending 1.2.2 is not newer.
-        using var second = new UpdateService(new UpdateServiceOptions
-        {
-            CurrentVersion = "1.2.3",
-            TargetExePath = exe,
-            DownloadDirectory = dir.Combine("update"),
-            Feed = feed,
-            Activity = activity,
-            Enabled = false,
-        });
+        using var second = new UpdateService(SecondOptions(dir, feed, activity, current: "1.2.3"));
         second.Start();
 
         Assert.NotEqual(UpdateStatus.Ready, second.State.Status);
@@ -579,12 +742,12 @@ public sealed class UpdateServiceTests
     public async Task FailedApplyKeepsPendingUpdateForNextTime()
     {
         using var dir = new TempDir("update-service-fail-apply");
-        var (payload, sha) = BuildPayload();
+        var (payload, _) = BuildPayload();
         var exe = dir.Combine("ZnakScanBridge.exe");
         File.WriteAllText(exe, "current-binary");
         var feed = new FakeFeed
         {
-            Manifest = $$"""{"version":"1.2.2","url":"https://example.test/ZnakScanBridge.exe","sha256":"{{sha}}"}""",
+            Manifest = SignedManifest("1.2.2", payload),
             Payload = payload,
         };
         var activity = new TransferActivity();
@@ -601,5 +764,100 @@ public sealed class UpdateServiceTests
         var state = service.State;
         Assert.Equal(UpdateStatus.Ready, state.Status);
         Assert.True(File.Exists(state.FilePath));
+    }
+
+    [Fact]
+    public async Task RestoreRejectsTamperedDownloadedFile()
+    {
+        using var dir = new TempDir("update-service-restore-tamper");
+        var (payload, _) = BuildPayload();
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        File.WriteAllText(exe, "current-binary");
+        var feed = new FakeFeed
+        {
+            Manifest = SignedManifest("1.2.2", payload),
+            Payload = payload,
+        };
+        var activity = new TransferActivity();
+
+        string downloaded;
+        using (var first = new UpdateService(Options(dir, feed, activity)))
+        {
+            var state = await first.CheckNowAsync();
+            downloaded = state.FilePath!;
+        }
+
+        File.WriteAllText(downloaded, "tampered-after-download");
+
+        using var second = new UpdateService(SecondOptions(dir, feed, activity));
+        second.Start();
+
+        Assert.NotEqual(UpdateStatus.Ready, second.State.Status);
+        Assert.False(second.HasPendingUpdate);
+        Assert.False(File.Exists(Path.Combine(dir.Combine("update"), "pending.json")));
+        Assert.Equal("current-binary", File.ReadAllText(exe));
+
+        // A further restore attempt must not resurrect the rejected update either.
+        using var third = new UpdateService(SecondOptions(dir, feed, activity));
+        third.Start();
+        Assert.NotEqual(UpdateStatus.Ready, third.State.Status);
+        Assert.False(third.HasPendingUpdate);
+    }
+
+    [Fact]
+    public void RestoreRejectsLegacyPendingWithoutSignature()
+    {
+        using var dir = new TempDir("update-service-restore-legacy");
+        var (payload, sha) = BuildPayload();
+        var updateDir = dir.Combine("update");
+        Directory.CreateDirectory(updateDir);
+        var file = Path.Combine(updateDir, "ZnakScanBridge-1.2.2.exe");
+        File.WriteAllBytes(file, payload);
+
+        var pending = JsonSerializer.Serialize(new
+        {
+            Version = "1.2.2",
+            File = file,
+            Sha256 = sha,
+        });
+        File.WriteAllText(Path.Combine(updateDir, "pending.json"), pending);
+
+        var activity = new TransferActivity();
+        using var service = new UpdateService(SecondOptions(dir, new FakeFeed(), activity));
+        service.Start();
+
+        Assert.NotEqual(UpdateStatus.Ready, service.State.Status);
+        Assert.False(service.HasPendingUpdate);
+        Assert.False(File.Exists(Path.Combine(updateDir, "pending.json")));
+        Assert.True(File.Exists(file), "a legacy pending record is dropped, but the file is not deleted blindly");
+    }
+
+    [Fact]
+    public async Task ApplyRejectsFileTamperedAfterDownload()
+    {
+        using var dir = new TempDir("update-service-apply-tamper");
+        var (payload, _) = BuildPayload();
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        File.WriteAllText(exe, "old-binary");
+        var feed = new FakeFeed
+        {
+            Manifest = SignedManifest("1.2.2", payload),
+            Payload = payload,
+        };
+        var activity = new TransferActivity();
+        using var service = new UpdateService(Options(dir, feed, activity));
+
+        var state = await service.CheckNowAsync();
+        Assert.Equal(UpdateStatus.Ready, state.Status);
+        File.WriteAllText(state.FilePath!, "tampered-right-before-exit");
+
+        var result = service.TryApplyOnExit(TimeSpan.Zero);
+
+        Assert.Equal(UpdateApplyStatus.Failed, result.Status);
+        Assert.Contains("сумма", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("old-binary", File.ReadAllText(exe));
+        Assert.False(File.Exists(exe + ".old"));
+        Assert.False(File.Exists(Path.Combine(dir.Combine("update"), "pending.json")));
+        Assert.False(File.Exists(state.FilePath));
     }
 }

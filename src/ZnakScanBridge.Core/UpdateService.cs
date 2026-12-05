@@ -45,6 +45,8 @@ public sealed class UpdateServiceOptions
     public IUpdateFeed? Feed { get; init; }
     public TransferActivity? Activity { get; init; }
     public BridgeLog? Log { get; init; }
+    /// <summary>Ed25519 public key (raw 32 bytes hex). Defaults to the embedded release key.</summary>
+    public string UpdatePublicKeyHex { get; init; } = UpdateDefaults.SigningPublicKeyHex;
 }
 
 /// <summary>
@@ -65,6 +67,7 @@ public sealed class UpdateService : IDisposable
     private readonly object _gate = new();
 
     private UpdateState _state = UpdateState.Idle;
+    private UpdateManifest? _pendingManifest;
     private CancellationTokenSource? _cts;
     private Task? _loop;
     private bool _started;
@@ -190,6 +193,14 @@ public sealed class UpdateService : IDisposable
         if (manifest is null)
             return Fail("некорректный ответ сервера обновлений");
 
+        // Unsigned/legacy manifests and manifests signed with a foreign key are not
+        // trusted, even before the version is compared and nothing is downloaded.
+        if (!UpdateVerifier.VerifyManifest(manifest, _options.UpdatePublicKeyHex))
+        {
+            _log?.Warn($"Обновления: манифест версии {manifest.Version} без действительной подписи отклонён.");
+            return Fail("манифест обновления не подписан или подпись недействительна");
+        }
+
         if (!manifest.Version.IsNewerThan(_current))
         {
             _log?.Info($"Обновления: {manifest.Version} — новее нет, обновление не нужно.");
@@ -261,10 +272,13 @@ public sealed class UpdateService : IDisposable
             return Fail("скачанный файл пуст");
         }
 
-        WritePending(new PendingUpdate(manifest.Version.ToString(), target, manifest.Sha256));
-        _log?.Info(manifest.Sha256.Length == 0
-            ? $"Обновления: {manifest.Version} скачано ({Mb(size)}), SHA-256 в ответе не указан — проверка пропущена."
-            : $"Обновления: {manifest.Version} скачано ({Mb(size)}), SHA-256 совпал.");
+        WritePending(new PendingUpdate(manifest.Version.ToString(), target, manifest.Sha256,
+            manifest.Url, manifest.Signature));
+        lock (_gate)
+            _pendingManifest = manifest;
+
+        _log?.Info($"Обновления: {manifest.Version} скачано ({Mb(size)}), SHA-256 совпал, " +
+                   "подпись манифеста проверена.");
 
         return SetState(new UpdateState(UpdateStatus.Ready, manifest.Version.ToString(),
             $"Доступно обновление {manifest.Version} — установится при закрытии", target));
@@ -300,6 +314,20 @@ public sealed class UpdateService : IDisposable
 
         if (_activity.IsActive)
             return new UpdateApplyResult(UpdateApplyStatus.Deferred, state.Version, "Идёт передача файла, обновление отложено.");
+
+        // Re-check the signed manifest and the downloaded bytes immediately before
+        // touching the running exe: the pending marker/file may have been altered
+        // after the download (another local process, interrupted write, malware).
+        if (!TryVerifyPendingForApply(state, out var problem))
+        {
+            _log?.Warn($"Обновления: {state.Version} не установлено — {problem}.");
+            DeletePending();
+            DeleteDownloaded(state.FilePath);
+            SetState(new UpdateState(UpdateStatus.Failed, state.Version,
+                "Обновление отклонено: " + problem, null));
+            return new UpdateApplyResult(UpdateApplyStatus.Failed, state.Version,
+                "Обновление отклонено: " + problem);
+        }
 
         lock (_gate)
         {
@@ -384,30 +412,138 @@ public sealed class UpdateService : IDisposable
             if (!File.Exists(marker))
                 return;
 
-            var pending = JsonSerializer.Deserialize<PendingUpdate>(File.ReadAllText(marker), JsonDefaults.Config);
-            if (pending is null ||
-                !BridgeVersion.TryParse(pending.Version, out var version) ||
-                string.IsNullOrWhiteSpace(pending.File) ||
-                !version.IsNewerThan(_current))
+            if (!TryReadVerifiedPending(out var pending, out var manifest, out var problem))
+            {
+                _log?.Warn($"Обновления: сохранённое обновление отклонено — {problem}.");
+                TryDelete(marker);
+                return;
+            }
+
+            if (!manifest.Version.IsNewerThan(_current))
             {
                 TryDelete(marker);
                 return;
             }
 
-            if (!File.Exists(pending.File))
-            {
-                TryDelete(marker);
-                return;
-            }
+            lock (_gate)
+                _pendingManifest = manifest;
 
-            _log?.Info($"Обновления: найдено скачанное обновление {version}, ждёт закрытия.");
-            SetState(new UpdateState(UpdateStatus.Ready, version.ToString(),
-                $"Доступно обновление {version} — установится при закрытии", pending.File));
+            _log?.Info($"Обновления: найдено подписанное обновление {manifest.Version}, ждёт закрытия.");
+            SetState(new UpdateState(UpdateStatus.Ready, manifest.Version.ToString(),
+                $"Доступно обновление {manifest.Version} — установится при закрытии", pending.File));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             TryDelete(PendingPath);
         }
+    }
+
+    /// <summary>
+    /// Reads pending.json and trusts it only when the record carries a URL, hash and
+    /// signature that verify with the embedded key, and the downloaded file still
+    /// matches that hash. Used on start and again right before the exe swap.
+    /// </summary>
+    private bool TryReadVerifiedPending(
+        out PendingUpdate pending,
+        out UpdateManifest manifest,
+        out string problem)
+    {
+        pending = null!;
+        manifest = null!;
+        problem = "";
+
+        var marker = PendingPath;
+        if (!File.Exists(marker))
+        {
+            problem = "нет отметки об обновлении";
+            return false;
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<PendingUpdate>(
+                File.ReadAllText(marker), JsonDefaults.Config);
+            if (parsed is null ||
+                !BridgeVersion.TryParse(parsed.Version, out var version) ||
+                string.IsNullOrWhiteSpace(parsed.File))
+            {
+                problem = "некорректная отметка об обновлении";
+                return false;
+            }
+
+            var created = UpdateManifest.TryCreate(
+                version, parsed.Url, parsed.Sha256, parsed.Signature);
+            if (created is null)
+            {
+                problem = "в отметке нет URL, SHA-256 или подписи";
+                return false;
+            }
+
+            if (!UpdateVerifier.VerifyManifest(created, _options.UpdatePublicKeyHex))
+            {
+                problem = "подпись манифеста недействительна";
+                return false;
+            }
+
+            if (!File.Exists(parsed.File))
+            {
+                problem = "скачанный файл не найден";
+                return false;
+            }
+
+            if (!UpdateVerifier.Matches(parsed.File, created.Sha256))
+            {
+                problem = "контрольная сумма скачанного файла не совпала";
+                return false;
+            }
+
+            pending = parsed;
+            manifest = created;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            problem = "не удалось прочитать отметку об обновлении";
+            return false;
+        }
+    }
+
+    private bool TryVerifyPendingForApply(UpdateState state, out string problem)
+    {
+        problem = "";
+
+        UpdateManifest? manifest;
+        lock (_gate)
+            manifest = _pendingManifest;
+
+        if (manifest is null)
+        {
+            if (!TryReadVerifiedPending(out _, out var loaded, out problem))
+                return false;
+            manifest = loaded;
+        }
+
+        if (!UpdateVerifier.VerifyManifest(manifest, _options.UpdatePublicKeyHex))
+        {
+            problem = "подпись манифеста недействительна";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(state.Version) ||
+            !string.Equals(manifest.Version.ToString(), state.Version, StringComparison.Ordinal))
+        {
+            problem = "манифест не совпадает с ожидаемой версией";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(state.FilePath) ||
+            !UpdateVerifier.Matches(state.FilePath, manifest.Sha256))
+        {
+            problem = "контрольная сумма скачанного файла не совпала";
+            return false;
+        }
+
+        return true;
     }
 
     private void WritePending(PendingUpdate pending)
@@ -426,6 +562,28 @@ public sealed class UpdateService : IDisposable
     }
 
     private void DeletePending() => TryDelete(PendingPath);
+
+    /// <summary>Deletes a rejected download only if it really lives in the update folder.</summary>
+    private void DeleteDownloaded(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var directory = Path.GetFullPath(_options.DownloadDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            if (!full.StartsWith(directory, StringComparison.OrdinalIgnoreCase))
+                return;
+            TryDelete(full);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // best effort
+        }
+    }
 
     private string PendingPath => Path.Combine(_options.DownloadDirectory, UpdateDefaults.PendingFileName);
 
@@ -447,16 +605,20 @@ public sealed class UpdateService : IDisposable
 
     private sealed class PendingUpdate
     {
-        public PendingUpdate(string? version, string? file, string? sha256)
+        public PendingUpdate(string? version, string? file, string? sha256, string? url, string? signature)
         {
             Version = version;
             File = file;
             Sha256 = sha256;
+            Url = url;
+            Signature = signature;
         }
 
         public string? Version { get; set; }
         public string? File { get; set; }
         public string? Sha256 { get; set; }
+        public string? Url { get; set; }
+        public string? Signature { get; set; }
     }
 
     public void Dispose()

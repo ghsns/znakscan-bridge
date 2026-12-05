@@ -351,6 +351,7 @@ public sealed class BridgeServer : IDisposable
         var method = context.Request.HttpMethod.ToUpperInvariant();
         var remote = NormalizeAddress(context.Request.RemoteEndPoint?.Address);
         var ip = remote?.ToString() ?? "?";
+        AuthResult? auth = null;
 
         try
         {
@@ -499,7 +500,8 @@ public sealed class BridgeServer : IDisposable
                 path == "/devices" || path.StartsWith("/devices/", StringComparison.Ordinal) ||
                 path == "/upload" || path == "/tasks" || path.StartsWith("/tasks/", StringComparison.Ordinal))
             {
-                if (!await AuthorizeAsync(context, ip).ConfigureAwait(false))
+                auth = await AuthorizeAsync(context, ip).ConfigureAwait(false);
+                if (auth is null)
                     return;
             }
 
@@ -551,6 +553,19 @@ public sealed class BridgeServer : IDisposable
             if (path == "/devices/revoke-all")
             {
                 if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                if (!IsLoopbackRequest(context))
+                {
+                    _ops.Add("device.revoke", "revoke-all с нелокального адреса", ip, false);
+                    _log.Warn($"Отклонён /devices/revoke-all с нелокального адреса {ip}: " +
+                              "массовый отзыв доступен только с этого ПК.");
+                    await WriteJsonAsync(context, 403, new
+                    {
+                        ok = false,
+                        error = "loopback_only",
+                        detail = "revoke-all is available only from the PC running the Bridge",
+                    }).ConfigureAwait(false);
+                    return;
+                }
                 await HandleRevokeAllAsync(context, ip).ConfigureAwait(false);
                 return;
             }
@@ -583,19 +598,19 @@ public sealed class BridgeServer : IDisposable
                     if (action == "claim")
                     {
                         if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
-                        await HandleClaimAsync(context, ip, id).ConfigureAwait(false);
+                        await HandleClaimAsync(context, ip, id, auth).ConfigureAwait(false);
                         return;
                     }
                     if (action == "ack")
                     {
                         if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
-                        await HandleAckAsync(context, ip, id).ConfigureAwait(false);
+                        await HandleAckAsync(context, ip, id, auth).ConfigureAwait(false);
                         return;
                     }
                     if (action == "release")
                     {
                         if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
-                        await HandleReleaseAsync(context, ip, id).ConfigureAwait(false);
+                        await HandleReleaseAsync(context, ip, id, auth).ConfigureAwait(false);
                         return;
                     }
                     if (action == "status")
@@ -646,8 +661,11 @@ public sealed class BridgeServer : IDisposable
         return normalized is not null && IPAddress.IsLoopback(normalized);
     }
 
-    private static bool IsLoopbackRequest(HttpListenerContext context) =>
-        IsLoopbackAddress(context.Request.RemoteEndPoint?.Address);
+    /// <summary>Test seam: pretend the request came from the LAN (shared-PC/RDS scenario).</summary>
+    internal bool TreatAsNonLoopbackForTests { get; set; }
+
+    private bool IsLoopbackRequest(HttpListenerContext context) =>
+        !TreatAsNonLoopbackForTests && IsLoopbackAddress(context.Request.RemoteEndPoint?.Address);
 
     private async Task<bool> AuthorizeScanAsync(HttpListenerContext context, string ip)
     {
@@ -2064,7 +2082,7 @@ public sealed class BridgeServer : IDisposable
         }).ConfigureAwait(false);
     }
 
-    private async Task HandleClaimAsync(HttpListenerContext context, string ip, string id)
+    private async Task HandleClaimAsync(HttpListenerContext context, string ip, string id, AuthResult? auth)
     {
         var device = context.Request.Headers["X-Device-Id"];
         var deviceName = DecodeHeaderValue(context.Request.Headers["X-Device-Name"]);
@@ -2106,7 +2124,11 @@ public sealed class BridgeServer : IDisposable
             }
         }
 
-        device = CleanDeviceName(device ?? ip);
+        // A bound token owns the claim, no matter what body/header name the client
+        // sends. The legacy shared token has no binding, so fall back to its input.
+        device = auth?.DeviceId is { Length: > 0 } bound
+            ? bound
+            : CleanDeviceName(device ?? ip);
         deviceName = CleanName(deviceName);
         var outcome = _tasks.Claim(id, device, deviceName);
         var task = outcome.Task;
@@ -2163,9 +2185,10 @@ public sealed class BridgeServer : IDisposable
         }
     }
 
-    private async Task HandleAckAsync(HttpListenerContext context, string ip, string id)
+    private async Task HandleAckAsync(HttpListenerContext context, string ip, string id, AuthResult? auth)
     {
         bool? delete = null;
+        string? bodyDevice = null;
         if (context.Request.ContentLength64 > 0)
         {
             var body = await MultipartFormParser.ReadBodyAsync(
@@ -2177,11 +2200,18 @@ public sealed class BridgeServer : IDisposable
                 try
                 {
                     using var doc = JsonDocument.Parse(TrimBom(body));
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                        doc.RootElement.TryGetProperty("delete", out var d) &&
-                        d.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
-                        delete = d.GetBoolean();
+                        if (doc.RootElement.TryGetProperty("delete", out var d) &&
+                            d.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        {
+                            delete = d.GetBoolean();
+                        }
+                        if (doc.RootElement.TryGetProperty("device", out var dev) &&
+                            dev.ValueKind == JsonValueKind.String)
+                        {
+                            bodyDevice = dev.GetString();
+                        }
                     }
                 }
                 catch (JsonException)
@@ -2192,7 +2222,8 @@ public sealed class BridgeServer : IDisposable
             }
         }
 
-        var outcome = _tasks.Ack(id, delete);
+        var owner = ResolveClaimOwner(context, ip, auth, bodyDevice);
+        var outcome = _tasks.Ack(id, delete, owner);
         switch (outcome.Status)
         {
             case AckStatus.Ok:
@@ -2210,6 +2241,28 @@ public sealed class BridgeServer : IDisposable
                 }).ConfigureAwait(false);
                 return;
 
+            case AckStatus.NotClaimed:
+                _ops.Add("task.ack", outcome.Task?.File ?? id, ip, false, owner);
+                await WriteJsonAsync(context, 409, new
+                {
+                    ok = false,
+                    error = "not_claimed",
+                    detail = outcome.Message,
+                    task_id = id,
+                }).ConfigureAwait(false);
+                return;
+
+            case AckStatus.NotOwner:
+                _ops.Add("task.ack", outcome.Task?.File ?? id, ip, false, owner);
+                await WriteJsonAsync(context, 403, new
+                {
+                    ok = false,
+                    error = "not_owner",
+                    detail = outcome.Message,
+                    task_id = id,
+                }).ConfigureAwait(false);
+                return;
+
             case AckStatus.NotFound:
                 await WriteJsonAsync(context, 404, new { ok = false, error = "not_found", task_id = id }).ConfigureAwait(false);
                 return;
@@ -2224,9 +2277,10 @@ public sealed class BridgeServer : IDisposable
         }
     }
 
-    private async Task HandleReleaseAsync(HttpListenerContext context, string ip, string id)
+    private async Task HandleReleaseAsync(HttpListenerContext context, string ip, string id, AuthResult? auth)
     {
-        var outcome = _tasks.Release(id);
+        var owner = ResolveClaimOwner(context, ip, auth, bodyDevice: null);
+        var outcome = _tasks.Release(id, owner);
         var task = outcome.Task;
 
         switch (outcome.Status)
@@ -2240,6 +2294,18 @@ public sealed class BridgeServer : IDisposable
                     status = PackageStatus.Pending,
                     task_id = id,
                     released_from = outcome.PreviousClaim,
+                    task = task is null ? null : TaskDto(task),
+                }).ConfigureAwait(false);
+                return;
+
+            case ReleaseStatus.NotOwner:
+                _ops.Add("task.release", task?.File ?? id, ip, false, owner);
+                await WriteJsonAsync(context, 403, new
+                {
+                    ok = false,
+                    error = "not_owner",
+                    detail = outcome.Message,
+                    task_id = id,
                     task = task is null ? null : TaskDto(task),
                 }).ConfigureAwait(false);
                 return;
@@ -2630,7 +2696,7 @@ public sealed class BridgeServer : IDisposable
         return accept is not null && accept.Any(a => a.Contains("application/json", StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task<bool> AuthorizeAsync(HttpListenerContext context, string ip)
+    private async Task<AuthResult?> AuthorizeAsync(HttpListenerContext context, string ip)
     {
         if (_auth.IsBlocked(ip))
         {
@@ -2641,7 +2707,7 @@ public sealed class BridgeServer : IDisposable
                 detail = "too many failed attempts",
                 retry_after_seconds = (int)_options.AuthBlockDuration.TotalSeconds,
             }).ConfigureAwait(false);
-            return false;
+            return null;
         }
 
         var header = context.Request.Headers["Authorization"];
@@ -2660,7 +2726,7 @@ public sealed class BridgeServer : IDisposable
         if (TokenGenerator.FixedTimeEquals(cfg.Token, token))
         {
             _auth.Reset(ip);
-            return true;
+            return new AuthResult(null, SharedToken: true);
         }
 
         // Per-device token: constant-time comparison of the SHA-256 hashes. No early
@@ -2691,12 +2757,12 @@ public sealed class BridgeServer : IDisposable
                     error = "device_mismatch",
                     detail = "token is bound to another device",
                 }).ConfigureAwait(false);
-                return false;
+                return null;
             }
 
             _config.TouchDevice(matched.Id);
             _auth.Reset(ip);
-            return true;
+            return new AuthResult(matched.Id.Length > 0 ? matched.Id : presentedId, SharedToken: false);
         }
 
         _auth.RegisterFailure(ip);
@@ -2704,8 +2770,14 @@ public sealed class BridgeServer : IDisposable
         _log.Warn($"Запрос без корректного токена отклонён ({ip}).");
         context.Response.Headers["WWW-Authenticate"] = "Bearer realm=\"ZnakScan Bridge\"";
         await WriteJsonAsync(context, 401, new { ok = false, error = "unauthorized" }).ConfigureAwait(false);
-        return false;
+        return null;
     }
+
+    /// <summary>
+    /// Identity proven by the request token. <see cref="DeviceId"/> is null for the
+    /// legacy shared token (which has no per-device binding).
+    /// </summary>
+    private sealed record AuthResult(string? DeviceId, bool SharedToken);
 
     private static object TaskDto(PackageView v) => new
     {
@@ -2855,6 +2927,28 @@ public sealed class BridgeServer : IDisposable
         if (cleaned.Length == 0)
             return null;
         return cleaned.Length > max ? cleaned[..max] : cleaned;
+    }
+
+    /// <summary>
+    /// Claim owner for ack/release. A token-bound device id wins (the token proved
+    /// it); for the legacy shared token the same header/body/address order as
+    /// <see cref="HandleClaimAsync"/> is used, so only the real claimer matches.
+    /// </summary>
+    private static string ResolveClaimOwner(
+        HttpListenerContext context,
+        string ip,
+        AuthResult? auth,
+        string? bodyDevice)
+    {
+        if (auth?.DeviceId is { Length: > 0 } bound)
+            return bound;
+
+        var header = context.Request.Headers["X-Device-Id"];
+        if (!string.IsNullOrWhiteSpace(bodyDevice))
+            return CleanDeviceName(bodyDevice);
+        if (!string.IsNullOrWhiteSpace(header))
+            return CleanDeviceName(header);
+        return CleanDeviceName(ip);
     }
 
     private static string CleanDeviceName(string? value, int max = 64)

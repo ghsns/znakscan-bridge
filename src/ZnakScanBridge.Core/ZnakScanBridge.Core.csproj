@@ -19,4 +19,9 @@
     <InternalsVisibleTo Include="ZnakScanBridge.Core.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Ed25519 verification for the signed update manifest (pure managed). -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+
 </Project>

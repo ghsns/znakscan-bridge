@@ -280,6 +280,25 @@ internal sealed class AppBootstrap : IDisposable
             }
         }
 
+        // Headless installs have no tray/exit hook: apply a downloaded update
+        // before leaving so the next start uses the new build.
+        try
+        {
+            var applied = Updates.TryApplyOnExit(TimeSpan.Zero);
+            if (applied.Status == UpdateApplyStatus.Ok)
+            {
+                Log.Info($"Обновления: {applied.Version} установлено перед выходом (headless).");
+            }
+            else if (applied.Status != UpdateApplyStatus.NotReady)
+            {
+                Log.Warn($"Обновления: headless-установка не выполнена — {applied.Message}.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Обновления: headless-установка не выполнена — {ex.Message}.");
+        }
+
         var ok = Server.IsRunning && Server.LastError is null;
         Dispose();
         return ok ? 0 : 1;

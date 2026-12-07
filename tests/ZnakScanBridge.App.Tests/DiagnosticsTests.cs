@@ -27,7 +27,7 @@ public sealed class DiagnosticsTests : IDisposable
 
         var config = new AppConfig
         {
-            Token = "SUPER-SECRET-TOKEN",
+            ScanApiKey = "SUPER-SECRET-TOKEN",
             RelayBridgeKey = "RELAY-KEY-SECRET",
             RelayDeviceSecret = "DEVICE-SECRET",
             RelayEnabled = true,

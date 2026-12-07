@@ -432,7 +432,7 @@ internal sealed class MainForm : DpiForm
         _revokeAll = new Button { Text = "Отозвать все", AutoSize = true };
         _revokeAll.Click += (_, _) => RevokeAllDevices();
         _toolTip.SetToolTip(_revokeAll,
-            "Отключает все телефоны и перевыпускает общий токен. Телефоны нужно сопрячь заново.");
+            "Отключает все телефоны. Каждый телефон нужно сопрячь заново по QR.");
         deviceButtons.Controls.Add(_revokeDevice);
         deviceButtons.Controls.Add(_revokeAll);
         pairRight.Controls.Add(deviceButtons);
@@ -560,7 +560,7 @@ internal sealed class MainForm : DpiForm
             Margin = new Padding(0, 0, 0, 6),
         };
         _relayPhones.Columns.Add("Телефон", 110);
-        _relayPhones.Columns.Add("Код", 78);
+        _relayPhones.Columns.Add("Код", 100);
         _relayPhones.Columns.Add("Статус", 120);
         _relayPhones.Columns.Add("Сверка", 54);
         _relayPhones.Columns.Add("Передача", 120);
@@ -2382,9 +2382,14 @@ internal sealed class MainForm : DpiForm
             _ => Color.FromArgb(100, 116, 139),
         };
 
-        var code = (selectedStatus.ShortCode ?? "").Trim();
-        _relayCode.Text = code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "-";
-        _relayCode.ForeColor = code.Length == 8 ? Color.Black : Color.FromArgb(148, 163, 184);
+        var codeUsed = selected?.CodeUsed ?? false;
+        var code = codeUsed ? "" : (selectedStatus.ShortCode ?? "").Trim();
+        _relayCode.Text = codeUsed
+            ? "код использован"
+            : code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "-";
+        _relayCode.ForeColor = codeUsed || code.Length != 8
+            ? Color.FromArgb(148, 163, 184)
+            : Color.Black;
 
         var sas = (selectedStatus.Sas ?? "").Trim();
         var sasText = sas.Length == 3 ? $"Сверка с телефоном: {sas}" : "";
@@ -2404,7 +2409,8 @@ internal sealed class MainForm : DpiForm
         _relayAddPhone.Enabled = !_relayBusy && phones.Count < RelayDefaults.MaxPhones;
         _relayRemovePhone.Enabled = !_relayBusy && selected is not null && cfg.RelayEnabled;
         _relayCheckNow.Enabled = !_relayBusy && cfg.RelayEnabled;
-        _relayCopyCode.Enabled = !_relayBusy && code.Length == 8;
+        _relayCopyCode.Enabled = !_relayBusy && !codeUsed && code.Length == 8;
+        _relayCopyCode.Text = codeUsed ? "Код использован" : "Копировать код";
         _relayCopyQr.Enabled = !_relayBusy && !string.IsNullOrWhiteSpace(_relayQrPayload);
 
         if (selectedStatus.LastTransferAt is { } at)
@@ -2493,13 +2499,15 @@ internal sealed class MainForm : DpiForm
     private string SelectedRelayCode()
     {
         var phone = SelectedRelayPhone(_app.Relay.Phones);
-        return (phone?.Status.ShortCode ?? "").Replace("-", "");
+        if (phone is null || phone.CodeUsed)
+            return "";
+        return (phone.Status.ShortCode ?? "").Replace("-", "");
     }
 
     private void UpdateRelayPhonesList(IReadOnlyList<RelayPhone> phones)
     {
         var signature = string.Join("|", phones.Select(p =>
-            $"{p.Sid}:{p.Name}:{p.Status.State}:{p.Status.Sas}:{p.Status.ShortCode}:" +
+            $"{p.Sid}:{p.Name}:{p.Status.State}:{p.Status.Sas}:{p.Status.ShortCode}:{p.CodeUsed}:" +
             $"{p.Status.LastTransferAt:O}:{p.Status.LastTransferName}"));
         if (!string.Equals(_relayPhones.Tag as string, signature, StringComparison.Ordinal))
         {
@@ -2511,8 +2519,10 @@ internal sealed class MainForm : DpiForm
                 foreach (var phone in phones)
                 {
                     var item = new ListViewItem(phone.Name) { Tag = phone.Sid };
-                    var code = (phone.Status.ShortCode ?? "").Trim();
-                    item.SubItems.Add(code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "—");
+                    var code = phone.CodeUsed ? "" : (phone.Status.ShortCode ?? "").Trim();
+                    item.SubItems.Add(phone.CodeUsed
+                        ? "использован"
+                        : code.Length == 8 ? $"{code[..4]}-{code[4..]}" : "—");
                     item.SubItems.Add(RelayPhoneStateText(phone.Status));
                     item.SubItems.Add(string.IsNullOrWhiteSpace(phone.Status.Sas) ? "—" : phone.Status.Sas!);
                     item.SubItems.Add(phone.Status.LastTransferAt is { } at
@@ -2656,9 +2666,15 @@ internal sealed class MainForm : DpiForm
         }
 
         // Nothing is changed until the user confirms.
+        var connected = phone.Status.State == RelayState.Connected;
+        var warning = connected || phone.CodeUsed
+            ? $"Телефон «{phone.Name}» уже подключён. После перевыпуска он будет отключён: " +
+              "старый код и QR перестанут работать, на телефоне нужно будет отсканировать новый QR. " +
+              "Остальные телефоны и локальная сеть не затрагиваются."
+            : $"Телефон «{phone.Name}» нужно будет подключить к интернет-режиму заново (новый QR и код). " +
+              "Остальные телефоны и локальная сеть не затрагиваются.";
         var answer = MessageBox.Show(this,
-            $"Телефон «{phone.Name}» нужно будет подключить к интернет-режиму заново (новый QR и код). " +
-            "Остальные телефоны и локальная сеть не затрагиваются.",
+            warning,
             "Перевыпустить код телефона?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes)
@@ -2780,10 +2796,7 @@ internal sealed class MainForm : DpiForm
         }
     }
 
-    /// <summary>
-    /// Fills the device list: every phone with its own token, plus the shared
-    /// (legacy) token when an old client still relies on it.
-    /// </summary>
+    /// <summary>Fills the device list: every phone with its own token.</summary>
     private void RefreshDevices(AppConfig cfg)
     {
         if (_devices.IsDisposed)
@@ -2791,7 +2804,7 @@ internal sealed class MainForm : DpiForm
 
         var selected = _devices.SelectedItems.Count > 0 ? _devices.SelectedItems[0].Tag as string : null;
         var signature = string.Join("|", cfg.PairedDevices.Select(d =>
-            $"{d.Id}:{d.Name}:{d.LastSeenAt?.UtcTicks ?? 0}:{d.Legacy}"));
+            $"{d.Id}:{d.Name}:{d.LastSeenAt?.UtcTicks ?? 0}"));
         if (!string.Equals(_devices.Tag as string, signature, StringComparison.Ordinal))
         {
             _devices.BeginUpdate();
@@ -2799,22 +2812,12 @@ internal sealed class MainForm : DpiForm
             {
                 _devices.Items.Clear();
 
-                var shared = new ListViewItem("Общий токен — устаревший") { Tag = "legacy" };
-                shared.SubItems.Add("—");
-                shared.SubItems.Add("работает, пока не отозван");
-                shared.ForeColor = Color.FromArgb(100, 116, 139);
-                _devices.Items.Add(shared);
-
                 foreach (var device in cfg.PairedDevices
                              .OrderByDescending(d => d.LastSeenAt ?? d.PairedAt))
                 {
-                    var item = new ListViewItem(device.Legacy
-                        ? $"{device.Name} — общий (устаревший)"
-                        : device.Name) { Tag = device.Id };
+                    var item = new ListViewItem(device.Name) { Tag = device.Id };
                     item.SubItems.Add(device.Id.Length == 0 ? "—" : device.ShortId);
                     item.SubItems.Add(ActivityText(device));
-                    if (device.Legacy)
-                        item.ForeColor = Color.FromArgb(100, 116, 139);
                     _devices.Items.Add(item);
                     if (selected is not null && string.Equals(selected, device.Id, StringComparison.OrdinalIgnoreCase))
                         item.Selected = true;
@@ -2828,31 +2831,26 @@ internal sealed class MainForm : DpiForm
             }
         }
 
-        var legacy = cfg.PairedDevices.Count(d => d.Legacy);
-        var withToken = cfg.PairedDevices.Count(d => !d.Legacy);
         _paired.Text = cfg.PairedDevices.Count == 0
             ? "Телефон ещё не сопряжён."
-            : $"Сопряжено: {cfg.PairedDevices.Count} (с отдельным токеном: {withToken}" +
-              (legacy > 0 ? $", общий: {legacy}" : "") + ").";
+            : $"Сопряжено: {cfg.PairedDevices.Count}.";
         _paired.ForeColor = cfg.PairedDevices.Count == 0
             ? Color.FromArgb(100, 116, 139)
             : Color.FromArgb(22, 101, 52);
 
-        var canRevoke = _devices.SelectedItems.Count > 0 &&
-                        _devices.SelectedItems[0].Tag is string id && id != "legacy";
-        _revokeDevice.Enabled = canRevoke;
+        UpdateRevokeState();
     }
 
     private void UpdateRevokeState()
     {
         _revokeDevice.Enabled = _devices.SelectedItems.Count > 0 &&
-                                _devices.SelectedItems[0].Tag is string id && id != "legacy";
+                                _devices.SelectedItems[0].Tag is string id && id.Length > 0;
     }
 
     private static string ActivityText(PairedDevice device)
     {
         if (device.LastSeenAt is not { } seen)
-            return device.Legacy ? "старое сопряжение" : "ещё не выходил на связь";
+            return "ещё не выходил на связь";
         var delta = DateTimeOffset.UtcNow - seen;
         if (delta < TimeSpan.FromMinutes(2))
             return "сейчас";
@@ -2871,14 +2869,6 @@ internal sealed class MainForm : DpiForm
         var item = _devices.SelectedItems[0];
         if (item.Tag is not string id)
             return;
-
-        if (id == "legacy")
-        {
-            MessageBox.Show(this,
-                "Общий токен отключается только вместе со всеми устройствами — кнопка «Отозвать все».",
-                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
 
         var answer = MessageBox.Show(this,
             $"Отозвать «{item.Text}»?\n\nЭтот телефон получит ошибку доступа, остальные продолжат работать. " +
@@ -2902,7 +2892,7 @@ internal sealed class MainForm : DpiForm
     private void RevokeAllDevices()
     {
         var answer = MessageBox.Show(this,
-            "Отключить все телефоны и перевыпустить общий токен?\n\n" +
+            "Отключить все телефоны?\n\n" +
             "Каждый телефон придётся сопрячь заново по коду. Задания и результаты не удаляются.",
             "Отозвать все устройства?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2);
@@ -2912,7 +2902,7 @@ internal sealed class MainForm : DpiForm
         var count = _app.Config.Current.PairedDevices.Count;
         _app.Config.RevokeAllDevices();
         _app.Operations.Add("device.revoke", $"отозваны все устройства ({count})", null, true);
-        _app.Log.Info($"Отозваны все устройства ({count}); общий токен перевыпущен.");
+        _app.Log.Info($"Отозваны все устройства ({count}).");
 
         ApplyConfig(_app.Config.Current);
         RefreshUi();

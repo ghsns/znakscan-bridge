@@ -54,7 +54,7 @@ internal sealed class AppBootstrap : IDisposable
         }
 
         if (cli.ResetToken)
-            Config.RegenerateToken();
+            Config.ResetPairing();
 
         Log = new BridgeLog(Config.LogDir);
         Log.Info($"Данные: {DataLocation.DataDir} ({DataDirectory.Describe(DataLocation.Mode)}).");
@@ -84,6 +84,7 @@ internal sealed class AppBootstrap : IDisposable
             },
             log: Log);
         Transfers = new TransferActivity();
+        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
         Server = new BridgeServer(
             Config,
             Tasks,
@@ -92,8 +93,8 @@ internal sealed class AppBootstrap : IDisposable
             new BridgeServerOptions { Version = AppInfo.Version },
             Transfers,
             PairingCode,
-            PairingTicket);
-        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
+            PairingTicket,
+            relay: Relay);
         Errors = new ErrorReporter(
             Path.Combine(Config.BaseDir, "error-queue.json"),
             Log,

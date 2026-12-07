@@ -187,7 +187,8 @@ public sealed record RelayPhone(
     string Name,
     RelayStatus Status,
     DateTimeOffset ExpiresAt,
-    RelayTrafficStats Traffic = default);
+    RelayTrafficStats Traffic = default,
+    bool CodeUsed = false);
 
 /// <summary>
 /// Long-poll cadence. Currently (with no messages and no files in In) the poller

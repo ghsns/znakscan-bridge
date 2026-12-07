@@ -19,6 +19,7 @@ public sealed class BridgeServerTests : IDisposable
     private readonly int _port;
     private readonly string _baseUrl;
     private readonly string _inDir;
+    private readonly string _testToken;
 
     public BridgeServerTests()
     {
@@ -27,6 +28,10 @@ public sealed class BridgeServerTests : IDisposable
         _config = new ConfigStore(_temp.Combine("config.json"), _temp.Path);
         _config.Load();
         _inDir = _config.Current.InDir;
+
+        // The API is protected by per-device tokens only; the test acts as one phone.
+        var phone = _config.PairDevice("test-phone", "TestPhone", "127.0.0.1", "test-agent", "test");
+        _testToken = phone.Token;
 
         _log = new BridgeLog(_temp.Combine("logs"));
         _ops = new OperationLog();
@@ -48,7 +53,7 @@ public sealed class BridgeServerTests : IDisposable
 
         _client = new HttpClient { BaseAddress = new Uri(_baseUrl), Timeout = TimeSpan.FromSeconds(20) };
         _client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", _config.Current.Token);
+            new AuthenticationHeaderValue("Bearer", _testToken);
         _anon = new HttpClient { BaseAddress = new Uri(_baseUrl), Timeout = TimeSpan.FromSeconds(20) };
     }
 
@@ -58,6 +63,16 @@ public sealed class BridgeServerTests : IDisposable
         File.WriteAllText(path, content, new UTF8Encoding(false));
         File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(-2));
         return path;
+    }
+
+    private string AddPhone(string deviceId, string name) =>
+        _config.PairDevice(deviceId, name, "127.0.0.1", "test-agent", "test").Token;
+
+    private static HttpRequestMessage AuthRequest(HttpMethod method, string path, string token, HttpContent? content = null)
+    {
+        var request = new HttpRequestMessage(method, path) { Content = content };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return request;
     }
 
     private static async Task<JsonDocument> JsonAsync(HttpResponseMessage response)
@@ -105,9 +120,8 @@ public sealed class BridgeServerTests : IDisposable
     }
 
     [Fact]
-    public async Task Pair_WithTicket_IssuesDeviceToken_AndNeverEchoesSharedToken()
+    public async Task Pair_WithTicket_IssuesDeviceToken_AndNeverEchoesAnotherToken()
     {
-        var shared = _config.Current.Token;
         var ticket = _server.Ticket.Current;
         var body = JsonSerializer.Serialize(new { ticket, device = "Pixel 7", platform = "android" });
         using var content = new StringContent(body, Encoding.UTF8, "application/json");
@@ -116,21 +130,19 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
         var text = await response.Content.ReadAsStringAsync();
-        Assert.DoesNotContain(shared, text);
         Assert.DoesNotContain(ticket, text);
         using var doc = JsonDocument.Parse(text);
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
         Assert.Equal("Pixel 7", doc.RootElement.GetProperty("device").GetProperty("name").GetString());
-        Assert.Equal("device", doc.RootElement.GetProperty("device").GetProperty("token_kind").GetString());
+        Assert.False(doc.RootElement.GetProperty("device").TryGetProperty("token_kind", out _));
 
         var deviceToken = doc.RootElement.GetProperty("token").GetString();
         Assert.False(string.IsNullOrWhiteSpace(deviceToken));
-        Assert.NotEqual(shared, deviceToken);
+        Assert.NotEqual(_testToken, deviceToken);
 
-        var pair = Assert.Single(_config.Current.PairedDevices);
+        var pair = _config.Current.PairedDevices.Single(d => d.Name == "Pixel 7");
         Assert.Equal("Pixel 7", pair.Name);
         Assert.StartsWith(DeviceTokens.HashPrefix, pair.TokenHash);
-        Assert.False(pair.Legacy);
         Assert.DoesNotContain(deviceToken!, pair.TokenHash);
 
         // The QR rotates right after a successful pairing: the used ticket dies.
@@ -154,8 +166,8 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal("pair_ticket_used", doc.RootElement.GetProperty("error").GetString());
         Assert.Contains("обновите QR", doc.RootElement.GetProperty("detail").GetString());
         // Only the phone that scanned first is registered.
-        Assert.Single(_config.Current.PairedDevices);
-        Assert.Equal("Pixel 7", _config.Current.PairedDevices[0].Name);
+        Assert.Single(_config.Current.PairedDevices, d => d.Name == "Pixel 7");
+        Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "Copycat");
     }
 
     [Fact]
@@ -184,7 +196,7 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal(HttpStatusCode.Gone, response.StatusCode);
         using var doc = await JsonAsync(response);
         Assert.Equal("pair_ticket_expired", doc.RootElement.GetProperty("error").GetString());
-        Assert.Empty(_config.Current.PairedDevices);
+        Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "LatePhone");
     }
 
     [Fact]
@@ -198,37 +210,21 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         using var doc = await JsonAsync(response);
         Assert.Equal("invalid_ticket", doc.RootElement.GetProperty("error").GetString());
-        Assert.Empty(_config.Current.PairedDevices);
+        Assert.Single(_config.Current.PairedDevices);
     }
 
     [Fact]
-    public async Task Pair_WithSharedToken_IsDisabledByDefault()
+    public async Task Pair_WithoutTicketOrCode_IsRejected()
     {
-        Assert.False(_config.Current.AllowLegacyPairToken);
-        var body = JsonSerializer.Serialize(new { token = _config.Current.Token, device = "OldPhone" });
-        using var content = new StringContent(body, Encoding.UTF8, "application/json");
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { device = "OldPhone" }), Encoding.UTF8, "application/json");
 
         var response = await _anon.PostAsync("pair", content);
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         using var doc = await JsonAsync(response);
-        Assert.Equal("pair_legacy_disabled", doc.RootElement.GetProperty("error").GetString());
-        Assert.Empty(_config.Current.PairedDevices);
-    }
-
-    [Fact]
-    public async Task Pair_WithSharedToken_WorksWhenLegacyIsEnabled()
-    {
-        _config.Update(c => c.AllowLegacyPairToken = true);
-        var body = JsonSerializer.Serialize(new { token = _config.Current.Token, device = "OldPhone" });
-        using var content = new StringContent(body, Encoding.UTF8, "application/json");
-
-        var response = await _anon.PostAsync("pair", content);
-
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        using var doc = await JsonAsync(response);
-        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
-        Assert.Single(_config.Current.PairedDevices);
+        Assert.Equal("invalid_token", doc.RootElement.GetProperty("error").GetString());
+        Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "OldPhone");
     }
 
     [Fact]
@@ -240,20 +236,20 @@ public sealed class BridgeServerTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         using var doc = await JsonAsync(response);
         Assert.Equal("invalid_token", doc.RootElement.GetProperty("error").GetString());
-        Assert.Empty(_config.Current.PairedDevices);
+        Assert.DoesNotContain(_config.Current.PairedDevices, d => d.Name == "OldPhone");
     }
 
     [Fact]
     public async Task Pair_GetJson_ReturnsDevice()
     {
-        var url = $"pair?c={Uri.EscapeDataString(_server.Ticket.Current)}&format=json&device=TestPhone";
+        var url = $"pair?c={Uri.EscapeDataString(_server.Ticket.Current)}&format=json&device=JsonPhone";
         var response = await _anon.GetAsync(url);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
         using var doc = await JsonAsync(response);
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
-        Assert.Equal("TestPhone", doc.RootElement.GetProperty("device").GetProperty("name").GetString());
-        Assert.Single(_config.Current.PairedDevices);
+        Assert.Equal("JsonPhone", doc.RootElement.GetProperty("device").GetProperty("name").GetString());
+        Assert.Single(_config.Current.PairedDevices, d => d.Name == "JsonPhone");
     }
 
     [Fact]
@@ -263,7 +259,7 @@ public sealed class BridgeServerTests : IDisposable
         var page = await _anon.GetAsync($"pair?c={Uri.EscapeDataString(ticket)}&format=html");
         Assert.Equal(HttpStatusCode.OK, page.StatusCode);
         Assert.Contains("одноразов", await page.Content.ReadAsStringAsync());
-        Assert.Empty(_config.Current.PairedDevices);
+        Assert.Single(_config.Current.PairedDevices);
 
         // The same ticket still pairs the phone afterwards.
         using var content = new StringContent(
@@ -314,12 +310,10 @@ public sealed class BridgeServerTests : IDisposable
         Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
         var token = doc.RootElement.GetProperty("token").GetString();
         Assert.False(string.IsNullOrWhiteSpace(token));
-        Assert.NotEqual(_config.Current.Token, token);
 
-        var pair = Assert.Single(_config.Current.PairedDevices);
+        var pair = _config.Current.PairedDevices.Single(d => d.Name == "CodePhone");
         Assert.Equal("CodePhone", pair.Name);
         Assert.True(DeviceTokens.Verify(pair.TokenHash, token));
-        Assert.False(DeviceTokens.Verify(pair.TokenHash, _config.Current.Token));
 
         var statusRequest = new HttpRequestMessage(HttpMethod.Get, "status");
         statusRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -393,6 +387,7 @@ public sealed class BridgeServerTests : IDisposable
         var id = Assert.Single(_tasks.GetTasks()).Id;
 
         // Pair the phone so «Отозвать» has a record and its operator name is known.
+        string phoneToken;
         using (var pairBody = new StringContent(
                    JsonSerializer.Serialize(new
                    {
@@ -405,16 +400,20 @@ public sealed class BridgeServerTests : IDisposable
         using (var pairRequest = new HttpRequestMessage(HttpMethod.Post, "pair") { Content = pairBody })
         {
             pairRequest.Headers.Add("X-Device-Id", "phone-revoke");
-            Assert.Equal(HttpStatusCode.OK, (await _anon.SendAsync(pairRequest)).StatusCode);
+            var pairResponse = await _anon.SendAsync(pairRequest);
+            Assert.Equal(HttpStatusCode.OK, pairResponse.StatusCode);
+            using var pairDoc = await JsonAsync(pairResponse);
+            phoneToken = pairDoc.RootElement.GetProperty("token").GetString()!;
         }
 
         using var claimRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
         claimRequest.Headers.Add("X-Device-Id", "phone-revoke");
+        claimRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneToken);
         claimRequest.Content = new StringContent(
             JsonSerializer.Serialize(new { device = "Приёмка Иван" }),
             Encoding.UTF8,
             "application/json");
-        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(claimRequest)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await _anon.SendAsync(claimRequest)).StatusCode);
 
         using var revoke = await _client.PostAsync("devices/phone-revoke/revoke", null);
         Assert.Equal(HttpStatusCode.OK, revoke.StatusCode);
@@ -432,6 +431,8 @@ public sealed class BridgeServerTests : IDisposable
     {
         var content = "code,value\r\n111,ok\r\n";
         var taskPath = WriteTask("task001.csv", content);
+        var phoneA = AddPhone("phone-A", "Phone A");
+        var phoneB = AddPhone("phone-B", "Phone B");
 
         // List
         var listResponse = await _client.GetAsync("tasks");
@@ -448,7 +449,8 @@ public sealed class BridgeServerTests : IDisposable
         // Claim by phone A
         using var claimRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
         claimRequest.Headers.Add("X-Device-Id", "phone-A");
-        var claimResponse = await _client.SendAsync(claimRequest);
+        claimRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+        var claimResponse = await _anon.SendAsync(claimRequest);
         Assert.Equal(HttpStatusCode.OK, claimResponse.StatusCode);
         using var claimDoc = await JsonAsync(claimResponse);
         Assert.Equal("claimed", claimDoc.RootElement.GetProperty("status").GetString());
@@ -457,7 +459,8 @@ public sealed class BridgeServerTests : IDisposable
         // Phone B cannot take it
         using var claimBRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
         claimBRequest.Headers.Add("X-Device-Id", "phone-B");
-        var claimBResponse = await _client.SendAsync(claimBRequest);
+        claimBRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneB);
+        var claimBResponse = await _anon.SendAsync(claimBRequest);
         Assert.Equal(HttpStatusCode.Conflict, claimBResponse.StatusCode);
         using var claimBDoc = await JsonAsync(claimBResponse);
         Assert.Equal("already_claimed", claimBDoc.RootElement.GetProperty("error").GetString());
@@ -494,7 +497,8 @@ public sealed class BridgeServerTests : IDisposable
         using (var ackRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack"))
         {
             ackRequest.Headers.Add("X-Device-Id", "phone-A");
-            var ackResponse = await _client.SendAsync(ackRequest);
+            ackRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+            var ackResponse = await _anon.SendAsync(ackRequest);
             Assert.Equal(HttpStatusCode.OK, ackResponse.StatusCode);
             using var ackDoc = await JsonAsync(ackResponse);
             Assert.Equal("done", ackDoc.RootElement.GetProperty("status").GetString());
@@ -516,7 +520,8 @@ public sealed class BridgeServerTests : IDisposable
         using (var ackAgainRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack"))
         {
             ackAgainRequest.Headers.Add("X-Device-Id", "phone-A");
-            var ackAgain = await _client.SendAsync(ackAgainRequest);
+            ackAgainRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+            var ackAgain = await _anon.SendAsync(ackAgainRequest);
             Assert.Equal(HttpStatusCode.OK, ackAgain.StatusCode);
             using var ackAgainDoc = await JsonAsync(ackAgain);
             Assert.True(ackAgainDoc.RootElement.GetProperty("already_done").GetBoolean());
@@ -524,7 +529,7 @@ public sealed class BridgeServerTests : IDisposable
 
         // No token leaked in status
         var fullStatus = await _client.GetStringAsync("status");
-        Assert.DoesNotContain(_config.Current.Token, fullStatus);
+        Assert.DoesNotContain(_testToken, fullStatus);
     }
 
     [Fact]
@@ -532,13 +537,15 @@ public sealed class BridgeServerTests : IDisposable
     {
         WriteTask("taskName.csv", "a,b\r\n");
         var id = Assert.Single(_tasks.GetTasks()).Id;
+        var phoneA = AddPhone("phone-A", "Phone A");
 
         const string encodedName = "%D0%9F%D1%80%D0%B8%D1%91%D0%BC%D0%BA%D0%B0+%D0%98%D0%B2%D0%B0%D0%BD";
         using var claimRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
         claimRequest.Headers.Add("X-Device-Id", "phone-A");
+        claimRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
         claimRequest.Headers.TryAddWithoutValidation("X-Device-Name", encodedName);
 
-        var claimResponse = await _client.SendAsync(claimRequest);
+        var claimResponse = await _anon.SendAsync(claimRequest);
         Assert.Equal(HttpStatusCode.OK, claimResponse.StatusCode);
         using var claimDoc = await JsonAsync(claimResponse);
         Assert.Equal("Приёмка Иван", claimDoc.RootElement.GetProperty("claimed_by_name").GetString());
@@ -556,7 +563,8 @@ public sealed class BridgeServerTests : IDisposable
         using (var releaseRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release"))
         {
             releaseRequest.Headers.Add("X-Device-Id", "phone-A");
-            var releaseResponse = await _client.SendAsync(releaseRequest);
+            releaseRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+            var releaseResponse = await _anon.SendAsync(releaseRequest);
             Assert.Equal(HttpStatusCode.OK, releaseResponse.StatusCode);
             using var releaseDoc = await JsonAsync(releaseResponse);
             Assert.False(releaseDoc.RootElement.GetProperty("already").GetBoolean());
@@ -570,7 +578,8 @@ public sealed class BridgeServerTests : IDisposable
         using (var releaseAgainRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release"))
         {
             releaseAgainRequest.Headers.Add("X-Device-Id", "phone-A");
-            var releaseAgain = await _client.SendAsync(releaseAgainRequest);
+            releaseAgainRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+            var releaseAgain = await _anon.SendAsync(releaseAgainRequest);
             Assert.Equal(HttpStatusCode.OK, releaseAgain.StatusCode);
             using var releaseAgainDoc = await JsonAsync(releaseAgain);
             Assert.True(releaseAgainDoc.RootElement.GetProperty("already").GetBoolean());
@@ -578,7 +587,8 @@ public sealed class BridgeServerTests : IDisposable
 
         using var claimBRequest = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/claim");
         claimBRequest.Headers.Add("X-Device-Id", "phone-B");
-        var claimBResponse = await _client.SendAsync(claimBRequest);
+        claimBRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", AddPhone("phone-B", "Phone B"));
+        var claimBResponse = await _anon.SendAsync(claimBRequest);
         Assert.Equal(HttpStatusCode.OK, claimBResponse.StatusCode);
     }
 
@@ -587,12 +597,14 @@ public sealed class BridgeServerTests : IDisposable
     {
         WriteTask("taskReleaseResult.csv");
         var id = Assert.Single(_tasks.GetTasks()).Id;
+        var phoneA = AddPhone("phone-A", "Phone A");
         _tasks.Claim(id, "phone-A", "Приёмка Иван");
         _tasks.SaveResult(id, null, Encoding.UTF8.GetBytes("a,b\r\n"), "r.csv", "text/csv", "phone-A");
 
         using var request = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release");
         request.Headers.Add("X-Device-Id", "phone-A");
-        var response = await _client.SendAsync(request);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+        var response = await _anon.SendAsync(request);
 
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         using var doc = await JsonAsync(response);
@@ -604,13 +616,16 @@ public sealed class BridgeServerTests : IDisposable
     {
         var taskPath = WriteTask("taskAckOwner.csv");
         var id = Assert.Single(_tasks.GetTasks()).Id;
+        var phoneA = AddPhone("phone-A", "Phone A");
+        var phoneB = AddPhone("phone-B", "Phone B");
         _tasks.Claim(id, "phone-A", "Приёмка Иван");
 
         using (var foreign = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack"))
         {
             foreign.Headers.Add("X-Device-Id", "phone-B");
+            foreign.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneB);
             foreign.Content = new StringContent("{\"delete\":true}", Encoding.UTF8, "application/json");
-            var response = await _client.SendAsync(foreign);
+            var response = await _anon.SendAsync(foreign);
             Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
             using var doc = await JsonAsync(response);
             Assert.Equal("not_owner", doc.RootElement.GetProperty("error").GetString());
@@ -625,7 +640,8 @@ public sealed class BridgeServerTests : IDisposable
 
         using var owner = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack");
         owner.Headers.Add("X-Device-Id", "phone-A");
-        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(owner)).StatusCode);
+        owner.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneA);
+        Assert.Equal(HttpStatusCode.OK, (await _anon.SendAsync(owner)).StatusCode);
         Assert.False(File.Exists(taskPath));
     }
 
@@ -634,11 +650,13 @@ public sealed class BridgeServerTests : IDisposable
     {
         WriteTask("taskReleaseOwner.csv");
         var id = Assert.Single(_tasks.GetTasks()).Id;
+        var phoneB = AddPhone("phone-B", "Phone B");
         _tasks.Claim(id, "phone-A", "Приёмка Иван");
 
         using var foreign = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/release");
         foreign.Headers.Add("X-Device-Id", "phone-B");
-        var response = await _client.SendAsync(foreign);
+        foreign.Headers.Authorization = new AuthenticationHeaderValue("Bearer", phoneB);
+        var response = await _anon.SendAsync(foreign);
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         using var doc = await JsonAsync(response);
@@ -655,7 +673,6 @@ public sealed class BridgeServerTests : IDisposable
         var id = Assert.Single(_tasks.GetTasks()).Id;
 
         using var request = new HttpRequestMessage(HttpMethod.Post, $"tasks/{id}/ack");
-        request.Headers.Add("X-Device-Id", "phone-A");
         request.Content = new StringContent("{\"delete\":true}", Encoding.UTF8, "application/json");
         var response = await _client.SendAsync(request);
 
@@ -845,7 +862,7 @@ public sealed class BridgeServerTests : IDisposable
 
         using var client = new HttpClient { BaseAddress = new Uri(prefix) };
         client.DefaultRequestHeaders.Authorization =
-            new AuthenticationHeaderValue("Bearer", _config.Current.Token);
+            new AuthenticationHeaderValue("Bearer", _testToken);
 
         using var form = new MultipartFormDataContent();
         form.Add(new StringContent("pkg_x"), "task_id");

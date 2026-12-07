@@ -55,13 +55,6 @@ public sealed class LanAddressesTests
     }
 
     [Fact]
-    public void BuildPairUrl_EncodesTokenAndPort()
-    {
-        var url = LanAddresses.BuildPairUrl("192.168.1.5", 8737, "abc-def_123");
-        Assert.Equal("http://192.168.1.5:8737/pair?token=abc-def_123", url);
-    }
-
-    [Fact]
     public void BuildTicketUrl_UsesTheOneTimeQueryKey()
     {
         var url = LanAddresses.BuildTicketUrl("192.168.1.5", 8737, "pt1_abc-def_123");

@@ -90,7 +90,8 @@ public sealed class RelayService : IDisposable
                 return _workers.Values
                     .OrderBy(w => w.Session.CreatedAt)
                     .ThenBy(w => w.Session.Sid, StringComparer.Ordinal)
-                    .Select(w => new RelayPhone(w.Sid, w.DisplayName, w.Status, w.Session.ExpiresAt, w.Traffic))
+                    .Select(w => new RelayPhone(w.Sid, w.DisplayName, w.Status, w.Session.ExpiresAt,
+                        w.Traffic, w.CodeUsed))
                     .ToArray();
             }
         }
@@ -191,8 +192,9 @@ public sealed class RelayService : IDisposable
 
         var session = await CreateSessionAsync(name, ct).ConfigureAwait(false);
         RefreshStatus();
-        return new RelayPhone(session.Sid, session.Name, FindWorker(session.Sid)?.Status ?? Status,
-            session.ExpiresAt);
+        var worker = FindWorker(session.Sid);
+        return new RelayPhone(session.Sid, session.Name, worker?.Status ?? Status,
+            session.ExpiresAt, worker?.Traffic ?? default, worker?.CodeUsed ?? false);
     }
 
     /// <summary>Re-issues the code/QR of one phone (its old QR and code stop working).</summary>
@@ -211,8 +213,10 @@ public sealed class RelayService : IDisposable
         QueuePendingTasks();
         Wake();
         _ops.Add("relay.session", $"Интернет-режим: новый код для «{name}»");
+        var worker = FindWorker(created.Sid);
         return new RelayPhone(created.Sid, created.Name,
-            FindWorker(created.Sid)?.Status ?? Status, created.ExpiresAt);
+            worker?.Status ?? Status, created.ExpiresAt,
+            worker?.Traffic ?? default, worker?.CodeUsed ?? false);
     }
 
     /// <summary>Compatibility: re-issues the code of the first phone.</summary>

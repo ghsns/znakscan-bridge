@@ -30,11 +30,11 @@ public enum PairingTicketStatus
 ///
 /// The ticket lives <see cref="DefaultLifetime"/> (5 minutes), rotates automatically,
 /// burns on the first successful <c>/pair</c>, and burns immediately when the phone
-/// pairs by the 6-digit code or the legacy token instead.
+/// pairs by the 6-digit code instead.
 /// </summary>
 public sealed class PairingTicket : IDisposable
 {
-    /// <summary>Marks a query value as a ticket, not a master token (Android detects it too).</summary>
+    /// <summary>Marks a query value as a ticket (Android detects it too).</summary>
     public const string Prefix = "pt1_";
 
     /// <summary>Query key of the ticket in the QR link.</summary>

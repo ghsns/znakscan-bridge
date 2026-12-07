@@ -22,6 +22,8 @@
   <ItemGroup>
     <!-- Ed25519 verification for the signed update manifest (pure managed). -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    <!-- QR PNG for the loopback admin API (pure managed, no System.Drawing). -->
+    <PackageReference Include="QRCoder" Version="1.9.0" />
   </ItemGroup>
 
 </Project>

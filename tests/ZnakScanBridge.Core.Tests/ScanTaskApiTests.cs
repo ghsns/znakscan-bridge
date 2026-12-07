@@ -91,7 +91,6 @@ public sealed class ScanTaskApiTests : IDisposable
         // No secret may leak, even by an unexpected name.
         var text = await (await _client.GetAsync("scan/info")).Content.ReadAsStringAsync();
         Assert.DoesNotContain(_config.Current.ScanApiKey, text);
-        Assert.DoesNotContain(_config.Current.Token, text);
     }
 
     [Fact]

@@ -165,11 +165,16 @@ public sealed class AdminRelayApiTests : IDisposable
         using var doc2 = await JsonAsync(response);
         Assert.True(doc2.RootElement.GetProperty("ok").GetBoolean());
 
+        var deleted = Assert.Single(_fake.Deleted);
+        Assert.Equal(sid, deleted.Sid);
+        Assert.StartsWith($"v2.{sid}.", deleted.Token);
+
         using var list = await JsonAsync(await _anon.GetAsync("admin/relay/phones"));
         Assert.Empty(list.RootElement.GetProperty("phones").EnumerateArray());
 
         Assert.Equal(HttpStatusCode.NotFound,
             (await _anon.DeleteAsync($"admin/relay/phones/{sid}")).StatusCode);
+        Assert.Single(_fake.Deleted);
     }
 
     [Fact]
@@ -190,6 +195,11 @@ public sealed class AdminRelayApiTests : IDisposable
         Assert.False(phone.GetProperty("code_used").GetBoolean());
         Assert.Matches("^[A-Z0-9]{4}-[A-Z0-9]{4}$", phone.GetProperty("code").GetString());
         Assert.Null(_relay.BuildQrPayload(oldSid));
+
+        // The old relay session is deleted on the server, with its own token.
+        var deleted = Assert.Single(_fake.Deleted);
+        Assert.Equal(oldSid, deleted.Sid);
+        Assert.StartsWith($"v2.{oldSid}.", deleted.Token);
 
         Assert.Equal(HttpStatusCode.NotFound,
             (await _anon.DeleteAsync($"admin/relay/phones/{oldSid}")).StatusCode);
@@ -239,6 +249,53 @@ public sealed class AdminRelayApiTests : IDisposable
     }
 
     [Fact]
+    public async Task Delete_UnknownSession_DoesNotTouchRelay()
+    {
+        var unknown = new string('a', 32);
+
+        var response = await _anon.DeleteAsync($"admin/relay/phones/{unknown}");
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Empty(_fake.Deleted);
+    }
+
+    [Fact]
+    public async Task RelayDeleteFailure_DoesNotBlockLocalRemoval()
+    {
+        string sid;
+        using (var doc = await AddAsync("Телефон 1"))
+            sid = doc.RootElement.GetProperty("phone").GetProperty("sid").GetString()!;
+        _fake.FailDelete = true;
+
+        var response = await _anon.DeleteAsync($"admin/relay/phones/{sid}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var list = await JsonAsync(await _anon.GetAsync("admin/relay/phones"));
+        Assert.Empty(list.RootElement.GetProperty("phones").EnumerateArray());
+        Assert.Contains("не удалось удалить сессию", string.Join("\n", _log.Tail(400)));
+    }
+
+    [Fact]
+    public async Task RelayDeleteFailure_DoesNotBlockReissue()
+    {
+        string oldSid;
+        using (var doc = await AddAsync("Телефон 1"))
+            oldSid = doc.RootElement.GetProperty("phone").GetProperty("sid").GetString()!;
+        _fake.FailDelete = true;
+
+        var response = await _anon.PostAsync($"admin/relay/phones/{oldSid}/reissue", null);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc2 = await JsonAsync(response);
+        var phone = doc2.RootElement.GetProperty("phone");
+        var newSid = phone.GetProperty("sid").GetString()!;
+        Assert.NotEqual(oldSid, newSid);
+        Assert.Null(_relay.BuildQrPayload(oldSid));
+        Assert.NotNull(_relay.BuildQrPayload(newSid));
+        Assert.Contains("не удалось удалить сессию", string.Join("\n", _log.Tail(400)));
+    }
+
+    [Fact]
     public async Task Add_RejectsBadBody()
     {
         using (var content = new StringContent("{ not json", Encoding.UTF8, "application/json"))
@@ -282,6 +339,11 @@ public sealed class AdminRelayApiTests : IDisposable
 
         private readonly Dictionary<string, SessionClient> _bySid = new(StringComparer.Ordinal);
 
+        /// <summary>When true, DELETE /v1/sessions/{sid} behaves as a network error.</summary>
+        public bool FailDelete { get; set; }
+
+        public List<(string Sid, string Token)> Deleted { get; } = new();
+
         public SessionClient For(string sid) => Get(sid);
 
         private SessionClient Get(string sid)
@@ -324,6 +386,12 @@ public sealed class AdminRelayApiTests : IDisposable
             return Task.CompletedTask;
         }
 
-        public Task DeleteSessionAsync(string sid, string token, CancellationToken ct) => Task.CompletedTask;
+        public Task DeleteSessionAsync(string sid, string token, CancellationToken ct)
+        {
+            if (FailDelete)
+                throw new RelayApiException(500, "server_error", "relay unavailable");
+            Deleted.Add((sid, token));
+            return Task.CompletedTask;
+        }
     }
 }

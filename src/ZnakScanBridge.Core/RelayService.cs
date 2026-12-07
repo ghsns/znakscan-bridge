@@ -208,6 +208,10 @@ public sealed class RelayService : IDisposable
             s is not null && string.Equals(s.Sid, sid, StringComparison.Ordinal)));
         _stateFile.RemoveSession(sid);
 
+        // The relay session itself must die too: otherwise the old code/QR stays
+        // joinable until TTL. Best effort: a relay failure never blocks the new code.
+        await DeleteRelaySessionBestEffortAsync(session, sid, ct).ConfigureAwait(false);
+
         SetStatus(RelayState.Starting, "Новая сессия…");
         var created = await CreateSessionAsync(name, ct).ConfigureAwait(false);
         QueuePendingTasks();
@@ -234,16 +238,20 @@ public sealed class RelayService : IDisposable
     }
 
     /// <summary>Removes one phone; its packages return to the shared queue.</summary>
-    public Task<bool> RemoveSessionAsync(string sid, CancellationToken ct = default)
+    public async Task<bool> RemoveSessionAsync(string sid, CancellationToken ct = default)
     {
         var worker = RemoveWorker(sid);
         var session = FindSession(sid);
         if (worker is null && session is null)
-            return Task.FromResult(false);
+            return false;
 
         _config.Update(c => c.RelaySessions.RemoveAll(s =>
             s is not null && string.Equals(s.Sid, sid, StringComparison.Ordinal)));
         _stateFile.RemoveSession(sid);
+
+        // Drop the session on the relay as well, so its code/QR cannot be joined
+        // until TTL. Best effort: local removal has already happened.
+        await DeleteRelaySessionBestEffortAsync(session, sid, ct).ConfigureAwait(false);
 
         var name = session?.Name ?? session?.ShortCode ?? sid;
         if (session is not null)
@@ -255,7 +263,34 @@ public sealed class RelayService : IDisposable
         }
 
         RefreshStatus();
-        return Task.FromResult(true);
+        return true;
+    }
+
+    /// <summary>
+    /// Deletes one relay session on the server. Only called for the exact stored
+    /// session with its own token; failures are logged and never propagate, because
+    /// local removal/reissue must still complete.
+    /// </summary>
+    private async Task DeleteRelaySessionBestEffortAsync(
+        RelaySession? session, string sid, CancellationToken ct)
+    {
+        if (session is null ||
+            string.IsNullOrWhiteSpace(sid) ||
+            !string.Equals(session.Sid, sid, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(session.Token))
+            return;
+
+        try
+        {
+            var client = _clientFactory(_config.Current);
+            await client.DeleteSessionAsync(session.Sid, session.Token, ct).ConfigureAwait(false);
+            _log.Info($"Relay: сессия {ShortSid(sid)} удалена на сервере.");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Relay: не удалось удалить сессию {ShortSid(sid)} на сервере — " +
+                      $"{ex.Message}. Локально сессия уже удалена.");
+        }
     }
 
     public string? BuildQrPayload() => BuildQrPayload(_config.Current.RelaySessions.FirstOrDefault()?.Sid);

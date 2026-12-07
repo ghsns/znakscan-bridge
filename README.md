@@ -167,43 +167,7 @@ Bridge:
 
 ### Конфиг
 
-```json
-{
-  "version": 2,
-  "relayUrl": "https://relay.znakscan.vip",
-  "relayEnabled": true,
-  "relayBridgeKey": "",
-  "relayDeviceSecret": "dpapi:v1:<DPAPI CurrentUser>",
-  "relaySession": {
-    "sid": "32 hex",
-    "token": "dpapi:v1:<DPAPI CurrentUser>",
-    "shortCode": "K7M2Q9XA",
-    "fingerprint": "26 chars base32",
-    "publicKey": "<65B P-256 base64url>",
-    "privateKey": "dpapi:v1:<DPAPI CurrentUser>",
-    "createdAt": "2026-11-29T10:00:00Z",
-    "expiresAt": "2026-12-29T10:00:00Z"
-  }
-}
-```
-
-Секреты (`token`, `relayDeviceSecret`, `relaySession.token` и `privateKey`)
-шифруются DPAPI для текущего пользователя Windows: копия профиля или бэкап
-не даёт доступа. Старый открытый конфиг читается и шифруется при первом
-сохранении. Если конфиг перенести на другой компьютер/пользователя, Bridge
-скажет об этом и создаст новый токен/сессию — прежние сопряжения перестанут
-работать. Остальные поля конфига можно править вручную:
-
-| Поле | По умолчанию | Что значит |
-| --- | --- | --- |
-| `outRetentionDays` | `30` | удалять файлы `Out` старше N дней; `0` — не чистить |
-| `secureFolders` | `true` | закрыть `Out`/`Processed` ACL (текущий пользователь + SYSTEM) |
-| `oneCGroup` | `""` | группа 1С, которой нужен доступ (`DOMAIN\Group`) |
-| `securedExtraDirs` | `[]` | дополнительные папки под тот же ACL (например, каталог `report.txt`) |
-| `allowLegacyPairToken` | `false` | разрешить сопряжение по общему токену (`/pair?token=`); в QR он всё равно не попадает |
-
-Старые конфиги (version 1) читаются без потерь: поля relay получают значения по
-умолчанию, повреждённая relay-сессия сбрасывается и создаётся заново.
+Конфиг создаётся автоматически в папке данных. Посмотреть и изменить его можно локально в окне программы; в README пример не приводим.
 
 ### Безопасность
 
@@ -745,7 +709,7 @@ curl -s http://127.0.0.1:8737/scan/phones -H "X-Scan-Key: <scanApiKey>"
 ### POST /pair
 
 ```bash
-curl -s -X POST http://192.168.1.200:8737/pair \
+curl -s -X POST http://<IP-ПК>:8737/pair \
   -H "X-Device-Id: <stable device id>" \
   -H "Content-Type: application/json" \
   -d '{"ticket":"pt1_<из QR>","device":"Pixel 7","platform":"android"}'
@@ -753,7 +717,7 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 
 ```json
 {"ok":true,"paired":true,"token":"<ТОКЕН ЭТОГО ТЕЛЕФОНА>",
- "device":{"id":"<device id>","id_short":"20abb35db61d","name":"Pixel 7","ip":"192.168.1.50",
+ "device":{"id":"<device id>","id_short":"20abb35db61d","name":"Pixel 7","ip":"<IP-телефона>",
            "platform":"android","paired_at":"...","last_seen_at":"...","legacy":false,
            "token_kind":"device"},
  "server":{"name":"ZnakScan Bridge","version":"1.2.9","port":8737,"api":1}}
@@ -783,7 +747,7 @@ true` в `config.json` и перезапуск.
 ### POST /pair по 6-значному коду
 
 ```bash
-curl -s -X POST http://192.168.1.200:8737/pair \
+curl -s -X POST http://<IP-ПК>:8737/pair \
   -H "X-Device-Id: <stable device id>" \
   -H "Content-Type: application/json" \
   -d '{"code":"123456","device":"Pixel 7","platform":"android"}'
@@ -803,8 +767,8 @@ curl -s -X POST http://192.168.1.200:8737/pair \
 ### GET /devices, POST /devices/{id}/revoke, POST /devices/revoke-all
 
 ```bash
-curl -s http://192.168.1.200:8737/devices -H "Authorization: Bearer <TOKEN>"
-curl -s -X POST http://192.168.1.200:8737/devices/20abb35db61d…/revoke \
+curl -s http://<IP-ПК>:8737/devices -H "Authorization: Bearer <TOKEN>"
+curl -s -X POST http://<IP-ПК>:8737/devices/20abb35db61d…/revoke \
   -H "Authorization: Bearer <TOKEN>"
 ```
 
@@ -827,7 +791,7 @@ curl -s -X POST http://192.168.1.200:8737/devices/20abb35db61d…/revoke \
 состояние. Это фоновая проверка для телефона.
 
 ```bash
-curl -s "http://192.168.1.200:8737/tasks?wait=25" -H "Authorization: Bearer <TOKEN>"
+curl -s "http://<IP-ПК>:8737/tasks?wait=25" -H "Authorization: Bearer <TOKEN>"
 ```
 
 ```json
@@ -850,7 +814,7 @@ curl -s "http://192.168.1.200:8737/tasks?wait=25" -H "Authorization: Bearer <TOK
 ### POST /tasks/{id}/claim
 
 ```bash
-curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../claim \
+curl -s -X POST http://<IP-ПК>:8737/tasks/pkg_.../claim \
   -H "Authorization: Bearer <TOKEN>" \
   -H "X-Device-Id: phone-A" \
   -H "X-Device-Name: %D0%9F%D1%80%D0%B8%D1%91%D0%BC%D0%BA%D0%B0%20%D0%98%D0%B2%D0%B0%D0%BD" \
@@ -876,7 +840,7 @@ curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../claim \
 сопряжённого клиента (в том числе «чужого» пакета).
 
 ```bash
-curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../release \
+curl -s -X POST http://<IP-ПК>:8737/tasks/pkg_.../release \
   -H "Authorization: Bearer <TOKEN>" -H "Content-Length: 0"
 ```
 
@@ -898,13 +862,13 @@ curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../release \
 принимаются `result`, `upload`), опционально `device`, `device_name`, `summary`.
 
 ```bash
-curl -s -X POST "http://192.168.1.200:8737/result?task_id=pkg_..." \
+curl -s -X POST "http://<IP-ПК>:8737/result?task_id=pkg_..." \
   -H "Authorization: Bearer <TOKEN>" \
   -F "file=@scan.csv;type=text/csv;filename=scan.csv"
 ```
 
 ```json
-{"ok":true,"saved":true,"path":"C:\\Users\\...\\Out\\result_task_20261128_001_20261128-103000.csv",
+{"ok":true,"saved":true,"path":"<папка Out>\\result_task_20261128_001_20261128-103000.csv",
  "name":"result_task_20261128_001_20261128-103000.csv","size":1234,
  "sha256":"...","task_id":"pkg_...","task":"task_20261128_001.csv","duplicate":false}
 ```
@@ -921,13 +885,13 @@ curl -s -X POST "http://192.168.1.200:8737/result?task_id=pkg_..." \
 ### POST /tasks/{id}/ack
 
 ```bash
-curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../ack \
+curl -s -X POST http://<IP-ПК>:8737/tasks/pkg_.../ack \
   -H "Authorization: Bearer <TOKEN>" -H "Content-Length: 0"
 ```
 
 ```json
 {"ok":true,"status":"done","task_id":"pkg_...","already_done":false,
- "processed_path":"C:\\Users\\...\\Processed\\task_20261128_001.csv","deleted":false}
+ "processed_path":"<папка Processed>\\task_20261128_001.csv","deleted":false}
 ```
 
 - Файл перемещается в `Processed` (с уникальным именем при совпадении) либо удаляется,
@@ -944,7 +908,7 @@ curl -s -X POST http://192.168.1.200:8737/tasks/pkg_.../ack \
 или поле `name`) и raw body (`--data-binary`).
 
 ```bash
-curl -s -X POST "http://192.168.1.200:8737/upload?name=passport%20code.png" \
+curl -s -X POST "http://<IP-ПК>:8737/upload?name=passport%20code.png" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: image/png" \
   --data-binary "@passport.png"
@@ -952,7 +916,7 @@ curl -s -X POST "http://192.168.1.200:8737/upload?name=passport%20code.png" \
 
 ```json
 {"ok":true,"saved":"upload_20261129_101500_passport_code.png",
- "path":"C:\\Users\\...\\Out\\upload_20261129_101500_passport_code.png",
+ "path":"<папка Out>\\upload_20261129_101500_passport_code.png",
  "size":34567,"sha256":"..."}
 ```
 
@@ -1113,10 +1077,10 @@ netsh advfirewall firewall add rule name="ZnakScan Bridge (8737)" dir=in action=
 Проверка с другого устройства:
 
 ```powershell
-curl.exe http://192.168.1.200:8737/health
+curl.exe http://<IP-ПК>:8737/health
 ```
 
-Если не открывается: `Test-NetConnection 192.168.1.200 -Port 8737` с телефона/другого ПК,
+Если не открывается: `Test-NetConnection <IP-ПК> -Port 8737` с телефона/другого ПК,
 проверьте IP (`ipconfig`), профиль сети и правило брандмауэра. При смене порта правило
 нужно добавить заново (кнопка в окне).
 

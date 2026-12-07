@@ -117,49 +117,17 @@ public sealed class ConfigStore
     }
 
     /// <summary>
-    /// «Отозвать все» by another name: rotates the shared legacy token and clears
-    /// the device list. Pairing a single phone does not call this.
+    /// Full reset: every paired phone and every stored internet session. Used only
+    /// by explicit administrator actions (<c>--reset-token</c>, «Отозвать все»);
+    /// the 6-digit code rotation does not call it.
     /// </summary>
-    public string RegenerateToken() => RevokeAllDevices();
-
-    /// <summary>
-    /// Full reset: every phone (including legacy ones), the shared token and the
-    /// stored internet sessions. Used only by explicit administrator actions
-    /// (`--reset-token`, «Отозвать все»); the 6-digit code rotation does not call it.
-    /// </summary>
-    public string ResetPairing()
+    public void ResetPairing()
     {
-        var token = TokenGenerator.Create();
         Update(c =>
         {
-            c.Token = token;
             c.PairedDevices.Clear();
             c.RelaySession = null;
             c.RelaySessions.Clear();
-        });
-        return token;
-    }
-
-    public void AddPair(string name, string ip, string? userAgent, string? platform)
-    {
-        Update(c =>
-        {
-            c.PairedDevices.RemoveAll(d =>
-                string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(d.Ip, ip, StringComparison.OrdinalIgnoreCase));
-
-            c.PairedDevices.Add(new PairedDevice
-            {
-                Name = string.IsNullOrWhiteSpace(name) ? "Устройство" : name.Trim(),
-                Ip = ip,
-                PairedAt = DateTimeOffset.UtcNow,
-                UserAgent = userAgent,
-                Platform = platform,
-                Legacy = true,
-            });
-
-            if (c.PairedDevices.Count > 20)
-                c.PairedDevices = c.PairedDevices.OrderByDescending(d => d.PairedAt).Take(20).ToList();
         });
     }
 
@@ -193,8 +161,8 @@ public sealed class ConfigStore
                     string.Equals(d.Name, cleanName, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(d.Ip, ip, StringComparison.OrdinalIgnoreCase));
 
-            // Upgrade a pre-1.2.7 record (no device id) instead of leaving a
-            // second «общий (устаревший)» row for the same phone.
+            // A pre-1.2.7 record had no device id: upgrade it instead of leaving
+            // a second row for the same phone.
             if (existing is null && id.Length > 0)
             {
                 existing = c.PairedDevices.FirstOrDefault(d =>
@@ -233,7 +201,6 @@ public sealed class ConfigStore
                 existing.Platform = platform ?? existing.Platform;
                 existing.TokenHash = hash;
                 existing.LastSeenAt = now;
-                existing.Legacy = false;
                 device = existing;
             }
 
@@ -265,19 +232,10 @@ public sealed class ConfigStore
         return true;
     }
 
-    /// <summary>
-    /// «Отозвать все»: removes every phone and rotates the shared legacy token, so
-    /// an old client that never got its own token is cut off too.
-    /// </summary>
-    public string RevokeAllDevices()
+    /// <summary>«Отозвать все»: removes every phone. Their tokens stop working at once.</summary>
+    public void RevokeAllDevices()
     {
-        var token = TokenGenerator.Create();
-        Update(c =>
-        {
-            c.Token = token;
-            c.PairedDevices.Clear();
-        });
-        return token;
+        Update(c => c.PairedDevices.Clear());
     }
 
     /// <summary>Updates «последняя активность» for a device; written at most once a minute.</summary>
@@ -334,14 +292,15 @@ public sealed class ConfigStore
     }
 
     /// <summary>
-    /// Device records from an older Bridge have no token hash: they are marked
-    /// <see cref="PairedDevice.Legacy"/> and keep working with the shared token.
-    /// Expired «previous token» hashes are dropped, duplicates by device id are
-    /// collapsed.
+    /// Device records from an older Bridge have no token hash and can no longer be
+    /// authenticated (the shared pairing token is gone): they are dropped so the
+    /// phone simply pairs again. Expired «previous token» hashes are dropped,
+    /// duplicates by device id are collapsed.
     /// </summary>
     private void NormalizeDevices(AppConfig c)
     {
         var now = DateTimeOffset.UtcNow;
+        var dropped = 0;
         var normalised = new List<PairedDevice>(c.PairedDevices.Count);
         foreach (var device in c.PairedDevices)
         {
@@ -353,7 +312,10 @@ public sealed class ConfigStore
             device.TokenHash ??= "";
             device.Ip ??= "";
             if (device.TokenHash.Length == 0)
-                device.Legacy = true;
+            {
+                dropped++;
+                continue;
+            }
 
             if (device.PreviousTokenUntil is { } until && until <= now)
             {
@@ -366,6 +328,9 @@ public sealed class ConfigStore
 
             normalised.Add(device);
         }
+
+        if (dropped > 0)
+            _warnings.Add("Удалены старые записи телефонов без персонального токена; сопрягите телефон заново по QR.");
 
         c.PairedDevices = normalised
             .GroupBy(d => d.Id.Length > 0 ? "id:" + d.Id.ToLowerInvariant() : "ip:" + d.Ip + "|" + d.Name.ToLowerInvariant())
@@ -395,7 +360,6 @@ public sealed class ConfigStore
 
     private static void ProtectSecrets(AppConfig c)
     {
-        c.Token = SecretProtector.Protect(c.Token);
         c.ScanApiKey = SecretProtector.Protect(c.ScanApiKey);
         c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret);
         if (!string.IsNullOrWhiteSpace(c.ErrorReportKey))
@@ -422,20 +386,6 @@ public sealed class ConfigStore
     /// </summary>
     private void UnprotectSecrets(AppConfig c)
     {
-        if (SecretProtector.IsProtected(c.Token))
-        {
-            if (SecretProtector.TryUnprotect(c.Token, out var token, out var error))
-            {
-                c.Token = token;
-            }
-            else
-            {
-                c.Token = "";
-                _warnings.Add($"Токен в config.json зашифрован для другого пользователя или компьютера ({error}). " +
-                              "Сгенерирован новый токен — телефон нужно сопрячь заново.");
-            }
-        }
-
         if (SecretProtector.IsProtected(c.ScanApiKey))
         {
             if (SecretProtector.TryUnprotect(c.ScanApiKey, out var scanKey, out var error))
@@ -561,14 +511,7 @@ public sealed class ConfigStore
             .Take(16)
             .ToList();
 
-        if (!TokenGenerator.IsWellFormed(c.Token))
-        {
-            c.Token = TokenGenerator.Create();
-            _warnings.Add("Токен отсутствовал или был повреждён; сгенерирован новый. Телефон нужно сопрячь заново.");
-        }
-
-        if (!TokenGenerator.IsWellFormed(c.ScanApiKey) ||
-            string.Equals(c.ScanApiKey, c.Token, StringComparison.Ordinal))
+        if (!TokenGenerator.IsWellFormed(c.ScanApiKey))
         {
             c.ScanApiKey = TokenGenerator.Create();
             _warnings.Add("Ключ локальной очереди сканов создан/обновлён (X-Scan-Key для 1С).");

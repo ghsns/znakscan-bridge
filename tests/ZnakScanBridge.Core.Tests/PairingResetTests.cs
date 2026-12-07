@@ -5,14 +5,13 @@ namespace ZnakScanBridge.Core.Tests;
 public sealed class PairingResetTests
 {
     [Fact]
-    public void ResetPairing_IssuesNewTokenAndClearsDevicesAndRelaySession()
+    public void ResetPairing_ClearsDevicesAndRelaySessions()
     {
         using var temp = new TempDir();
         var store = new ConfigStore(temp.Combine("config.json"), temp.Path);
         store.Load();
 
-        var oldToken = store.Current.Token;
-        store.AddPair("Pixel 7", "192.168.1.10", "test-agent", "android");
+        store.PairDevice("id-pixel-7", "Pixel 7", "192.168.1.10", "test-agent", "android");
 
         var keys = RelayCrypto.CreateKeyPair();
         var now = DateTimeOffset.UtcNow;
@@ -32,12 +31,8 @@ public sealed class PairingResetTests
         Assert.Single(store.Current.PairedDevices);
         Assert.Single(store.Current.RelaySessions);
 
-        var newToken = store.ResetPairing();
+        store.ResetPairing();
 
-        Assert.NotEqual(oldToken, newToken);
-        Assert.Equal(newToken, store.Current.Token);
-        Assert.True(TokenGenerator.IsWellFormed(newToken));
-        Assert.False(TokenGenerator.FixedTimeEquals(oldToken, store.Current.Token));
         Assert.Empty(store.Current.PairedDevices);
         Assert.Empty(store.Current.RelaySessions);
     }
@@ -54,8 +49,6 @@ public sealed class PairingResetTests
         // LAN auto-discovery is on by default; relay fast window is 3 minutes.
         Assert.True(store.Current.LanDiscoveryEnabled);
         Assert.Equal(3, store.Current.RelayQrFastMinutes);
-        // The master token in a QR is off for new installations.
-        Assert.False(store.Current.AllowLegacyPairToken);
 
         store.Update(c => c.RelayQrFastMinutes = 999);
         Assert.Equal(60, store.Current.RelayQrFastMinutes);

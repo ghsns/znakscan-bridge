@@ -187,7 +187,7 @@ public sealed class PortableMigrationTests
             c.ProcessedDir = oldProcessed;
         });
         var sourceConfigBefore = File.ReadAllText(store.ConfigPath);
-        var tokenBefore = store.Current.Token;
+        var keyBefore = store.Current.ScanApiKey;
 
         var target = temp.Combine("portable");
         var result = PortableMigration.Apply(source, target, store.Current, moveFiles: false, out var error);
@@ -205,7 +205,7 @@ public sealed class PortableMigrationTests
         Assert.True(Directory.Exists(reloaded.ProcessedDir));
 
         // DPAPI secrets survive the copy (same Windows user).
-        Assert.Equal(tokenBefore, reloaded.Token);
+        Assert.Equal(keyBefore, reloaded.ScanApiKey);
 
         // The old config is only read, never written.
         Assert.Equal(sourceConfigBefore, File.ReadAllText(store.ConfigPath));

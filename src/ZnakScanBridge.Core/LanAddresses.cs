@@ -126,12 +126,6 @@ public static class LanAddresses
 
     public static string PrimaryHost() => GetLanAddresses().FirstOrDefault()?.Address ?? "127.0.0.1";
 
-    public static string BuildPairUrl(string host, int port, string token)
-    {
-        var h = host.Contains(':') && !host.StartsWith('[') ? $"[{host}]" : host;
-        return $"http://{h}:{port}/pair?token={Uri.EscapeDataString(token)}";
-    }
-
     /// <summary>
     /// QR link for the one-time pairing ticket. The master token never appears here:
     /// <c>?c=</c> is a short-lived single-use secret (<see cref="PairingTicket"/>).

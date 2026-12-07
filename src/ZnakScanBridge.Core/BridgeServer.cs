@@ -40,6 +40,7 @@ public sealed class BridgeServer : IDisposable
     private readonly bool _ownsTicket;
     private readonly TransferActivity _activity;
     private readonly ScanQueueStore _scans;
+    private readonly RelayService? _relay;
 
     private HttpListener? _listener;
     private CancellationTokenSource? _shutdown;
@@ -58,7 +59,8 @@ public sealed class BridgeServer : IDisposable
         TransferActivity? activity = null,
         PairingCode? pairingCode = null,
         PairingTicket? pairingTicket = null,
-        ScanQueueStore? scanQueue = null)
+        ScanQueueStore? scanQueue = null,
+        RelayService? relay = null)
     {
         _config = config;
         _tasks = tasks;
@@ -81,6 +83,7 @@ public sealed class BridgeServer : IDisposable
         _ownsPairingCode = pairingCode is null;
         _ticket = pairingTicket ?? new PairingTicket();
         _ownsTicket = pairingTicket is null;
+        _relay = relay;
     }
 
     public event Action? StateChanged;
@@ -456,6 +459,26 @@ public sealed class BridgeServer : IDisposable
                     latest_id = scanState.LatestId,
                     next_id = scanState.NextId,
                 }).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/admin/relay/phones" ||
+                path.StartsWith("/admin/relay/phones/", StringComparison.Ordinal))
+            {
+                if (!IsLoopbackRequest(context))
+                {
+                    _ops.Add("relay.admin", "admin API с нелокального адреса", ip, false);
+                    _log.Warn($"Отклонён запрос к admin API с нелокального адреса {ip} ({method} {path}).");
+                    await WriteJsonAsync(context, 403, new
+                    {
+                        ok = false,
+                        error = "loopback_only",
+                        detail = "relay admin API is available only on 127.0.0.1/::1",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                await HandleAdminRelayAsync(context, ip, method, path).ConfigureAwait(false);
                 return;
             }
 
@@ -1033,10 +1056,10 @@ public sealed class BridgeServer : IDisposable
     }
 
     /// <summary>
-    /// Relay is usable when there is a valid HTTP(S) address and any relay    /// credentials: the legacy shared <c>X-Bridge-Key</c> (v1), the per-device
-    /// secret (v2) or at least one stored v2 session with its keys. Sessions and
-    /// the device secret are protected by DPAPI at rest; no secret is returned —
-    /// only the flag.
+    /// Relay is usable when there is a valid HTTP(S) address plus any relay
+    /// credentials: the relay v1 <c>X-Bridge-Key</c>, the per-device secret (v2) or
+    /// at least one stored v2 session with its keys. Sessions and the device secret
+    /// are protected by DPAPI at rest; no secret is returned — only the flag.
     /// </summary>
     internal static bool IsRelayConfigured(AppConfig cfg)
     {
@@ -1596,36 +1619,13 @@ public sealed class BridgeServer : IDisposable
         }
         else
         {
-            // The QR of Bridge ≤ 1.2.8 carried the shared master token — a permanent
-            // password that survived a device revoke. Off unless explicitly allowed.
-            var token = context.Request.QueryString["token"];
-            if (!_config.Current.AllowLegacyPairToken)
-            {
-                _ops.Add("pair", "ссылка с постоянным токеном отклонена (legacy выключен)", ip, false);
-                await WritePairErrorAsync(context, 403, "pair_legacy_disabled",
-                    "legacy pairing with the shared token is disabled",
-                    "Старая ссылка с постоянным токеном больше не действует. Отсканируйте новый QR из окна программы на компьютере.").ConfigureAwait(false);
-                return;
-            }
-
-            if (!TokenGenerator.FixedTimeEquals(_config.Current.Token, token))
-            {
-                _auth.RegisterFailure(ip);
-                _ops.Add("pair", "неверная ссылка сопряжения", ip, false);
-                _log.Warn($"Неудачная попытка сопряжения с {ip}.");
-
-                if (WantsJson(context))
-                {
-                    await WriteJsonAsync(context, 403, new { ok = false, error = "invalid_token" }).ConfigureAwait(false);
-                }
-                else
-                {
-                    await WriteHtmlAsync(context, 403, PairPage(false, "", 0)).ConfigureAwait(false);
-                }
-                return;
-            }
-
-            _auth.Reset(ip);
+            // Manual pairing uses the 6-digit code (POST /pair) or a one-time ticket.
+            // The QR of old Bridges carried a permanent shared token; that path is gone.
+            _ops.Add("pair", "ссылка сопряжения без одноразового QR отклонена", ip, false);
+            await WritePairErrorAsync(context, 403, "invalid_link",
+                "scan a fresh QR from the Bridge window",
+                "Ссылка устарела. Отсканируйте новый QR из окна программы на компьютере.").ConfigureAwait(false);
+            return;
         }
 
         var userAgent = context.Request.UserAgent;
@@ -1790,8 +1790,6 @@ public sealed class BridgeServer : IDisposable
         platform = device.Platform,
         paired_at = device.PairedAt,
         last_seen_at = device.LastSeenAt,
-        legacy = device.Legacy,
-        token_kind = device.Legacy ? "shared" : "device",
     };
 
     private object ServerDto() => new
@@ -1814,7 +1812,6 @@ public sealed class BridgeServer : IDisposable
     private async Task HandlePairPostAsync(HttpListenerContext context, string ip)
     {
         string? ticket = context.Request.QueryString[PairingTicket.QueryKey];
-        string? token = context.Request.QueryString["token"];
         string? code = context.Request.QueryString["code"];
         string? device = null;
         string? platform = null;
@@ -1833,8 +1830,6 @@ public sealed class BridgeServer : IDisposable
                 {
                     if (doc.RootElement.TryGetProperty("ticket", out var tk) && tk.ValueKind == JsonValueKind.String)
                         ticket = tk.GetString();
-                    if (doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String)
-                        token = t.GetString();
                     if (doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String)
                         code = c.GetString();
                     if (doc.RootElement.TryGetProperty("device", out var d) && d.ValueKind == JsonValueKind.String)
@@ -1899,9 +1894,8 @@ public sealed class BridgeServer : IDisposable
             return;
         }
 
-        // Shared token (QR link / Bearer) or a phone's own token (re-pair after
-        // the upgrade). Existing phones that ignore the issued token keep using the
-        // shared one — that is the compatibility path.
+        // A phone that already has its own token (re-pair after an upgrade). The
+        // token must match a paired device; an unknown one is rejected.
         if (_auth.IsBlocked(ip))
         {
             await WriteJsonAsync(context, 429, new { ok = false, error = "rate_limited", detail = "too many failed attempts" }).ConfigureAwait(false);
@@ -1909,42 +1903,27 @@ public sealed class BridgeServer : IDisposable
         }
 
         var cfg = _config.Current;
-        var isShared = TokenGenerator.FixedTimeEquals(cfg.Token, token);
-        if (isShared && !cfg.AllowLegacyPairToken)
+        var token = BearerToken(context);
+        var presented = DeviceTokens.CleanId(context.Request.Headers["X-Device-Id"]);
+        PairedDevice? tokenDevice = null;
+        foreach (var candidate in cfg.PairedDevices)
         {
-            _ops.Add("pair", "сопряжение по постоянному токену отклонено (legacy выключен)", ip, false);
-            await WriteJsonAsync(context, 403, new
-            {
-                ok = false,
-                error = "pair_legacy_disabled",
-                detail = "legacy pairing with the shared token is disabled; scan the QR with a ticket (c=)",
-            }).ConfigureAwait(false);
+            if (DeviceTokens.Verify(candidate.TokenHash, token) ||
+                DeviceTokens.VerifyPrevious(candidate, token, DateTimeOffset.UtcNow))
+                tokenDevice = candidate;
+        }
+
+        if (tokenDevice is not null && tokenDevice.Id.Length > 0 && presented.Length > 0 &&
+            !string.Equals(tokenDevice.Id, presented, StringComparison.OrdinalIgnoreCase))
+        {
+            _auth.RegisterFailure(ip);
+            _ops.Add("pair", "токен предъявлен с чужим device id", ip, false,
+                DeviceTokens.ShortId(presented));
+            await WriteJsonAsync(context, 403, new { ok = false, error = "device_mismatch" }).ConfigureAwait(false);
             return;
         }
 
-        PairedDevice? tokenDevice = null;
-        if (!isShared)
-        {
-            var presented = DeviceTokens.CleanId(context.Request.Headers["X-Device-Id"]);
-            foreach (var candidate in cfg.PairedDevices)
-            {
-                if (DeviceTokens.Verify(candidate.TokenHash, token) ||
-                    DeviceTokens.VerifyPrevious(candidate, token, DateTimeOffset.UtcNow))
-                    tokenDevice = candidate;
-            }
-
-            if (tokenDevice is not null && tokenDevice.Id.Length > 0 && presented.Length > 0 &&
-                !string.Equals(tokenDevice.Id, presented, StringComparison.OrdinalIgnoreCase))
-            {
-                _auth.RegisterFailure(ip);
-                _ops.Add("pair", "токен предъявлен с чужим device id", ip, false,
-                    DeviceTokens.ShortId(presented));
-                await WriteJsonAsync(context, 403, new { ok = false, error = "device_mismatch" }).ConfigureAwait(false);
-                return;
-            }
-        }
-
-        if (!isShared && tokenDevice is null)
+        if (tokenDevice is null)
         {
             _auth.RegisterFailure(ip);
             _ops.Add("pair", "неверный токен", ip, false);
@@ -2125,7 +2104,7 @@ public sealed class BridgeServer : IDisposable
         }
 
         // A bound token owns the claim, no matter what body/header name the client
-        // sends. The legacy shared token has no binding, so fall back to its input.
+        // sends. A record without an id falls back to the request input.
         device = auth?.DeviceId is { Length: > 0 } bound
             ? bound
             : CleanDeviceName(device ?? ip);
@@ -2567,6 +2546,278 @@ public sealed class BridgeServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// Loopback-only admin API for internet-mode phones. It is intentionally not
+    /// reachable from the LAN and needs no key: only the PC running the Bridge can
+    /// call it, exactly like the local window.
+    /// </summary>
+    private async Task HandleAdminRelayAsync(HttpListenerContext context, string ip, string method, string path)
+    {
+        if (_relay is null)
+        {
+            await WriteJsonAsync(context, 500, new { ok = false, error = "relay_unavailable" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (path == "/admin/relay/phones")
+        {
+            if (method == "GET")
+            {
+                var relayEnabled = _config.Current.RelayEnabled;
+                var phones = _relay.Phones
+                    .Select(p => AdminPhoneDto(p, p.CodeUsed, relayEnabled))
+                    .ToArray();
+                await WriteJsonAsync(context, 200, new { ok = true, phones }).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "POST")
+            {
+                await AdminAddRelayPhoneAsync(context, ip).ConfigureAwait(false);
+                return;
+            }
+
+            await MethodNotAllowedAsync(context, "GET, POST").ConfigureAwait(false);
+            return;
+        }
+
+        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length is 4 or 5 && segments[0] == "admin" && segments[1] == "relay" &&
+            segments[2] == "phones")
+        {
+            var sid = Uri.UnescapeDataString(segments[3]);
+            if (segments.Length == 4)
+            {
+                if (method != "DELETE")
+                {
+                    await MethodNotAllowedAsync(context, "DELETE").ConfigureAwait(false);
+                    return;
+                }
+
+                await AdminDeleteRelayPhoneAsync(context, ip, sid).ConfigureAwait(false);
+                return;
+            }
+
+            if (segments[4] == "reissue")
+            {
+                if (method != "POST")
+                {
+                    await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false);
+                    return;
+                }
+
+                await AdminReissueRelayPhoneAsync(context, ip, sid).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await WriteJsonAsync(context, 404, new { ok = false, error = "not_found" }).ConfigureAwait(false);
+    }
+
+    private async Task AdminAddRelayPhoneAsync(HttpListenerContext context, string ip)
+    {
+        var (ok, name, error) = await ReadAdminPhoneBodyAsync(context).ConfigureAwait(false);
+        if (!ok)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error, detail = "body must be {\"name\":\"…\"}" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (_config.Current.RelaySessions.Count >= RelayDefaults.MaxPhones)
+        {
+            await WriteJsonAsync(context, 409, new
+            {
+                ok = false,
+                error = "phone_limit",
+                detail = $"no more than {RelayDefaults.MaxPhones} phones",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            var phone = await _relay!.AddPhoneAsync(name).ConfigureAwait(false);
+            var qr = _relay.BuildQrPayload(phone.Sid);
+            if (string.IsNullOrWhiteSpace(qr))
+                throw new InvalidOperationException("QR payload is not available for the new session");
+
+            var dto = AdminPhoneBrief(phone, phone.CodeUsed, _config.Current.RelayEnabled);
+            dto["qr_base64"] = Convert.ToBase64String(QrPng.Create(qr));
+            _ops.Add("relay.admin", $"admin API: добавлен телефон «{phone.Name}»", ip, true);
+            await WriteJsonAsync(context, 200, new { ok = true, phone = dto }).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await WriteJsonAsync(context, 409, new
+            {
+                ok = false,
+                error = "phone_limit",
+                detail = ex.Message,
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Error("Admin API: не удалось добавить телефон", ex);
+            await WriteJsonAsync(context, 500, new { ok = false, error = "relay_error" }).ConfigureAwait(false);
+        }
+    }
+
+    private async Task AdminDeleteRelayPhoneAsync(HttpListenerContext context, string ip, string sid)
+    {
+        try
+        {
+            if (!await _relay!.RemoveSessionAsync(sid).ConfigureAwait(false))
+            {
+                await WriteJsonAsync(context, 404, new { ok = false, error = "not_found" }).ConfigureAwait(false);
+                return;
+            }
+
+            _ops.Add("relay.admin", $"admin API: телефон {ShortSid(sid)} удалён", ip, true);
+            await WriteJsonAsync(context, 200, new { ok = true }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Error("Admin API: не удалось удалить телефон", ex);
+            await WriteJsonAsync(context, 500, new { ok = false, error = "relay_error" }).ConfigureAwait(false);
+        }
+    }
+
+    private async Task AdminReissueRelayPhoneAsync(HttpListenerContext context, string ip, string sid)
+    {
+        var existing = _relay!.Phones.FirstOrDefault(p =>
+            string.Equals(p.Sid, sid, StringComparison.Ordinal));
+        if (existing is null)
+        {
+            await WriteJsonAsync(context, 404, new { ok = false, error = "not_found" }).ConfigureAwait(false);
+            return;
+        }
+
+        var disconnected = existing.Status.State == RelayState.Connected;
+        try
+        {
+            var renewed = await _relay.RegenerateSessionAsync(sid).ConfigureAwait(false);
+            var qr = _relay.BuildQrPayload(renewed.Sid);
+            if (string.IsNullOrWhiteSpace(qr))
+                throw new InvalidOperationException("QR payload is not available for the new session");
+
+            var dto = AdminPhoneBrief(renewed, renewed.CodeUsed, _config.Current.RelayEnabled);
+            dto["qr_base64"] = Convert.ToBase64String(QrPng.Create(qr));
+            dto["disconnected"] = disconnected;
+            _ops.Add("relay.admin",
+                $"admin API: код телефона «{renewed.Name}» перевыпущен" +
+                (disconnected ? " (телефон был на связи)" : ""), ip, true);
+            await WriteJsonAsync(context, 200, new { ok = true, phone = dto }).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            await WriteJsonAsync(context, 404, new { ok = false, error = "not_found" }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Error("Admin API: не удалось перевыпустить код", ex);
+            await WriteJsonAsync(context, 500, new { ok = false, error = "relay_error" }).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<(bool Ok, string? Name, string Error)> ReadAdminPhoneBodyAsync(
+        HttpListenerContext context)
+    {
+        if (context.Request.ContentLength64 <= 0)
+            return (true, null, "");
+
+        var body = await MultipartFormParser.ReadBodyAsync(
+            context.Request.InputStream,
+            context.Request.ContentLength64,
+            8 * 1024).ConfigureAwait(false);
+        body = TrimBom(body);
+        if (body.Length == 0)
+            return (true, null, "");
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return (false, null, "bad_body");
+
+            if (!doc.RootElement.TryGetProperty("name", out var nameElement) ||
+                nameElement.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                return (true, null, "");
+
+            if (nameElement.ValueKind != JsonValueKind.String)
+                return (false, null, "bad_body");
+
+            var name = (nameElement.GetString() ?? "").Trim();
+            return (true, name.Length == 0 ? null : name, "");
+        }
+        catch (JsonException)
+        {
+            return (false, null, "bad_json");
+        }
+    }
+
+    private static Dictionary<string, object?> AdminPhoneBrief(
+        RelayPhone phone, bool codeUsed, bool relayEnabled)
+    {
+        var status = phone.Status;
+        return new Dictionary<string, object?>
+        {
+            ["sid"] = phone.Sid,
+            ["name"] = phone.Name,
+            ["code"] = codeUsed ? "" : FormatRelayCode(status.ShortCode),
+            ["code_used"] = codeUsed,
+            ["status"] = RelayStatusCode(status.State, relayEnabled),
+            ["sas"] = string.IsNullOrWhiteSpace(status.Sas) ? null : status.Sas,
+            ["expires_at"] = phone.ExpiresAt,
+        };
+    }
+
+    private static Dictionary<string, object?> AdminPhoneDto(
+        RelayPhone phone, bool codeUsed, bool relayEnabled)
+    {
+        var status = phone.Status;
+        var dto = AdminPhoneBrief(phone, codeUsed, relayEnabled);
+        dto["last_transfer_at"] = status.LastTransferAt;
+        dto["last_transfer_name"] = status.LastTransferName;
+        dto["last_transfer_direction"] = status.LastTransferDirection;
+        dto["queued"] = status.Queued;
+        dto["paused"] = status.Paused;
+        dto["traffic"] = new
+        {
+            total_requests = phone.Traffic.TotalRequests,
+            total_bytes = phone.Traffic.TotalBytes,
+            hour_requests = phone.Traffic.HourRequests,
+            hour_bytes = phone.Traffic.HourBytes,
+            minute_requests = phone.Traffic.MinuteRequests,
+            minute_bytes = phone.Traffic.MinuteBytes,
+        };
+        return dto;
+    }
+
+    private static string RelayStatusCode(RelayState state, bool relayEnabled)
+    {
+        if (!relayEnabled)
+            return "disabled";
+
+        return state switch
+        {
+            RelayState.Connected => "connected",
+            RelayState.WaitingPhone => "waiting",
+            RelayState.Starting => "starting",
+            RelayState.Error => "error",
+            RelayState.Expired => "expired",
+            _ => "disabled",
+        };
+    }
+
+    private static string FormatRelayCode(string? value)
+    {
+        var code = (value ?? "").Trim().ToUpperInvariant().Replace("-", "").Replace(" ", "");
+        return code.Length == 8 ? $"{code[..4]}-{code[4..]}" : code;
+    }
+
+    private static string ShortSid(string sid) =>
+        sid.Length <= 8 ? sid : sid[..8] + "…";
+
     private async Task HandleDevicesAsync(HttpListenerContext context)
     {
         var cfg = _config.Current;
@@ -2574,8 +2825,6 @@ public sealed class BridgeServer : IDisposable
         {
             ok = true,
             count = cfg.PairedDevices.Count,
-            shared_token_enabled = true,
-            legacy_pair_token = cfg.AllowLegacyPairToken,
             devices = cfg.PairedDevices.Select(DeviceDto).ToArray(),
         }).ConfigureAwait(false);
     }
@@ -2618,13 +2867,12 @@ public sealed class BridgeServer : IDisposable
         // A photo of the QR must not survive «Отозвать все».
         try { _ticket.Revoke(); } catch { /* UI subscriber */ }
         _ops.Add("device.revoke", $"отозваны все устройства ({count})", ip, true);
-        _log.Info($"Отозваны все устройства ({count}); освобождено заданий — {released}; перевыпущен QR и общий токен.");
+        _log.Info($"Отозваны все устройства ({count}); освобождено заданий — {released}; перевыпущен QR.");
         await WriteJsonAsync(context, 200, new
         {
             ok = true,
             revoked = count,
             released_tasks = released,
-            shared_token_rotated = true,
             ticket_rotated = true,
         }).ConfigureAwait(false);
     }
@@ -2674,7 +2922,6 @@ public sealed class BridgeServer : IDisposable
                 platform = d.Platform,
                 paired_at = d.PairedAt,
                 last_seen_at = d.LastSeenAt,
-                legacy = d.Legacy,
             }).ToArray(),
             recent = _ops.Snapshot(30).Select(o => new
             {
@@ -2721,14 +2968,6 @@ public sealed class BridgeServer : IDisposable
         var cfg = _config.Current;
         var presentedId = DeviceTokens.CleanId(context.Request.Headers["X-Device-Id"]);
 
-        // The shared token of an old config: kept working so already paired phones
-        // do not drop off, but it gives access to every device (marked «legacy» in UI).
-        if (TokenGenerator.FixedTimeEquals(cfg.Token, token))
-        {
-            _auth.Reset(ip);
-            return new AuthResult(null, SharedToken: true);
-        }
-
         // Per-device token: constant-time comparison of the SHA-256 hashes. No early
         // exit, so the number of paired devices does not leak through timing.
         var now = DateTimeOffset.UtcNow;
@@ -2762,7 +3001,7 @@ public sealed class BridgeServer : IDisposable
 
             _config.TouchDevice(matched.Id);
             _auth.Reset(ip);
-            return new AuthResult(matched.Id.Length > 0 ? matched.Id : presentedId, SharedToken: false);
+            return new AuthResult(matched.Id.Length > 0 ? matched.Id : presentedId);
         }
 
         _auth.RegisterFailure(ip);
@@ -2773,11 +3012,8 @@ public sealed class BridgeServer : IDisposable
         return null;
     }
 
-    /// <summary>
-    /// Identity proven by the request token. <see cref="DeviceId"/> is null for the
-    /// legacy shared token (which has no per-device binding).
-    /// </summary>
-    private sealed record AuthResult(string? DeviceId, bool SharedToken);
+    /// <summary>Identity proven by the request's per-device bearer token.</summary>
+    private sealed record AuthResult(string? DeviceId);
 
     private static object TaskDto(PackageView v) => new
     {
@@ -2931,7 +3167,7 @@ public sealed class BridgeServer : IDisposable
 
     /// <summary>
     /// Claim owner for ack/release. A token-bound device id wins (the token proved
-    /// it); for the legacy shared token the same header/body/address order as
+    /// it); otherwise the same header/body/address order as
     /// <see cref="HandleClaimAsync"/> is used, so only the real claimer matches.
     /// </summary>
     private static string ResolveClaimOwner(

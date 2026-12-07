@@ -157,7 +157,7 @@ internal sealed class CliOptions
           --minimized            запуск свёрнутым в трей
           --run-seconds <число>  выйти автоматически через N секунд (headless и GUI)
           --send-task <файл>     отправить CSV/JSON в очередь заданий и выйти
-          --reset-token          сгенерировать новый токен при запуске
+          --reset-token          отозвать все телефоны и интернет-сессии при запуске
           --show-scan-key        показать X-Scan-Key для обработки 1С и выйти
           --print-scan-settings <файл.json>
                                  записать адрес и ключ скана для 1С в JSON и выйти

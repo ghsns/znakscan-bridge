@@ -131,7 +131,7 @@ internal static class Diagnostics
         sb.AppendLine("  processed: " + Mask(config.ProcessedDir));
         sb.AppendLine("  config: " + Mask(configPath));
         sb.AppendLine();
-        sb.AppendLine("Ключи (Token, RelayBridgeKey, RelayDeviceSecret) и имена");
+        sb.AppendLine("Ключи (ScanApiKey, RelayBridgeKey, RelayDeviceSecret) и имена");
         sb.AppendLine("подключённых устройств в отчёт не включаются.");
         return sb.ToString();
     }

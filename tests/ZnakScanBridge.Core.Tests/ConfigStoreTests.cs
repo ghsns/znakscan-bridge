@@ -5,14 +5,15 @@ namespace ZnakScanBridge.Core.Tests;
 public sealed class ConfigStoreTests
 {
     [Fact]
-    public void Load_CreatesDefaultsAndToken()
+    public void Load_CreatesDefaultsAndScanKey()
     {
         using var temp = new TempDir();
         var store = new ConfigStore(temp.Combine("config.json"), temp.Path);
         var cfg = store.Load();
 
         Assert.True(store.CreatedNew);
-        Assert.True(TokenGenerator.IsWellFormed(cfg.Token));
+        Assert.True(TokenGenerator.IsWellFormed(cfg.ScanApiKey));
+        Assert.Empty(cfg.PairedDevices);
         // Created lazily by RelayService when internet mode starts, not on every load.
         Assert.Equal("", cfg.RelayDeviceSecret);
         Assert.Equal(8737, cfg.Port);
@@ -26,11 +27,11 @@ public sealed class ConfigStoreTests
     }
 
     [Fact]
-    public void SaveAndReload_KeepsTokenPortAndFolders()
+    public void SaveAndReload_KeepsPortAndFolders()
     {
         using var temp = new TempDir();
         var store = new ConfigStore(temp.Combine("config.json"), temp.Path);
-        var first = store.Load();
+        store.Load();
 
         store.Update(c =>
         {
@@ -45,7 +46,6 @@ public sealed class ConfigStoreTests
         var second = secondStore.Load();
 
         Assert.False(secondStore.CreatedNew);
-        Assert.Equal(first.Token, second.Token);
         Assert.Equal(9911, second.Port);
         Assert.Equal(temp.Combine("CustomIn"), second.InDir);
         Assert.Equal(temp.Combine("CustomOut"), second.OutDir);
@@ -54,7 +54,7 @@ public sealed class ConfigStoreTests
     }
 
     [Fact]
-    public void CorruptConfig_IsBackedUpAndNewTokenGenerated()
+    public void CorruptConfig_IsBackedUpAndDefaultsCreated()
     {
         using var temp = new TempDir();
         var path = temp.Combine("config.json");
@@ -64,7 +64,7 @@ public sealed class ConfigStoreTests
         var cfg = store.Load();
 
         Assert.True(store.CreatedNew);
-        Assert.True(TokenGenerator.IsWellFormed(cfg.Token));
+        Assert.True(TokenGenerator.IsWellFormed(cfg.ScanApiKey));
         Assert.Contains(store.Warnings, w => w.Contains("повреждён", StringComparison.OrdinalIgnoreCase));
         Assert.Single(Directory.GetFiles(temp.Path, "config.bad-*.json"));
     }
@@ -79,8 +79,8 @@ public sealed class ConfigStoreTests
         AppConfig? observed = null;
         store.Changed += cfg => observed = cfg;
 
-        store.AddPair("Pixel 7", "192.168.1.50", "UA", "android");
-        store.AddPair("Pixel 7", "192.168.1.50", "UA2", "android");
+        store.PairDevice("id-pixel-7", "Pixel 7", "192.168.1.50", "UA", "android");
+        store.PairDevice("id-pixel-7", "Pixel 7", "192.168.1.50", "UA2", "android");
 
         Assert.NotNull(observed);
         Assert.Single(store.Current.PairedDevices);
@@ -88,18 +88,17 @@ public sealed class ConfigStoreTests
     }
 
     [Fact]
-    public void RegenerateToken_ChangesTokenAndClearsDevices()
+    public void ResetPairing_ClearsDevices()
     {
         using var temp = new TempDir();
         var store = new ConfigStore(temp.Combine("config.json"), temp.Path);
-        var before = store.Load();
-        store.AddPair("Phone", "192.168.0.2", null, null);
+        store.Load();
+        var (device, _) = store.PairDevice("id-phone", "Phone", "192.168.0.2", null, null);
 
-        var token = store.RegenerateToken();
+        store.ResetPairing();
 
-        Assert.NotEqual(before.Token, token);
         Assert.Empty(store.Current.PairedDevices);
-        Assert.Equal(token, store.Current.Token);
+        Assert.Equal("id-phone", device.Id);
     }
 
     [Fact]

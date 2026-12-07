@@ -9,7 +9,7 @@ namespace ZnakScanBridge.Core.Tests;
 /// <summary>
 /// One Bridge, several phones: each pairing gets its own bearer token, only its
 /// SHA-256 is stored, a token is bound to its device id and can be revoked without
-/// touching the other phones. The old shared token keeps working.
+/// touching the other phones.
 /// </summary>
 public sealed class DeviceTokenTests : IDisposable
 {
@@ -54,8 +54,8 @@ public sealed class DeviceTokenTests : IDisposable
         _temp.Dispose();
     }
 
-    private static string PairBody(string token, string device) =>
-        JsonSerializer.Serialize(new { token, device, platform = "android" });
+    private static string PairBody(string device) =>
+        JsonSerializer.Serialize(new { device, platform = "android" });
 
     private async Task<(string Token, string DeviceId)> PairAsync(string deviceId, string name)
     {
@@ -145,33 +145,12 @@ public sealed class DeviceTokenTests : IDisposable
     }
 
     [Fact]
-    public async Task LegacySharedToken_StillWorks_AndOldDevicesAreMarkedLegacy()
-    {
-        _config.Update(c => c.PairedDevices.Add(new PairedDevice
-        {
-            Name = "OldPhone",
-            Ip = "10.0.0.9",
-            PairedAt = DateTimeOffset.UtcNow.AddDays(-3),
-        }));
-
-        var shared = _config.Current.Token;
-        var response = await _anon.SendAsync(Request(HttpMethod.Get, "status", shared));
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        var devices = doc.RootElement.GetProperty("paired_devices").EnumerateArray().ToArray();
-        var legacy = Assert.Single(devices);
-        Assert.True(legacy.GetProperty("legacy").GetBoolean());
-        Assert.Equal("OldPhone", legacy.GetProperty("name").GetString());
-    }
-
-    [Fact]
     public async Task RePairWithOwnToken_DoesNotRotate()
     {
         var phone = await PairAsync("id-phone-a", "Phone A");
         var hashBefore = _config.Current.PairedDevices.Single().TokenHash;
 
-        using var content = new StringContent(PairBody(phone.Token, "Phone A"), Encoding.UTF8,
+        using var content = new StringContent(PairBody("Phone A"), Encoding.UTF8,
             "application/json");
         using var request = new HttpRequestMessage(HttpMethod.Post, "pair") { Content = content };
         request.Headers.Add("X-Device-Id", "id-phone-a");
@@ -223,8 +202,8 @@ public sealed class DeviceTokenTests : IDisposable
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var device = doc.RootElement.GetProperty("devices").EnumerateArray().Single();
         Assert.Equal("id-phone-a-v", device.GetProperty("id_short").GetString());
-        Assert.Equal("device", device.GetProperty("token_kind").GetString());
-        Assert.False(device.GetProperty("legacy").GetBoolean());
+        Assert.False(device.TryGetProperty("token_kind", out _));
+        Assert.False(device.TryGetProperty("legacy", out _));
     }
 
     [Fact]
@@ -244,7 +223,7 @@ public sealed class DeviceTokenTests : IDisposable
     }
 
     [Fact]
-    public async Task LegacyRecord_IsUpgradedInPlace_NotDuplicated()
+    public async Task TokenlessLegacyRecord_IsDropped_AndPhonePairsAgain()
     {
         _config.Update(c => c.PairedDevices.Add(new PairedDevice
         {
@@ -257,8 +236,8 @@ public sealed class DeviceTokenTests : IDisposable
 
         var device = Assert.Single(_config.Current.PairedDevices);
         Assert.Equal("id-old-phone", device.Id);
-        Assert.False(device.Legacy);
         Assert.True(DeviceTokens.Verify(device.TokenHash, phone.Token));
+        Assert.Contains(_config.Warnings, w => w.Contains("без персонального токена", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -269,7 +248,6 @@ public sealed class DeviceTokenTests : IDisposable
 
         var log = string.Join("\n", _log.Tail(400));
         Assert.DoesNotContain(phone.Token, log);
-        Assert.DoesNotContain(_config.Current.Token, log);
         Assert.Contains("id-phone-a-v", log);
     }
 

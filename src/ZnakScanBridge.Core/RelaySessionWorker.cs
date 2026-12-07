@@ -90,6 +90,12 @@ public sealed class RelaySessionWorker : IDisposable
     public RelayStatus Status { get { lock (_statusGate) return _status; } }
     public RelayTrafficStats Traffic => _traffic.Snapshot(_time.GetUtcNow());
     public bool IsConnected => !string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey);
+
+    /// <summary>
+    /// The one-time code/QR has been used: a phone joined this session (now or in a
+    /// previous run). The code stays hidden even when the phone is briefly offline.
+    /// </summary>
+    public bool CodeUsed => IsConnected || _state.Current.EverConnected;
     public bool IsUsable => IsSessionUsable(_session, out _);
 
     /// <summary>

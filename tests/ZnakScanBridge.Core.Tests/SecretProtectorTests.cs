@@ -82,7 +82,7 @@ public sealed class ConfigSecretTests
         var expected = store.Current;
 
         var raw = ReadRaw(store.ConfigPath);
-        Assert.DoesNotContain(created.Token, raw);
+        Assert.DoesNotContain(created.ScanApiKey, raw);
         Assert.Contains(SecretProtector.Prefix, raw);
         Assert.DoesNotContain(expected.RelaySessions[0].PrivateKey, raw);
         Assert.DoesNotContain(expected.RelaySessions[0].Token, raw);
@@ -90,7 +90,7 @@ public sealed class ConfigSecretTests
         var reloaded = new ConfigStore(store.ConfigPath, temp.Path);
         var config = reloaded.Load();
 
-        Assert.Equal(expected.Token, config.Token);
+        Assert.Equal(expected.ScanApiKey, config.ScanApiKey);
         Assert.Equal(expected.RelayDeviceSecret, config.RelayDeviceSecret);
         var session = Assert.Single(config.RelaySessions);
         Assert.Equal(expected.RelaySessions[0].PrivateKey, session.PrivateKey);
@@ -107,24 +107,24 @@ public sealed class ConfigSecretTests
         using var temp = new TempDir();
         var path = temp.Combine("config.json");
         var cfg = AppConfig.CreateDefault(temp.Path);
-        var token = TokenGenerator.Create();
-        cfg.Token = token;
+        var key = TokenGenerator.Create();
+        cfg.ScanApiKey = key;
         cfg.RelayDeviceSecret = RelayCrypto.CreateDeviceSecret();
         File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
 
         var store = new ConfigStore(path, temp.Path);
         var loaded = store.Load();
 
-        Assert.Equal(token, loaded.Token);
+        Assert.Equal(key, loaded.ScanApiKey);
 
-        // Load() saves the normalized config, so the token must now be encrypted on disk.
+        // Load() saves the normalized config, so the key must now be encrypted on disk.
         var raw = ReadRaw(path);
-        Assert.DoesNotContain(token, raw);
+        Assert.DoesNotContain(key, raw);
         Assert.Contains(SecretProtector.Prefix, raw);
     }
 
     [Fact]
-    public void ForeignToken_ProducesClearWarningAndNewToken()
+    public void ForeignScanKey_ProducesClearWarningAndNewKey()
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -134,14 +134,14 @@ public sealed class ConfigSecretTests
         var cfg = AppConfig.CreateDefault(temp.Path);
         // Valid DPAPI structure of another user cannot be simulated, but a value that
         // looks encrypted and fails to decrypt must not be silently accepted.
-        cfg.Token = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("foreign-machine"));
+        cfg.ScanApiKey = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("foreign-machine"));
         File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
 
         var store = new ConfigStore(path, temp.Path);
         var loaded = store.Load();
 
-        Assert.NotEqual(cfg.Token, loaded.Token);
-        Assert.True(TokenGenerator.IsWellFormed(loaded.Token));
+        Assert.NotEqual(cfg.ScanApiKey, loaded.ScanApiKey);
+        Assert.True(TokenGenerator.IsWellFormed(loaded.ScanApiKey));
         Assert.Contains(store.Warnings, w => w.Contains("другого пользователя или компьютера", StringComparison.OrdinalIgnoreCase));
     }
 

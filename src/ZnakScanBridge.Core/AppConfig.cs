@@ -10,11 +10,10 @@ public sealed class AppConfig
     public string ProcessedDir { get; set; } = "";
     public bool DeleteAfterProcess { get; set; }
     public int Port { get; set; } = 8737;
-    public string Token { get; set; } = "";
     /// <summary>
     /// Отдельный ключ для локального API очереди сканов (<c>X-Scan-Key</c>).
     /// Генерируется при первом запуске/миграции и хранится как DPAPI-секрет.
-    /// Не совпадает с <see cref="Token"/> и не даёт доступа к заданиям.
+    /// Не даёт доступа к заданиям.
     /// </summary>
     public string ScanApiKey { get; set; } = "";
     public bool Autostart { get; set; }
@@ -36,13 +35,6 @@ public sealed class AppConfig
     /// <summary>Show «Отправить → ZnakScan» in the Explorer SendTo menu.</summary>
     public bool ExplorerSendTo { get; set; } = true;
     public bool AllowCgnat { get; set; } = true;
-    /// <summary>
-    /// Accept <c>/pair?token=&lt;shared token&gt;</c> (the QR of Bridge ≤ 1.2.8) and a
-    /// <c>POST /pair</c> with the shared token. Off by default: the master token in a
-    /// QR is a permanent password that survives a device revoke. Phones that already
-    /// have their own device token are not affected by this switch.
-    /// </summary>
-    public bool AllowLegacyPairToken { get; set; }
     /// <summary>Tray balloon types. Missing in old configs: everything stays on.</summary>
     public NotificationSettings Notifications { get; set; } = new();
     public List<PairedDevice> PairedDevices { get; set; } = new();
@@ -90,7 +82,6 @@ public sealed class AppConfig
             OutDir = Path.Combine(baseRoot, "Out"),
             ProcessedDir = Path.Combine(baseRoot, "Processed"),
             Port = 8737,
-            Token = TokenGenerator.Create(),
             AllowCgnat = true,
             CreatedAt = DateTimeOffset.UtcNow,
         };
@@ -170,8 +161,6 @@ public sealed class PairedDevice
     public string? PreviousTokenHash { get; set; }
     public DateTimeOffset? PreviousTokenUntil { get; set; }
     public DateTimeOffset? LastSeenAt { get; set; }
-    /// <summary>Record created before per-device tokens: only the shared token works.</summary>
-    public bool Legacy { get; set; }
 
     public string ShortId => Id.Length <= 12 ? Id : Id[..12];
 
@@ -187,6 +176,5 @@ public sealed class PairedDevice
         PreviousTokenHash = PreviousTokenHash,
         PreviousTokenUntil = PreviousTokenUntil,
         LastSeenAt = LastSeenAt,
-        Legacy = Legacy,
     };
 }

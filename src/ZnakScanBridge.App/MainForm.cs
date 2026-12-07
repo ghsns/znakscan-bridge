@@ -897,6 +897,17 @@ internal sealed class MainForm : DpiForm
         settings.Controls.Add(settingsHint);
         settings.SetFlowBreak(settingsHint, true);
 
+        var instructionsLink = new LinkLabel
+        {
+            Text = "Инструкции на сайте",
+            AutoSize = true,
+            Margin = new Padding(0, 8, 0, 0),
+            LinkColor = Color.FromArgb(31, 122, 77),
+        };
+        instructionsLink.LinkClicked += (_, _) => OpenUrl(AppInfo.InstructionsUrl);
+        settings.Controls.Add(instructionsLink);
+        settings.SetFlowBreak(instructionsLink, true);
+
         var archiveTitle = new Label
         {
             Text = "Архив обработанных (Processed)",
@@ -3345,6 +3356,23 @@ internal sealed class MainForm : DpiForm
         catch (Exception ex)
         {
             MessageBox.Show($"Не удалось открыть папку: {ex.Message}", AppInfo.Title,
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private static void OpenUrl(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Не удалось открыть ссылку: {ex.Message}", AppInfo.Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }

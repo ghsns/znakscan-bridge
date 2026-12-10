@@ -54,6 +54,7 @@ internal sealed class MainForm : DpiForm
     private readonly Label _relayCode;
     private readonly Label _relaySas;
     private readonly Label _relayLicense;
+    private readonly Label _relayLookup;
     private readonly ListView _relayPhones;
     private readonly Button _relayAddPhone;
     private readonly Button _relayRemovePhone;
@@ -631,6 +632,21 @@ internal sealed class MainForm : DpiForm
             "на обмен файлами и на подключение не влияет.");
         relayRight.Controls.Add(_relayLicense);
 
+        // Queue «Информация о товаре»: evidence that a request actually arrived,
+        // not just a status. Updated by the 2 s timer together with the licence.
+        _relayLookup = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(600, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 0, 0, 6),
+            Text = "Информация о товаре: запросов не было",
+        };
+        _toolTip.SetToolTip(_relayLookup,
+            "Очередь запросов «Информация о товаре»: сколько ждёт ответа 1С, " +
+            "сколько готово, не найдено или завершилось ошибкой. Только информация.");
+        relayRight.Controls.Add(_relayLookup);
+
         // A fixed 3×2 grid: five buttons never clip at the right edge and
         // never turn into one very wide row. Empty last cell keeps the rows
         // even; the grid itself is capped like the rest of the relay block.
@@ -738,7 +754,7 @@ internal sealed class MainForm : DpiForm
         var relayChildOrder = new Control[]
         {
             _relayEnabled, _relayStatus, _relayPhones, relayCodeCaption, _relayCode, _relaySas,
-            _relayLicense, relayButtons, _relayLast, relayHint, relayResetRow, relayReissueHint,
+            _relayLicense, _relayLookup, relayButtons, _relayLast, relayHint, relayResetRow, relayReissueHint,
         };
         var layingOutRelay = false;
         void LayoutRelayRight()
@@ -2448,6 +2464,7 @@ internal sealed class MainForm : DpiForm
         _relayLicense.ForeColor = RelayLicenseText.IsMuted(selectedStatus.License)
             ? Color.FromArgb(100, 116, 139)
             : Color.FromArgb(51, 65, 85);
+        _relayLookup.Text = LookupQueueText();
 
         _relayReissue.Enabled = !_relayBusy && selected is not null;
         _relayAddPhone.Enabled = !_relayBusy && phones.Count < RelayDefaults.MaxPhones;
@@ -2490,6 +2507,35 @@ internal sealed class MainForm : DpiForm
                 _relayQr.Image = null;
             }
             old?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Строка очереди «Информация о товаре»: видно, что запрос действительно дошёл.
+    /// Метка информационная, поэтому любая ошибка чтения не должна ломать окно.
+    /// </summary>
+    private string LookupQueueText()
+    {
+        try
+        {
+            var state = _app.Lookup.GetState();
+            // NextId = 1, пока не было ни одного запроса. После ротации/истечения
+            // очередь может быть пустой, поэтому «не было» определяется по NextId.
+            if (state.NextId <= 1)
+                return "Информация о товаре: запросов не было";
+
+            var text = $"Информация о товаре: ждёт ответа {state.Pending}, готово {state.Ready}";
+            if (state.NotFound > 0)
+                text += $", не найдено {state.NotFound}";
+            if (state.Error > 0)
+                text += $", ошибок {state.Error}";
+            var lastId = state.LatestId > 0 ? state.LatestId : state.NextId - 1;
+            return text + $" · последний id {lastId}";
+        }
+        catch (Exception ex)
+        {
+            _app.Log.Error("Не удалось прочитать состояние очереди «Информация о товаре»", ex);
+            return "Информация о товаре: состояние недоступно";
         }
     }
 

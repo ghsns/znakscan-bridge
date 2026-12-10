@@ -146,8 +146,8 @@ public sealed class LookupOptions
 {
     /// <summary>Сколько последних запросов хранить (окно ротации).</summary>
     public int Capacity { get; init; } = 1000;
-    /// <summary>TTL запроса, пока 1С не ответила (по продуктовому плану — 120 с).</summary>
-    public TimeSpan RequestTtl { get; init; } = TimeSpan.FromSeconds(120);
+    /// <summary>TTL запроса, пока 1С не ответила (по продуктовому плану — 600 с, 10 минут).</summary>
+    public TimeSpan RequestTtl { get; init; } = TimeSpan.FromSeconds(600);
     /// <summary>Сколько ещё держать просроченный запрос для позднего ответа/опроса.</summary>
     public TimeSpan PendingGrace { get; init; } = TimeSpan.FromMinutes(5);
     /// <summary>TTL синтетической ошибки «таймаут».</summary>
@@ -836,7 +836,7 @@ public sealed class LookupStore
     private static LookupOptions Normalize(LookupOptions options) => new()
     {
         Capacity = Math.Max(1, options.Capacity),
-        RequestTtl = options.RequestTtl <= TimeSpan.Zero ? TimeSpan.FromSeconds(120) : options.RequestTtl,
+        RequestTtl = options.RequestTtl <= TimeSpan.Zero ? TimeSpan.FromSeconds(600) : options.RequestTtl,
         PendingGrace = options.PendingGrace < TimeSpan.Zero ? TimeSpan.Zero : options.PendingGrace,
         ExpiredResultTtlSeconds = Math.Clamp(options.ExpiredResultTtlSeconds, LookupValidation.MinTtlSeconds,
             LookupValidation.MaxTtlSeconds),

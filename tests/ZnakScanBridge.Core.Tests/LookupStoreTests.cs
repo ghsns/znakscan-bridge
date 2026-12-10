@@ -50,10 +50,11 @@ public sealed class LookupStoreTests
     {
         using var temp = new TempDir();
         var clock = new TestClock();
-        var store = NewStore(temp, new LookupOptions { RequestTtl = TimeSpan.FromSeconds(120) }, clock);
+        var options = new LookupOptions();
+        var store = NewStore(temp, options, clock);
         store.Append(new[] { Req("late") }, owner: "local:1");
 
-        clock.Advance(TimeSpan.FromSeconds(121));
+        clock.Advance(options.RequestTtl + TimeSpan.FromSeconds(1));
         var polled = store.Poll(new[] { "late" });
         var timeout = Assert.Single(polled.Results);
         Assert.Equal(LookupStatus.Error, timeout.Status);

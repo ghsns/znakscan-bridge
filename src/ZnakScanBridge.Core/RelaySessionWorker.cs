@@ -32,6 +32,7 @@ public sealed class RelaySessionWorker : IDisposable
     private readonly SemaphoreSlim _pollWake = new(0, 1);
     private readonly RelayTrafficMeter _traffic = new();
     private DateTimeOffset _lastActivityUtc;
+    private DateTimeOffset _startedUtc;
     private volatile bool _sparseMode;
     private CancellationTokenSource? _cts;
     private Task? _pollTask;
@@ -67,6 +68,7 @@ public sealed class RelaySessionWorker : IDisposable
         _onInvalidated = onInvalidated;
         _lookup = lookup;
         _lastActivityUtc = _time.GetUtcNow();
+        _startedUtc = _lastActivityUtc;
 
         _status = BuildStatus(
             string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey) ? RelayState.WaitingPhone : RelayState.Connected,
@@ -588,10 +590,12 @@ public sealed class RelaySessionWorker : IDisposable
             if (state.PendingAcks.Count > 0)
                 return false;
 
-            // While the phone is unknown the poller runs with a short window so a
-            // join is noticed within seconds. A 60 s sparse pause would defeat that,
-            // so keep the fast loop until phone_pub arrives.
-            if (string.IsNullOrWhiteSpace(state.PhonePublicKey))
+            // Right after a code is shown the poller must notice a join within
+            // seconds. After the QR fast window an unpaired session may rest too:
+            // only the pairing is waiting, not a card, and thousands of such
+            // sessions must not keep the relay busy.
+            if (string.IsNullOrWhiteSpace(state.PhonePublicKey) &&
+                _time.GetUtcNow() - _startedUtc < _pollPolicy.QrFastWindow)
                 return false;
 
             // A file still in In (pending or claimed) means work is in flight.
@@ -610,9 +614,27 @@ public sealed class RelaySessionWorker : IDisposable
 
         _sparseMode = sparse;
         _log.Info(sparse
-            ? $"Relay: «{DisplayName}» — экономный режим, опрос раз в {_pollPolicy.SparseDelay.TotalSeconds:0} с."
+            ? $"Relay: «{DisplayName}» — экономный режим, опрос раз в {CurrentSparseDelay().TotalSeconds:0} с."
             : $"Relay: «{DisplayName}» — обычный режим long-poll.");
         RefreshStatus();
+    }
+
+    /// <summary>
+    /// Paired sessions wake a waiting user, so they get the short pause; an
+    /// unpaired session only awaits the pairing itself and rests longer.
+    /// </summary>
+    private TimeSpan CurrentSparseDelay()
+    {
+        try
+        {
+            return string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey)
+                ? _pollPolicy.UnpairedSparseDelay
+                : _pollPolicy.SparseDelay;
+        }
+        catch
+        {
+            return _pollPolicy.SparseDelay;
+        }
     }
 
     private async Task WaitSparseAsync(CancellationToken ct)
@@ -621,7 +643,7 @@ public sealed class RelaySessionWorker : IDisposable
         while (_pollWake.Wait(0)) { }
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linked.CancelAfter(_pollPolicy.SparseDelay);
+        linked.CancelAfter(CurrentSparseDelay());
         var woke = false;
         try
         {

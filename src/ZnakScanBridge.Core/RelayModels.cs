@@ -253,7 +253,14 @@ public sealed record RelayPollPolicy(TimeSpan IdleAfter, TimeSpan SparseDelay)
     public const int DefaultWaitingPhoneWaitSeconds = 4;
 
     public static RelayPollPolicy Default { get; } =
-        new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(15));
+        new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(3));
+
+    /// <summary>
+    /// Sparse pause for a session where no phone has joined yet. Longer than the
+    /// paired delay on purpose: nobody is waiting for a card, only the pairing
+    /// itself, and thousands of unpaired sessions must not hold the relay busy.
+    /// </summary>
+    public TimeSpan UnpairedSparseDelay { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>Long-poll <c>wait</c> while the phone public key is not known yet.</summary>
     public int WaitingPhoneWaitSeconds { get; init; } = DefaultWaitingPhoneWaitSeconds;

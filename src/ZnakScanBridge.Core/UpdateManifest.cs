@@ -27,7 +27,7 @@ public static class UpdateDefaults
     public const string BackupSuffix = ".old";
     public const string PendingFileName = "pending.json";
 
-    public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(6);
+    public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(1);
     public static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan WaitForIdleBeforeDownload = TimeSpan.FromMinutes(2);
 

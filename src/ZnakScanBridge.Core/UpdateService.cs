@@ -41,6 +41,15 @@ public sealed class UpdateServiceOptions
     public TimeSpan DownloadTimeout { get; init; } = UpdateDefaults.DownloadTimeout;
     public TimeSpan WaitForIdleBeforeDownload { get; init; } = UpdateDefaults.WaitForIdleBeforeDownload;
     public TimeSpan WaitForIdleOnExit { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// Extra quiet time after the phone exchange goes idle before the update is
+    /// installed automatically. Zero disables the automatic install.
+    /// </summary>
+    public TimeSpan IdleApplyDelay { get; init; } = TimeSpan.FromMinutes(1);
+    /// <summary>True when no phone exchange is running; null disables auto-install.</summary>
+    public Func<bool>? IsIdle { get; init; }
+    /// <summary>How often the idle predicate is polled (tests use a few milliseconds).</summary>
+    public TimeSpan IdleCheckInterval { get; init; } = TimeSpan.FromSeconds(20);
     public bool Enabled { get; init; } = true;
     public IUpdateFeed? Feed { get; init; }
     public TransferActivity? Activity { get; init; }
@@ -70,6 +79,9 @@ public sealed class UpdateService : IDisposable
     private UpdateManifest? _pendingManifest;
     private CancellationTokenSource? _cts;
     private Task? _loop;
+    private Timer? _idleTimer;
+    private DateTime _idleSinceUtc;
+    private bool _idleRequested;
     private bool _started;
     private bool _applying;
     private bool _disposed;
@@ -93,6 +105,13 @@ public sealed class UpdateService : IDisposable
 
     public event Action? StateChanged;
 
+    /// <summary>
+    /// Raised once per downloaded update when the bridge has been idle long enough:
+    /// the exe may be swapped and the app restarted. Raised on a timer thread;
+    /// the UI must marshal to its own thread.
+    /// </summary>
+    public event Action<UpdateState>? IdleApplyReady;
+
     public UpdateState State
     {
         get { lock (_gate) return _state; }
@@ -115,12 +134,79 @@ public sealed class UpdateService : IDisposable
         CleanupBackup();
         RestorePending();
 
+        if (_options.IsIdle is not null && _options.IdleApplyDelay > TimeSpan.Zero)
+        {
+            var period = _options.IdleCheckInterval > TimeSpan.Zero
+                ? _options.IdleCheckInterval
+                : TimeSpan.FromSeconds(20);
+            _idleTimer = new Timer(_ => CheckIdleApply(), null, period, period);
+        }
+
         if (!_options.Enabled)
             return;
 
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         _loop = Task.Run(() => LoopAsync(ct), CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Re-arms the idle check after the main window went back to the tray, so an
+    /// update that was skipped while the user was looking at the window is applied
+    /// later instead of waiting for the next exit.
+    /// </summary>
+    public void ArmIdleApply()
+    {
+        _idleRequested = false;
+        _idleSinceUtc = default;
+    }
+
+    private void CheckIdleApply()
+    {
+        if (_disposed)
+            return;
+
+        UpdateState state;
+        lock (_gate)
+            state = _state;
+
+        var ready = state.Status == UpdateStatus.Ready && !string.IsNullOrWhiteSpace(state.FilePath);
+        var idle = false;
+        if (ready && _options.IsIdle is { } isIdle)
+        {
+            try { idle = isIdle(); } catch { idle = false; }
+        }
+
+        if (!idle)
+        {
+            _idleSinceUtc = default;
+            return;
+        }
+
+        if (_idleSinceUtc == default)
+        {
+            _idleSinceUtc = DateTime.UtcNow;
+            return;
+        }
+
+        if (_idleRequested || DateTime.UtcNow - _idleSinceUtc < _options.IdleApplyDelay)
+            return;
+
+        var handler = IdleApplyReady;
+        if (handler is null)
+            return; // headless mode: nothing to restart, the exit path still applies it
+
+        _idleRequested = true;
+        _log?.Info($"Обновления: {state.Version} готово, обмен с телефонами не идёт " +
+                   $"{_options.IdleApplyDelay.TotalMinutes:0.#} мин — устанавливаю без ожидания закрытия.");
+        try
+        {
+            handler(state);
+        }
+        catch (Exception ex)
+        {
+            _log?.Warn("Обновления: автоматическая установка при простое не запустилась: " + ex.Message);
+        }
     }
 
     private async Task LoopAsync(CancellationToken ct)
@@ -281,7 +367,7 @@ public sealed class UpdateService : IDisposable
                    "подпись манифеста проверена.");
 
         return SetState(new UpdateState(UpdateStatus.Ready, manifest.Version.ToString(),
-            $"Доступно обновление {manifest.Version} — установится при закрытии", target));
+            $"Доступно обновление {manifest.Version} — установится автоматически, когда не идёт обмен (или при закрытии)", target));
     }
 
     /// <summary>
@@ -388,6 +474,13 @@ public sealed class UpdateService : IDisposable
             _state = state;
         }
 
+        if (state.Status != UpdateStatus.Ready)
+        {
+            // A new cycle (applied/failed/checking) must be able to fire again.
+            _idleRequested = false;
+            _idleSinceUtc = default;
+        }
+
         if (changed)
         {
             try { StateChanged?.Invoke(); } catch { /* UI subscriber */ }
@@ -430,7 +523,7 @@ public sealed class UpdateService : IDisposable
 
             _log?.Info($"Обновления: найдено подписанное обновление {manifest.Version}, ждёт закрытия.");
             SetState(new UpdateState(UpdateStatus.Ready, manifest.Version.ToString(),
-                $"Доступно обновление {manifest.Version} — установится при закрытии", pending.File));
+                $"Доступно обновление {manifest.Version} — установится автоматически, когда не идёт обмен (или при закрытии)", pending.File));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -633,7 +726,9 @@ public sealed class UpdateService : IDisposable
         try { _cts?.Cancel(); } catch { /* ignore */ }
         try { _loop?.Wait(TimeSpan.FromSeconds(2)); } catch { /* best effort */ }
         _cts?.Dispose();
+        try { _idleTimer?.Dispose(); } catch { /* ignore */ }
         if (_ownsFeed && _feed is IDisposable disposable)
             try { disposable.Dispose(); } catch { /* ignore */ }
     }
 }
+

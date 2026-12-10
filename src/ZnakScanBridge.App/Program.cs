@@ -432,8 +432,8 @@ internal static class Program
     /// is never started from the live process: it would hit the single-instance mutex
     /// (<c>createdNew=false</c>), exit silently, and the log would still claim success —
     /// that is the field report «не запускается после обновления». When no helper can be
-    /// scheduled the user is told to start the exe manually and the reason goes to the
-    /// journal and crash log.
+    /// scheduled the failure goes to the journal, crash log and error report only: the
+    /// window is already closing, and a modal dialog there is noise, not help.
     /// </summary>
     private static void RestartAfterUpdate(string[] arguments, ErrorReporter? reporter, bool afterUpdate)
     {
@@ -468,15 +468,9 @@ internal static class Program
         reporter?.ReportMessage($"Не удалось перезапустить Bridge {subject}: " + result.Error,
             null, "update", "restart");
 
-        try
-        {
-            MessageBox.Show(
-                (result.UserMessage ?? UpdateRestart.ManualMessage(exe, result.Error, afterUpdate)) +
-                "\n\nЖурнал: " + Path.Combine(LogDirectory, "bridge-*.log") +
-                "\nЖурнал сбоев: " + Path.Combine(LogDirectory, "crash-*.log"),
-                AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        catch { /* exiting anyway */ }
+        // No modal dialog while the window is closing: the update is already on
+        // disk, so a silent close means the user simply starts the new exe next
+        // time (or Windows autostart does). The reason is in both journals.
     }
 
     private static string QuoteArgument(string value)

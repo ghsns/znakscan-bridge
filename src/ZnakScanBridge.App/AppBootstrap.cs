@@ -130,6 +130,7 @@ internal sealed class AppBootstrap : IDisposable
             Enabled = UpdateChecksEnabled(),
             Log = Log,
             Activity = Transfers,
+            IsIdle = HasNoActiveExchange,
         });
         _watcher = new InboxWatcher(cfg.InDir);
 
@@ -409,6 +410,31 @@ internal sealed class AppBootstrap : IDisposable
         }
         catch
         {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when no phone exchange is in flight, so a downloaded update may be
+    /// installed and the app restarted without losing anything:
+    /// no file transfers, no pending/claimed packages, empty internet outbox,
+    /// no scanned codes waiting for 1С.
+    /// </summary>
+    public bool HasNoActiveExchange()
+    {
+        try
+        {
+            if (Transfers.IsActive)
+                return false;
+            if (HasUnfinishedWork())
+                return false;
+            if (Server.ScanQueue.GetState().Count > 0)
+                return false;
+            return true;
+        }
+        catch
+        {
+            // Diagnostics must never block an update; treat an unknown state as busy.
             return false;
         }
     }

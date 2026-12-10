@@ -61,6 +61,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _app.Relay.StatusChanged += OnRelayStatusChanged;
         _app.UpdateStateChanged += OnUpdateStateChanged;
         _app.RestartRequested += OnRestartRequested;
+        _app.Updates.IdleApplyReady += OnIdleApplyReady;
 
         try
         {
@@ -229,7 +230,8 @@ internal sealed class TrayAppContext : ApplicationContext
 
         _announcedUpdateVersion = state.Version;
         ShowBalloon($"Доступно обновление {state.Version}",
-            $"Установится при закрытии {AppInfo.Title}.", ToolTipIcon.Info, NotificationKind.Updates);
+            $"Установится автоматически, когда не идёт обмен с телефонами (или при закрытии {AppInfo.Title}).",
+            ToolTipIcon.Info, NotificationKind.Updates);
     }
 
     private void OnPackagesChanged(PackageChange change)
@@ -602,7 +604,11 @@ internal sealed class TrayAppContext : ApplicationContext
             _main = new MainForm(_app);
             _main.HiddenToTray += OnMainHiddenToTray;
             _main.ExitRequested += OnMainExitRequested;
-            _main.FormClosed += (_, _) => _main = null;
+            _main.FormClosed += (_, _) =>
+            {
+                _main = null;
+                _app.Updates.ArmIdleApply();
+            };
         }
 
         if (!_main.Visible)
@@ -615,6 +621,10 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private void OnMainHiddenToTray()
     {
+        // The window is out of the way again: a pending update may now install
+        // even if it was skipped while the user was looking at the window.
+        _app.Updates.ArmIdleApply();
+
         if (_trayNoticeShown || _exiting)
             return;
         _trayNoticeShown = true;
@@ -654,11 +664,45 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// The updater downloaded an update and the phone exchange stayed idle for the
+    /// grace period. Install it now when the window is not in the user's face.
+    /// </summary>
+    private void OnIdleApplyReady(UpdateState state)
+    {
+        if (_exiting)
+            return;
+        try
+        {
+            _invoker.BeginInvoke(new Action(() => ApplyIdleUpdate(state)));
+        }
+        catch
+        {
+            // The invoker is gone: the app is already shutting down.
+        }
+    }
+
+    private void ApplyIdleUpdate(UpdateState state)
+    {
+        if (_exiting)
+            return;
+        if (_app.Updates.State.Status != UpdateStatus.Ready)
+            return;
+        if (_main is { IsDisposed: false, Visible: true })
+        {
+            // The user is working in the window: the update installs on close,
+            // and ArmIdleApply re-arms the check when the window hides again.
+            return;
+        }
+
+        _app.Log.Info($"Обновления: {state.Version} устанавливаю автоматически — обмен с телефонами не идёт.");
+        ExitApp(confirmUnfinished: false);
+    }
+
     private void ExitApp(bool confirmUnfinished)
     {
         if (_exiting)
             return;
-
         if (confirmUnfinished && _app.HasUnfinishedWork())
         {
             using var dialog = new CloseChoiceForm();
@@ -745,6 +789,7 @@ internal sealed class TrayAppContext : ApplicationContext
             _app.Relay.StatusChanged -= OnRelayStatusChanged;
             _app.UpdateStateChanged -= OnUpdateStateChanged;
             _app.RestartRequested -= OnRestartRequested;
+            _app.Updates.IdleApplyReady -= OnIdleApplyReady;
             _tray.Dispose();
             _invoker.Dispose();
             _stopEvent.Dispose();

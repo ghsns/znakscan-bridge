@@ -1048,7 +1048,7 @@ internal sealed class MainForm : DpiForm
         };
         _checkUpdates = new Button { Text = "Проверить обновления", AutoSize = true, Margin = new Padding(0, 0, 8, 0) };
         _checkUpdates.Click += OnCheckUpdatesClick;
-        _toolTip.SetToolTip(_checkUpdates, "Проверяет новую версию программы; скачанная установится при закрытии.");
+        _toolTip.SetToolTip(_checkUpdates, "Проверяет новую версию программы; скачанная установится автоматически, когда не идёт обмен (или при закрытии).");
         serviceRow.Controls.Add(_checkUpdates);
         var report = new Button { Text = "Отчёт об ошибке…", AutoSize = true, Margin = new Padding(0) };
         _toolTip.SetToolTip(report, "Собирает журналы и конфиг в zip и предлагает отправить их в поддержку.");
@@ -1129,7 +1129,7 @@ internal sealed class MainForm : DpiForm
         _notifyQueue = AddNotificationCheck(notifyLayout, 3, 2, "Очередь",
             "«Задание освобождено» — захват снят и пакет снова доступен.");
         _notifyUpdates = AddNotificationCheck(notifyLayout, 0, 3, "Обновления",
-            "«Доступно обновление…» — новая версия установится при закрытии.");
+            "«Доступно обновление…» — новая версия установится автоматически, когда не идёт обмен (или при закрытии).");
         _notifyErrors = AddNotificationCheck(notifyLayout, 1, 3, "Ошибки и сбои",
             "Сбой прошлого запуска, ошибки интернет-режима и сервера.");
         _notifyHints = AddNotificationCheck(notifyLayout, 2, 3, "Системные подсказки",
@@ -2317,7 +2317,7 @@ internal sealed class MainForm : DpiForm
             {
                 _updateLabel.Text = update.Status switch
                 {
-                    UpdateStatus.Ready => $"Доступно обновление {update.Version} — установится при закрытии",
+                    UpdateStatus.Ready => $"Обновление {update.Version} готово — установится, когда не идёт обмен",
                     UpdateStatus.Downloading => $"Загружается обновление {update.Version}…",
                     _ => $"Доступно обновление {update.Version} — скачивание начнётся автоматически",
                 };
@@ -3439,3 +3439,4 @@ internal sealed class MainForm : DpiForm
             : $"{Address} · {InterfaceName}";
     }
 }
+

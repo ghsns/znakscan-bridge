@@ -433,7 +433,7 @@ public sealed class UpdateServiceTests
         Assert.True(File.Exists(state.FilePath));
         Assert.Equal(payload, File.ReadAllBytes(state.FilePath!));
         Assert.True(service.HasPendingUpdate);
-        Assert.Contains("установится при закрытии", state.Detail!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("установится автоматически", state.Detail!, StringComparison.OrdinalIgnoreCase);
         Assert.True(File.Exists(Path.Combine(dir.Combine("update"), "pending.json")));
         Assert.False(File.Exists(state.FilePath + ".part"));
 
@@ -859,5 +859,84 @@ public sealed class UpdateServiceTests
         Assert.False(File.Exists(exe + ".old"));
         Assert.False(File.Exists(Path.Combine(dir.Combine("update"), "pending.json")));
         Assert.False(File.Exists(state.FilePath));
+    }
+}
+
+public sealed class UpdateIdleApplyTests
+{
+    private const string UpdateUrl = "https://example.test/ZnakScanBridge.exe";
+
+    private sealed class FakeFeed : IUpdateFeed
+    {
+        public string Manifest { get; set; } = "";
+        public byte[] Payload { get; set; } = Array.Empty<byte>();
+
+        public Task<string> GetManifestAsync(CancellationToken ct) => Task.FromResult(Manifest);
+
+        public Task DownloadToAsync(string url, string destinationPath, CancellationToken ct)
+        {
+            File.WriteAllBytes(destinationPath, Payload);
+            return Task.CompletedTask;
+        }
+    }
+
+    private static (TempDir Dir, FakeFeed Feed, UpdateServiceOptions Options) Setup(
+        string name, Func<bool> isIdle)
+    {
+        var dir = new TempDir(name);
+        var payload = System.Text.Encoding.UTF8.GetBytes("new-bridge-binary-1.2.2");
+        var sha = TestFiles.Sha256Hex(payload);
+        var feed = new FakeFeed
+        {
+            Manifest = TestUpdateSigning.Manifest("1.2.2", UpdateUrl, sha),
+            Payload = payload,
+        };
+        var options = new UpdateServiceOptions
+        {
+            CurrentVersion = "1.2.1",
+            TargetExePath = dir.Combine("ZnakScanBridge.exe"),
+            DownloadDirectory = dir.Combine("update"),
+            Feed = feed,
+            Activity = new TransferActivity(),
+            Enabled = true,
+            UpdatePublicKeyHex = TestUpdateSigning.PublicKeyHex,
+            WaitForIdleBeforeDownload = TimeSpan.Zero,
+            IsIdle = isIdle,
+            IdleApplyDelay = TimeSpan.FromMilliseconds(50),
+            IdleCheckInterval = TimeSpan.FromMilliseconds(20),
+        };
+        return (dir, feed, options);
+    }
+
+    [Fact]
+    public async Task RaisesIdleApplyReadyAfterQuietPeriod()
+    {
+        var (dir, _, options) = Setup("idle-apply-ready", () => true);
+        using var _ = dir;
+        var ready = new TaskCompletionSource<UpdateState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new UpdateService(options);
+        service.IdleApplyReady += state => ready.TrySetResult(state);
+
+        service.Start();
+
+        var fired = await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("1.2.2", fired.Version);
+        Assert.Equal(UpdateStatus.Ready, fired.Status);
+    }
+
+    [Fact]
+    public async Task DoesNotRaiseWhileExchangeIsActive()
+    {
+        var (dir, _, options) = Setup("idle-apply-busy", () => false);
+        using var _ = dir;
+        var ready = new TaskCompletionSource<UpdateState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new UpdateService(options);
+        service.IdleApplyReady += state => ready.TrySetResult(state);
+
+        service.Start();
+
+        await Task.Delay(700);
+        Assert.False(ready.Task.IsCompleted);
+        Assert.Equal(UpdateStatus.Ready, service.State.Status);
     }
 }

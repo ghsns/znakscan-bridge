@@ -20,6 +20,7 @@ public sealed class RelayService : IDisposable
     private readonly TransferActivity _activity;
     private readonly Func<AppConfig, IRelayClient> _clientFactory;
     private readonly RelayClientFactory? _ownedFactory;
+    private readonly LookupStore? _lookup;
     private readonly TimeProvider _time;
     private readonly RelayPollPolicy _pollPolicy;
     private readonly object _statusGate = new();
@@ -44,7 +45,8 @@ public sealed class RelayService : IDisposable
         Func<AppConfig, IRelayClient>? clientFactory = null,
         TimeProvider? time = null,
         TransferActivity? activity = null,
-        RelayPollPolicy? pollPolicy = null)
+        RelayPollPolicy? pollPolicy = null,
+        LookupStore? lookup = null)
     {
         _config = config;
         _tasks = tasks;
@@ -54,6 +56,7 @@ public sealed class RelayService : IDisposable
         _time = time ?? TimeProvider.System;
         _pollPolicy = pollPolicy ?? RelayPollPolicy.Default;
         _activity = activity ?? TransferActivity.Shared;
+        _lookup = lookup;
 
         if (clientFactory is null)
         {
@@ -75,6 +78,8 @@ public sealed class RelayService : IDisposable
         _tasks.Changed += OnTasksChanged;
         _tasks.Released += OnTasksReleased;
         _config.Changed += OnConfigChanged;
+        if (_lookup is not null)
+            _lookup.ResultsReady += OnLookupResultsReady;
     }
 
     /// <summary>Aggregated status for the whole internet mode (single phone: its own status).</summary>
@@ -404,6 +409,34 @@ public sealed class RelayService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends one batch of «Информация о товаре» results to a connected phone.
+    /// Uses the same send gate as packages, so relay posts never overlap.
+    /// </summary>
+    public async Task<bool> SendNextLookupResultsAsync(CancellationToken ct)
+    {
+        if (_lookup is null || !_config.Current.RelayEnabled)
+            return false;
+
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            foreach (var worker in SnapshotWorkers()
+                         .Where(w => w.IsConnected && w.IsUsable && !w.IsPaused))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (await worker.SendLookupResultsAsync(ct).ConfigureAwait(false))
+                    return true;
+            }
+
+            return false;
+        }
+        finally
+        {
+            _sendGate.Release();
+        }
+    }
+
     /// <summary>Flushes queued acks of every session.</summary>
     public async Task FlushAcksAsync(CancellationToken ct)
     {
@@ -497,8 +530,9 @@ public sealed class RelayService : IDisposable
                     continue;
                 }
 
-                var sent = await SendNextTaskAsync(ct).ConfigureAwait(false);
-                if (!sent)
+                var sentTask = await SendNextTaskAsync(ct).ConfigureAwait(false);
+                var sentLookup = await SendNextLookupResultsAsync(ct).ConfigureAwait(false);
+                if (!sentTask && !sentLookup)
                     await _sendSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -724,7 +758,8 @@ public sealed class RelayService : IDisposable
             _time,
             _pollPolicy,
             _activity,
-            OnWorkerInvalidated);
+            OnWorkerInvalidated,
+            _lookup);
         worker.Changed += OnWorkerChanged;
         worker.PausedChanged += OnWorkerPausedChanged;
         return worker;
@@ -769,6 +804,20 @@ public sealed class RelayService : IDisposable
     }
 
     private void OnWorkerChanged(RelaySessionWorker worker) => RefreshStatus();
+
+    /// <summary>
+    /// A 1С card is ready for a relay phone: wake its poller (so a paused/sparse
+    /// session is noticed) and the dispatcher, which sends the result immediately.
+    /// </summary>
+    private void OnLookupResultsReady(string owner)
+    {
+        if (_disposed)
+            return;
+
+        if (owner.StartsWith("relay:", StringComparison.Ordinal))
+            FindWorker(owner["relay:".Length..])?.Wake();
+        SignalSend();
+    }
 
     /// <summary>
     /// Phone sent <c>progress kind="resume"</c>: wake the dispatcher at once so queued
@@ -1072,6 +1121,10 @@ public sealed class RelayService : IDisposable
         }
 
         try { _config.Changed -= OnConfigChanged; } catch { /* ignore */ }
+        if (_lookup is not null)
+        {
+            try { _lookup.ResultsReady -= OnLookupResultsReady; } catch { /* ignore */ }
+        }
         _tasks.Changed -= OnTasksChanged;
         _tasks.Released -= OnTasksReleased;
         try { _cts?.Cancel(); } catch { /* ignore */ }

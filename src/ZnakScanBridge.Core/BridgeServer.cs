@@ -26,6 +26,14 @@ public sealed class BridgeServerOptions
 
 public sealed class BridgeServer : IDisposable
 {
+    /// <summary>1С присылает пачку результатов; больше не принимаем (413).</summary>
+    internal const int MaxLookupResultsBodyBytes = 512 * 1024;
+    /// <summary>Тело запроса телефона (/lookup, /lookup/poll) — небольшое.</summary>
+    internal const int MaxLookupPhoneBodyBytes = 64 * 1024;
+    internal const int MaxLookupResultsPerPost = 200;
+    internal const int MaxLookupRequestsPerPost = 20;
+    internal const int MaxLookupPollIds = 50;
+
     private readonly object _gate = new();
     private readonly ConfigStore _config;
     private readonly TaskStore _tasks;
@@ -40,6 +48,7 @@ public sealed class BridgeServer : IDisposable
     private readonly bool _ownsTicket;
     private readonly TransferActivity _activity;
     private readonly ScanQueueStore _scans;
+    private readonly LookupStore _lookup;
     private readonly RelayService? _relay;
 
     private HttpListener? _listener;
@@ -60,13 +69,17 @@ public sealed class BridgeServer : IDisposable
         PairingCode? pairingCode = null,
         PairingTicket? pairingTicket = null,
         ScanQueueStore? scanQueue = null,
-        RelayService? relay = null)
+        RelayService? relay = null,
+        LookupStore? lookup = null)
     {
         _config = config;
         _tasks = tasks;
         _scans = scanQueue ?? new ScanQueueStore(Path.Combine(config.BaseDir, "scan-queue.json"));
         if (_scans.LoadWarning is { } scanWarning)
             log.Warn(scanWarning);
+        _lookup = lookup ?? new LookupStore(Path.Combine(config.BaseDir, "lookup-queue.json"));
+        if (_lookup.LoadWarning is { } lookupWarning)
+            log.Warn(lookupWarning);
         _log = log;
         _ops = ops;
         _options = options ?? new BridgeServerOptions();
@@ -96,6 +109,7 @@ public sealed class BridgeServer : IDisposable
 
     public bool IsRunning { get { lock (_gate) return _running; } }
     public ScanQueueStore ScanQueue => _scans;
+    public LookupStore Lookup => _lookup;
     public bool LanMode { get; private set; }
     public string? BoundPrefix { get { lock (_gate) return _prefix; } }
     public string? LastError { get; private set; }
@@ -380,7 +394,36 @@ public sealed class BridgeServer : IDisposable
                 return;
             }
 
-            if (path is "/scan" or "/scan/next" or "/scan/state" or "/scan/info" or "/scan/task" or "/scan/phones")
+            // 1С must learn the scan key before it can call any /scan/* route.
+            // The file used to be the only source; this loopback-only endpoint
+            // replaces it. It is deliberately *not* key-protected (the caller
+            // does not have one yet) and never echoes the key into logs.
+            if (path == "/scan/settings")
+            {
+                if (!IsLoopbackRequest(context))
+                {
+                    _ops.Add("scan", "запрос настроек не с loopback", ip, false);
+                    await WriteJsonAsync(context, 403, new
+                    {
+                        ok = false,
+                        error = "loopback_only",
+                        detail = "scan settings are available only on 127.0.0.1/::1",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method != "GET")
+                {
+                    await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false);
+                    return;
+                }
+
+                await HandleScanSettingsAsync(context).ConfigureAwait(false);
+                return;
+            }
+
+            if (path is "/scan" or "/scan/next" or "/scan/state" or "/scan/info" or "/scan/task" or "/scan/phones"
+                or "/scan/lookup/next" or "/scan/lookup/state" or "/scan/lookup/results")
             {
                 if (!IsLoopbackRequest(context))
                 {
@@ -422,6 +465,27 @@ public sealed class BridgeServer : IDisposable
                 {
                     if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
                     await HandleScanPhonesAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/scan/lookup/next")
+                {
+                    if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                    await HandleLookupNextAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/scan/lookup/state")
+                {
+                    if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
+                    await HandleLookupStateAsync(context).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/scan/lookup/results")
+                {
+                    if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                    await HandleLookupResultsPostAsync(context, ip).ConfigureAwait(false);
                     return;
                 }
 
@@ -521,11 +585,26 @@ public sealed class BridgeServer : IDisposable
 
             if (path == "/task" || path == "/task/file" || path == "/result" || path == "/status" ||
                 path == "/devices" || path.StartsWith("/devices/", StringComparison.Ordinal) ||
-                path == "/upload" || path == "/tasks" || path.StartsWith("/tasks/", StringComparison.Ordinal))
+                path == "/upload" || path == "/tasks" || path.StartsWith("/tasks/", StringComparison.Ordinal) ||
+                path == "/lookup" || path == "/lookup/poll")
             {
                 auth = await AuthorizeAsync(context, ip).ConfigureAwait(false);
                 if (auth is null)
                     return;
+            }
+
+            if (path == "/lookup")
+            {
+                if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                await HandleLookupPostAsync(context, ip, auth).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/lookup/poll")
+            {
+                if (method != "POST") { await MethodNotAllowedAsync(context, "POST").ConfigureAwait(false); return; }
+                await HandleLookupPollAsync(context, ip).ConfigureAwait(false);
+                return;
             }
 
             if (path == "/task")
@@ -891,6 +970,572 @@ public sealed class BridgeServer : IDisposable
     }
 
     /// <summary>
+    /// 1С забирает очередь «Информация о товаре»: long-poll по монотонному id.
+    /// Только loopback и <c>X-Scan-Key</c>; контракт совпадает с <c>/scan/next</c>,
+    /// но элементы — запросы карточек, а не коды маркировки.
+    /// </summary>
+    private async Task HandleLookupNextAsync(HttpListenerContext context)
+    {
+        if (!long.TryParse(context.Request.QueryString["after"] ?? "0",
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var after) || after < 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_after" }).ConfigureAwait(false);
+            return;
+        }
+
+        var waitSeconds = 1.0;
+        var waitRaw = context.Request.QueryString["wait"];
+        if (!string.IsNullOrWhiteSpace(waitRaw) &&
+            (!double.TryParse(waitRaw, System.Globalization.NumberStyles.Float,
+                 System.Globalization.CultureInfo.InvariantCulture, out waitSeconds) ||
+             waitSeconds < 0 || double.IsNaN(waitSeconds) || double.IsInfinity(waitSeconds)))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_wait" }).ConfigureAwait(false);
+            return;
+        }
+
+        var limit = 50;
+        var limitRaw = context.Request.QueryString["limit"];
+        if (!string.IsNullOrWhiteSpace(limitRaw) &&
+            (!int.TryParse(limitRaw, System.Globalization.NumberStyles.Integer,
+                 System.Globalization.CultureInfo.InvariantCulture, out limit) || limit <= 0))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_limit" }).ConfigureAwait(false);
+            return;
+        }
+
+        waitSeconds = Math.Clamp(waitSeconds, 0, 25);
+        limit = Math.Clamp(limit, 1, 50);
+
+        var cancellation = _shutdown?.Token ?? CancellationToken.None;
+        var batch = await _lookup.WaitForRequestsAsync(
+            after,
+            limit,
+            TimeSpan.FromSeconds(waitSeconds),
+            cancellation).ConfigureAwait(false);
+
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            items = batch.Items.Select(item => new
+            {
+                id = item.Id,
+                request_id = item.RequestId,
+                code = item.Code,
+                format = item.Format,
+                device = item.Device,
+                ts = item.Ts,
+            }).ToArray(),
+            next_after = batch.NextAfter,
+            lost = batch.Lost,
+            earliest_id = batch.EarliestId,
+        }).ConfigureAwait(false);
+    }
+
+    private async Task HandleLookupStateAsync(HttpListenerContext context)
+    {
+        var state = _lookup.GetState();
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            count = state.Count,
+            pending = state.Pending,
+            ready = state.Ready,
+            not_found = state.NotFound,
+            error = state.Error,
+            earliest_id = state.EarliestId,
+            latest_id = state.LatestId,
+            next_id = state.NextId,
+            capacity = state.Capacity,
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 1С отвечает пачкой карточек. Идемпотентность по request_id: повтор не
+    /// перезаписывает карточку; неизвестные id уходят в <c>unknown</c>, чтобы
+    /// 1С могла просто двигать курсор. Содержимое в журнал не пишется.
+    /// </summary>
+    private async Task HandleLookupResultsPostAsync(HttpListenerContext context, string ip)
+    {
+        byte[] body;
+        try
+        {
+            body = await MultipartFormParser.ReadBodyAsync(
+                context.Request.InputStream,
+                context.Request.ContentLength64,
+                MaxLookupResultsBodyBytes).ConfigureAwait(false);
+        }
+        catch (MultipartLimitException)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = MaxLookupResultsBodyBytes,
+                detail = "lookup results body is too large",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (body.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "empty_body" }).ConfigureAwait(false);
+            return;
+        }
+
+        var inputs = new List<LookupResultInput>();
+        var malformed = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(TrimBom(body));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("results", out var resultsElement) ||
+                resultsElement.ValueKind != JsonValueKind.Array)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (resultsElement.GetArrayLength() > MaxLookupResultsPerPost)
+            {
+                await WriteJsonAsync(context, 400, new
+                {
+                    ok = false,
+                    error = "too_many_results",
+                    limit = MaxLookupResultsPerPost,
+                }).ConfigureAwait(false);
+                return;
+            }
+
+            foreach (var item in resultsElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                    return;
+                }
+
+                var requestId = item.TryGetProperty("request_id", out var idElement) &&
+                                idElement.ValueKind == JsonValueKind.String
+                    ? idElement.GetString() ?? ""
+                    : "";
+                if (requestId.Length == 0)
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "request_id_required",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                var statusText = item.TryGetProperty("status", out var statusElement) &&
+                                 statusElement.ValueKind == JsonValueKind.String
+                    ? statusElement.GetString()
+                    : null;
+                if (!LookupValidation.TryParseStatus(statusText, out var status) ||
+                    status == LookupStatus.Pending)
+                {
+                    // Некорректный статус не должен ронять всю пачку: id уйдёт
+                    // в unknown, 1С продолжит со следующим.
+                    malformed.Add(requestId);
+                    continue;
+                }
+
+                var fields = new List<LookupField>();
+                if (item.TryGetProperty("fields", out var fieldsElement) &&
+                    fieldsElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var fieldElement in fieldsElement.EnumerateArray())
+                    {
+                        if (fieldElement.ValueKind != JsonValueKind.Object)
+                            continue;
+                        fields.Add(new LookupField
+                        {
+                            Label = JsonText(fieldElement, "label") ?? "",
+                            Value = JsonText(fieldElement, "value") ?? "",
+                            Group = JsonText(fieldElement, "group"),
+                        });
+                        if (fields.Count >= LookupValidation.MaxFields)
+                            break;
+                    }
+                }
+
+                string? errorCode = null;
+                string? errorText = null;
+                if (item.TryGetProperty("error", out var errorElement) &&
+                    errorElement.ValueKind == JsonValueKind.Object)
+                {
+                    errorCode = JsonText(errorElement, "code");
+                    errorText = JsonText(errorElement, "text");
+                }
+
+                var found = item.TryGetProperty("found", out var foundElement) &&
+                            foundElement.ValueKind == JsonValueKind.True;
+                var ttl = item.TryGetProperty("ttl_seconds", out var ttlElement) &&
+                          ttlElement.ValueKind == JsonValueKind.Number &&
+                          ttlElement.TryGetInt32(out var ttlValue)
+                    ? ttlValue
+                    : (int?)null;
+                var updatedAt = TryParseJsonDate(item, "updated_at");
+
+                inputs.Add(new LookupResultInput(
+                    requestId,
+                    status,
+                    found,
+                    JsonText(item, "title"),
+                    JsonText(item, "subtitle"),
+                    updatedAt,
+                    ttl,
+                    fields,
+                    errorCode,
+                    errorText));
+            }
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+            return;
+        }
+
+        var outcome = _lookup.AcceptResults(inputs);
+        var unknown = outcome.Unknown.Concat(malformed)
+            .Where(id => id is not null)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        _ops.Add("scan.lookup.results", $"результатов информации о товаре: {outcome.Accepted}", ip, true);
+        _log.Info($"1С: принято результатов информации о товаре — {outcome.Accepted}, " +
+                  $"неизвестных — {unknown.Length}.");
+
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            accepted = outcome.Accepted,
+            unknown,
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Телефон (только paired device) ставит запросы карточек в очередь.
+    /// request_id — ключ идемпотентности; коды и карточки не логируются.
+    /// </summary>
+    private async Task HandleLookupPostAsync(HttpListenerContext context, string ip, AuthResult? auth)
+    {
+        byte[] body;
+        try
+        {
+            body = await MultipartFormParser.ReadBodyAsync(
+                context.Request.InputStream,
+                context.Request.ContentLength64,
+                MaxLookupPhoneBodyBytes).ConfigureAwait(false);
+        }
+        catch (MultipartLimitException)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = MaxLookupPhoneBodyBytes,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (body.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "empty_body" }).ConfigureAwait(false);
+            return;
+        }
+
+        var inputs = new List<LookupInput>();
+        try
+        {
+            using var doc = JsonDocument.Parse(TrimBom(body));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("requests", out var requestsElement) ||
+                requestsElement.ValueKind != JsonValueKind.Array)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (requestsElement.GetArrayLength() == 0)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "empty_requests" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (requestsElement.GetArrayLength() > MaxLookupRequestsPerPost)
+            {
+                await WriteJsonAsync(context, 400, new
+                {
+                    ok = false,
+                    error = "too_many_requests",
+                    limit = MaxLookupRequestsPerPost,
+                }).ConfigureAwait(false);
+                return;
+            }
+
+            foreach (var item in requestsElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                    return;
+                }
+
+                var requestId = JsonText(item, "request_id") ?? "";
+                var cleanedId = LookupValidation.CleanRequestId(requestId);
+                if (cleanedId.Length == 0 || cleanedId.Length != requestId.Trim().Length)
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = string.IsNullOrWhiteSpace(requestId) ? "request_id_required" : "bad_request_id",
+                        max_length = LookupValidation.MaxRequestIdLength,
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                var code = JsonText(item, "code") ?? "";
+                var cleanedCode = LookupValidation.CleanCode(code, _lookup.Options.MaxCodeLength);
+                if (cleanedCode.Length == 0)
+                {
+                    await WriteJsonAsync(context, 400, new { ok = false, error = "code_required" }).ConfigureAwait(false);
+                    return;
+                }
+
+                if (code.Length > LookupValidation.MaxCodeLength)
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "code_too_long",
+                        max_length = LookupValidation.MaxCodeLength,
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                var format = JsonText(item, "format") ?? "";
+                if (!LookupValidation.TryNormalizeFormat(format, out _))
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "bad_format",
+                        allowed = LookupFormats,
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                if (!TryScanTimestamp(item, out var ts, out var tsError))
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "bad_ts",
+                        detail = tsError,
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                inputs.Add(new LookupInput(requestId, code, format, ts));
+            }
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+            return;
+        }
+
+        var deviceId = auth?.DeviceId ?? "";
+        var deviceName = LookupDeviceName(deviceId);
+        var owner = "local:" + (deviceId.Length == 0 ? "unknown" : deviceId);
+        var outcome = _lookup.Append(inputs, deviceName, owner);
+
+        if (outcome.Accepted == 0 && outcome.QueueFull)
+        {
+            await WriteJsonAsync(context, 429, new
+            {
+                ok = false,
+                error = "queue_full",
+                detail = "too many pending lookup requests",
+                retry_after_seconds = 5,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (outcome.Accepted == 0 && outcome.RateLimited)
+        {
+            await WriteJsonAsync(context, 429, new
+            {
+                ok = false,
+                error = "rate_limited",
+                detail = "too many lookup requests",
+                retry_after_seconds = 10,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        _ops.Add("scan.lookup.add", $"запросов информации о товаре: {outcome.Accepted}", ip, true,
+            deviceName.Length == 0 ? null : deviceName);
+        _log.Info($"Телефон {DeviceTokens.ShortId(deviceId)}: запросов информации о товаре — {outcome.Accepted}.");
+
+        await WriteJsonAsync(context, 202, new
+        {
+            ok = true,
+            accepted = outcome.Accepted,
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Long-poll результата карточки для paired device. <c>ids</c> — request_id
+    /// (или числовой id) из ответа <c>POST /lookup</c>; <c>pending</c> — что ещё
+    /// не готово.
+    /// </summary>
+    private async Task HandleLookupPollAsync(HttpListenerContext context, string ip)
+    {
+        byte[] body;
+        try
+        {
+            body = await MultipartFormParser.ReadBodyAsync(
+                context.Request.InputStream,
+                context.Request.ContentLength64,
+                MaxLookupPhoneBodyBytes).ConfigureAwait(false);
+        }
+        catch (MultipartLimitException)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = MaxLookupPhoneBodyBytes,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (body.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "empty_body" }).ConfigureAwait(false);
+            return;
+        }
+
+        var ids = new List<string>();
+        var waitSeconds = 0.0;
+        try
+        {
+            using var doc = JsonDocument.Parse(TrimBom(body));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("ids", out var idsElement) ||
+                idsElement.ValueKind != JsonValueKind.Array)
+            {
+                await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+                return;
+            }
+
+            if (idsElement.GetArrayLength() > MaxLookupPollIds)
+            {
+                await WriteJsonAsync(context, 400, new
+                {
+                    ok = false,
+                    error = "too_many_ids",
+                    limit = MaxLookupPollIds,
+                }).ConfigureAwait(false);
+                return;
+            }
+
+            foreach (var idElement in idsElement.EnumerateArray())
+            {
+                if (idElement.ValueKind == JsonValueKind.String)
+                {
+                    var value = idElement.GetString();
+                    if (!string.IsNullOrWhiteSpace(value))
+                        ids.Add(value);
+                }
+                else if (idElement.ValueKind == JsonValueKind.Number)
+                {
+                    ids.Add(idElement.GetRawText());
+                }
+            }
+
+            if (root.TryGetProperty("wait", out var waitElement) &&
+                waitElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            {
+                if (waitElement.ValueKind != JsonValueKind.Number ||
+                    !waitElement.TryGetDouble(out waitSeconds) ||
+                    waitSeconds < 0 || double.IsNaN(waitSeconds) || double.IsInfinity(waitSeconds))
+                {
+                    await WriteJsonAsync(context, 400, new { ok = false, error = "bad_wait" }).ConfigureAwait(false);
+                    return;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "bad_json" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (ids.Count == 0)
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "ids_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        waitSeconds = Math.Clamp(waitSeconds, 0, 25);
+        var cancellation = _shutdown?.Token ?? CancellationToken.None;
+        var outcome = await _lookup.WaitForResultsAsync(
+            ids,
+            TimeSpan.FromSeconds(waitSeconds),
+            cancellation).ConfigureAwait(false);
+
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            results = outcome.Results.Select(LookupValidation.ResultToDto).ToArray(),
+            pending = outcome.Pending.ToArray(),
+        }).ConfigureAwait(false);
+    }
+
+    private string LookupDeviceName(string deviceId)
+    {
+        if (deviceId.Length > 0)
+        {
+            var device = _config.Current.PairedDevices.FirstOrDefault(d =>
+                d is not null && string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase));
+            if (device is not null && !string.IsNullOrWhiteSpace(device.Name))
+                return LookupValidation.CleanText(device.Name, 64);
+        }
+
+        return deviceId.Length == 0 ? "Телефон" : DeviceTokens.ShortId(deviceId);
+    }
+
+    private static string[] LookupFormats =>
+        new[] { "QRCode", "DataMatrix", "EAN13", "EAN8", "UPCA", "Code128" };
+
+    private static string? JsonText(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object &&
+        element.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static DateTimeOffset? TryParseJsonDate(JsonElement element, string name)
+    {
+        var text = JsonText(element, name);
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+        return DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+            out var parsed)
+            ? parsed
+            : null;
+    }
+
+    /// <summary>
     /// Where 1С should drop task files and what this Bridge is running with.
     /// Loopback + <c>X-Scan-Key</c> only; no secrets, only paths and flags.
     /// </summary>
@@ -905,6 +1550,35 @@ public sealed class BridgeServer : IDisposable
             out_dir = _tasks.OutDir,
             processed_dir = _tasks.ProcessedDir,
             port = cfg.Port,
+            relay = new
+            {
+                enabled = cfg.RelayEnabled,
+                configured = IsRelayConfigured(cfg),
+            },
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Everything the local 1С integration needs: port, scan key and folders.
+    ///
+    /// Loopback only and <b>without</b> <c>X-Scan-Key</c>: the caller has no key
+    /// yet. This is a deliberate convenience for the 1С service account; any
+    /// local process on this PC can read the key, so a shared/RDS PC should
+    /// keep using <c>1c_scan_settings.txt</c> (which is ACL-protected). The key
+    /// is never written to the log or to an error body.
+    /// </summary>
+    private async Task HandleScanSettingsAsync(HttpListenerContext context)
+    {
+        var cfg = _config.Current;
+        await WriteJsonAsync(context, 200, new
+        {
+            ok = true,
+            version = _options.Version,
+            port = cfg.Port,
+            scan_key = cfg.ScanApiKey,
+            in_dir = _tasks.InDir,
+            out_dir = _tasks.OutDir,
+            processed_dir = _tasks.ProcessedDir,
             relay = new
             {
                 enabled = cfg.RelayEnabled,

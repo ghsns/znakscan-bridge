@@ -21,7 +21,8 @@
 ## Папка данных и portable-режим (1.3.9)
 
 Все данные Bridge лежат в **одной папке**: `config.json`, `state.json`,
-`relay-state.json`, `error-queue.json` и `logs\`. Папка выбирается так (первое
+`relay-state.json`, `error-queue.json`, `scan-queue.json`, `lookup-queue.json`
+и `logs\`. Папка выбирается так (первое
 совпадение):
 
 1. `--config <путь к config.json>` — папка берётся из пути к файлу;
@@ -396,6 +397,10 @@ SHA-256. Токен не возвращается в `/status` и не пише�
 | POST | `/scan` | `X-Scan-Key`, только loopback | принять «сырой» код в очередь 1С |
 | GET | `/scan/next?after=…&wait=…&limit=…` | `X-Scan-Key`, только loopback | long-poll очереди сканов |
 | GET | `/scan/state` | `X-Scan-Key`, только loopback | `{count, earliest_id, latest_id}` |
+| GET | `/scan/settings` | нет (только loopback) | адрес, порт, `scan_key`, каталоги и флаги relay для 1С/скриптов |
+| GET | `/scan/lookup/next?after=…&wait=…&limit=…` | `X-Scan-Key`, только loopback | long-poll очереди «Информация о товаре» |
+| GET | `/scan/lookup/state` | `X-Scan-Key`, только loopback | диагностика очереди информации |
+| POST | `/scan/lookup/results` | `X-Scan-Key`, только loopback | результаты карточек от 1С (пачка) |
 | GET | `/scan/info` | `X-Scan-Key`, только loopback | версия, пути In/Out/Processed, порт, relay |
 | GET | `/scan/phones` | `X-Scan-Key`, только loopback | телефоны: `id`, `name`, `source`, `online`, `last_seen` |
 | POST | `/scan/task` | `X-Scan-Key`, только loopback | создать задание-сбор по HTTP (JSON ≤ 64 КБ) |
@@ -408,6 +413,8 @@ SHA-256. Токен не возвращается в `/status` и не пише�
 | DELETE | `/admin/relay/phones/{sid}` | только loopback, без ключа | удалить телефон |
 | POST | `/admin/relay/phones/{sid}/reissue` | только loopback, без ключа | перевыпустить код/QR; подключённый телефон отключится |
 | GET | `/tasks?wait=25&status=pending\|claimed\|all` | да | long-poll: список ожидающих пакетов |
+| POST | `/lookup` | да | поставить запросы «Информация о товаре» в очередь (202) |
+| POST | `/lookup/poll` | да | long-poll карточек по `request_id` |
 | POST | `/tasks/{id}/claim` | да | взять пакет в работу, TTL 10 мин |
 | POST | `/tasks/{id}/release` | да | снять захват вручную, пакет снова `pending` |
 | GET | `/tasks/{id}/status` | да | `pending/claimed/done/missing` + результат |
@@ -506,6 +513,104 @@ curl -s "http://127.0.0.1:8737/scan/next?after=0&wait=1&limit=100" \
 увидит пропуск и доберёт остаток. `after=0` — первый запуск: отдаётся всё
 доступное без флага `lost`. `GET /scan/state` — диагностика:
 `{"ok":true,"count":N,"earliest_id":1,"latest_id":5000,"next_id":5001}`.
+
+### Информация о товаре (`/scan/lookup/*`, `/lookup*`)
+
+Отдельный режим «Информация о товаре»: телефон сканирует QR/DataMatrix/1D,
+Bridge кладёт запрос в очередь, 1С ищет карточку и возвращает её пачкой.
+Очередь не смешивается с кодами маркировки `/scan`: свои файл, id и TTL.
+
+Доступ: `/scan/lookup/*` — только loopback и `X-Scan-Key` (как `/scan/*`);
+`/lookup*` — только paired device с обычным `Authorization: Bearer …`.
+
+```bash
+# 1С: забрать запросы (long-poll 0..25 с, пачка 1..50)
+curl -s "http://127.0.0.1:8737/scan/lookup/next?after=0&wait=1&limit=50" \
+  -H "X-Scan-Key: <scanApiKey>"
+```
+
+```json
+{"ok":true,
+ "items":[{"id":1,"request_id":"demo-request-1","code":"DEMO-QR-0001",
+           "format":"QRCode","device":"Тест 1","ts":"2026-12-08T10:00:00+00:00"}],
+ "next_after":1,"lost":false,"earliest_id":1}
+```
+
+```bash
+# 1С: вернуть карточки; повторный request_id игнорируется
+curl -s -X POST http://127.0.0.1:8737/scan/lookup/results \
+  -H "X-Scan-Key: <scanApiKey>" -H "Content-Type: application/json" \
+  -d '{"results":[{"request_id":"demo-request-1","status":"ready","found":true,
+       "title":"Демо-товар","ttl_seconds":86400,
+       "fields":[{"label":"Артикул","value":"A-DEMO-001","group":"Основное"}]}]}'
+```
+
+```json
+{"ok":true,"accepted":1,"unknown":[]}
+```
+
+* `status` — только `ready`, `not_found`, `error`; для `error` — `error:{code,text}`.
+* `unknown` — `request_id`, которых уже нет в окне очереди; `accepted < sent`
+  не ошибка, 1С просто двигает курсор.
+* `lost:true` — курсор старше окна хранения; 1С обрабатывает доступные `items`
+  и переходит на `next_after`, `earliest_id` остаётся для диагностики.
+* `GET /scan/lookup/state` — `{count, pending, ready, not_found, error,
+  earliest_id, latest_id, next_id, capacity}`.
+
+Телефон (LAN):
+
+```bash
+curl -s -X POST http://<IP-ПК>:8737/lookup \
+  -H "Authorization: Bearer <токен телефона>" -H "X-Device-Id: <id>" \
+  -H "Content-Type: application/json" \
+  -d '{"requests":[{"request_id":"demo-1","code":"DEMO-QR-0001","format":"QRCode"}]}'
+# → 202 {"ok":true,"accepted":1}
+
+curl -s -X POST http://<IP-ПК>:8737/lookup/poll \
+  -H "Authorization: Bearer <токен телефона>" -H "X-Device-Id: <id>" \
+  -H "Content-Type: application/json" \
+  -d '{"ids":["demo-1"],"wait":20}'
+# → {"ok":true,"results":[{…карточка…}],"pending":[]}
+```
+
+Ограничения:
+
+| Что | Значение |
+|---|---|
+| `code` | ≤ 4096 символов; управляющие символы вырезаются |
+| `format` | `QRCode`, `DataMatrix`, `EAN13`, `EAN8`, `UPCA`, `Code128` |
+| `request_id` | ≤ 128 символов, ключ идемпотентности (регистр важен) |
+| `fields` | ≤ 100; `label` ≤ 80, `value` ≤ 2000, `group` ≤ 80 |
+| `title` / `subtitle` | ≤ 200 / ≤ 300 |
+| `ttl_seconds` | 30…604800, по умолчанию 86400 |
+| HTML | теги вырезаются, управляющие символы удаляются |
+| Тело результатов 1С | ≤ 512 КБ (иначе 413); одна карточка ≤ ~60 тыс. символов |
+| Тело телефона | ≤ 64 КБ; `requests` ≤ 20, `ids` ≤ 50 |
+
+Хранение и защита:
+
+* `lookup-queue.json` в папке данных: монотонный `id`, окно **1000** запросов,
+  TTL запроса **120 с**, TTL карточки — `ttl_seconds` от 1С. Запись атомарная,
+  очередь переживает рестарт Bridge.
+* Не больше **50** незакрытых запросов от одного устройства и 240 запросов/мин;
+  переполнение — `429 queue_full` / `429 rate_limited`. Глобальное окно
+  вытесняет самые старые записи (`lost` для 1С).
+* Через 120 с без ответа запрос получает синтетическую ошибку `timeout`
+  (телефон увидит `status=error`); поздний ответ 1С заменяет её карточкой.
+* Коды и содержимое карточек **не пишутся** в журнал: только id, статусы,
+  количество и устройство. `lookup-queue.json` содержит коды, как и
+  `scan-queue.json`, — доступ к папке данных нужно ограничить.
+
+Интернет-режим (relay) использует существующие `type=result` и `type=task`,
+без изменения списка разрешённых типов:
+
+* телефон → Bridge: `type=result`, внутри `{"kind":"lookup_request","requests":[…]}`;
+* Bridge → телефон: `type=task`, внутри `{"kind":"lookup_result","results":[…]}`.
+
+Результат ждёт отправки в `lookup-queue.json` и переживает обрыв/рестарт:
+Bridge повторяет доставку после reconnect, а ключ идемпотентности `request_id`
+не даёт телефону показать дубль. Если телефон на паузе (ушёл в локальную сеть),
+карточка не отправляется через relay и уходит после `resume`.
 
 ### GET /scan/info
 

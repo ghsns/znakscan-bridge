@@ -84,7 +84,11 @@ internal sealed class AppBootstrap : IDisposable
             },
             log: Log);
         Transfers = new TransferActivity();
-        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath, activity: Transfers);
+        Lookup = new LookupStore(Path.Combine(Config.BaseDir, "lookup-queue.json"));
+        if (Lookup.LoadWarning is { } lookupWarning)
+            Log.Warn(lookupWarning);
+        Relay = new RelayService(Config, Tasks, Log, Operations, Config.RelayStatePath,
+            activity: Transfers, lookup: Lookup);
         Server = new BridgeServer(
             Config,
             Tasks,
@@ -94,7 +98,8 @@ internal sealed class AppBootstrap : IDisposable
             Transfers,
             PairingCode,
             PairingTicket,
-            relay: Relay);
+            relay: Relay,
+            lookup: Lookup);
         Errors = new ErrorReporter(
             Path.Combine(Config.BaseDir, "error-queue.json"),
             Log,
@@ -164,6 +169,8 @@ internal sealed class AppBootstrap : IDisposable
     public BridgeLog Log { get; }
     public OperationLog Operations { get; }
     public TaskStore Tasks { get; }
+    /// <summary>Очередь «Информация о товаре» (durable, общая для LAN и relay).</summary>
+    public LookupStore Lookup { get; }
     public BridgeServer Server { get; }
     public RelayService Relay { get; }
     public ErrorReporter Errors { get; }

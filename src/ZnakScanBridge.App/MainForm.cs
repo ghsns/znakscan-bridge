@@ -280,6 +280,9 @@ internal sealed class MainForm : DpiForm
             ColumnCount = 2,
             RowCount = 1,
             Margin = new Padding(0),
+            // A wide window must not stretch the pairing block across the
+            // whole screen: QR + text stay a readable column.
+            MaximumSize = new Size(1180, 0),
         };
         pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
         pairLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -300,6 +303,7 @@ internal sealed class MainForm : DpiForm
             AutoSize = false,
             Height = 268,
             MinimumSize = new Size(560, 0),
+            MaximumSize = new Size(880, 0),
             Margin = new Padding(4, 6, 4, 2),
         };
 
@@ -505,6 +509,9 @@ internal sealed class MainForm : DpiForm
             ColumnCount = 2,
             RowCount = 1,
             Margin = new Padding(0),
+            // QR + phone details; on a 4K/wide window the right block stops
+            // growing instead of stretching the list and buttons edge to edge.
+            MaximumSize = new Size(1200, 0),
         };
         relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
         relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -524,6 +531,7 @@ internal sealed class MainForm : DpiForm
             Dock = DockStyle.Top,
             AutoSize = false,
             Height = 400,
+            MaximumSize = new Size(900, 0),
             Margin = new Padding(4, 6, 4, 2),
         };
 
@@ -623,37 +631,56 @@ internal sealed class MainForm : DpiForm
             "на обмен файлами и на подключение не влияет.");
         relayRight.Controls.Add(_relayLicense);
 
-        var relayButtons = new FlowLayoutPanel
+        // A fixed 3×2 grid: five buttons never clip at the right edge and
+        // never turn into one very wide row. Empty last cell keeps the rows
+        // even; the grid itself is capped like the rest of the relay block.
+        var relayButtons = new TableLayoutPanel
         {
+            ColumnCount = 3,
+            RowCount = 2,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            MaximumSize = new Size(880, 0),
             Margin = new Padding(0, 0, 0, 4),
         };
-        _relayAddPhone = new Button { Text = "Добавить телефон", AutoSize = true };
+        for (var column = 0; column < 3; column++)
+            relayButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3f));
+        relayButtons.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        relayButtons.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        Button RelayButton(string text) => new()
+        {
+            Text = text,
+            AutoSize = false,
+            Dock = DockStyle.Fill,
+            Height = 32,
+            MinimumSize = new Size(120, 32),
+            Margin = new Padding(0, 0, 6, 6),
+        };
+        _relayAddPhone = RelayButton("Добавить телефон");
         _relayAddPhone.Click += OnAddRelayPhone;
         _toolTip.SetToolTip(_relayAddPhone,
             "Создаёт ещё один код и QR для второго телефона. Каждый телефон получает свою сессию.");
-        _relayCopyQr = new Button { Text = "Копировать QR", AutoSize = true };
+        _relayCopyQr = RelayButton("Копировать QR");
         _relayCopyQr.Click += (_, _) => CopyQrImage(_relayQrPayload);
         _toolTip.SetToolTip(_relayCopyQr, "Копирует QR как картинку — вставьте в Word, Paint или мессенджер.");
-        _relayCopyCode = new Button { Text = "Скопировать код", AutoSize = true };
+        _relayCopyCode = RelayButton("Скопировать код");
         _relayCopyCode.Click += (_, _) => CopyText(SelectedRelayCode());
         _toolTip.SetToolTip(_relayCopyCode, "Копирует код из 8 символов выбранного телефона.");
-        _relayRemovePhone = new Button { Text = "Удалить телефон", AutoSize = true };
+        _relayRemovePhone = RelayButton("Удалить телефон");
         _relayRemovePhone.Click += OnRemoveRelayPhone;
         _toolTip.SetToolTip(_relayRemovePhone,
             "Убирает телефон из интернет-режима. Неотправленные ему задания вернутся в общий список.");
-        _relayCheckNow = new Button { Text = "Проверить сейчас", AutoSize = true };
+        _relayCheckNow = RelayButton("Проверить сейчас");
         _relayCheckNow.Click += OnCheckRelayNow;
         _toolTip.SetToolTip(_relayCheckNow,
             "Разбудить экономный режим и сразу проверить сообщения на сервере.");
-        relayButtons.Controls.Add(_relayAddPhone);
-        relayButtons.Controls.Add(_relayCopyQr);
-        relayButtons.Controls.Add(_relayCopyCode);
-        relayButtons.Controls.Add(_relayRemovePhone);
-        relayButtons.Controls.Add(_relayCheckNow);
+        relayButtons.Controls.Add(_relayAddPhone, 0, 0);
+        relayButtons.Controls.Add(_relayCopyQr, 1, 0);
+        relayButtons.Controls.Add(_relayCopyCode, 2, 0);
+        relayButtons.Controls.Add(_relayRemovePhone, 0, 1);
+        relayButtons.Controls.Add(_relayCheckNow, 1, 1);
         relayRight.Controls.Add(relayButtons);
 
         _relayLast = new Label
@@ -1360,6 +1387,9 @@ internal sealed class MainForm : DpiForm
             ColumnCount = 1,
             RowCount = 6,
             Margin = new Padding(0),
+            // One readable column; a maximised 4K window must not stretch every
+            // group box and field across the whole screen.
+            MaximumSize = new Size(920, 0),
         };
         settingsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var i = 0; i < 6; i++)
@@ -2410,7 +2440,13 @@ internal sealed class MainForm : DpiForm
         _relayRemovePhone.Enabled = !_relayBusy && selected is not null && cfg.RelayEnabled;
         _relayCheckNow.Enabled = !_relayBusy && cfg.RelayEnabled;
         _relayCopyCode.Enabled = !_relayBusy && !codeUsed && code.Length == 8;
-        _relayCopyCode.Text = codeUsed ? "Код использован" : "Копировать код";
+        // The button is an action, not a status: the used state is shown in
+        // the code field and the table. Keeping the dynamic label made it look
+        // like a dead «Код использован» button.
+        _relayCopyCode.Text = "Скопировать код";
+        _toolTip.SetToolTip(_relayCopyCode, codeUsed
+            ? "Код уже использован: телефон сопряжён. Скопировать его нельзя."
+            : "Копирует код из 8 символов выбранного телефона.");
         _relayCopyQr.Enabled = !_relayBusy && !string.IsNullOrWhiteSpace(_relayQrPayload);
 
         if (selectedStatus.LastTransferAt is { } at)

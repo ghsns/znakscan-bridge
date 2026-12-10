@@ -26,6 +26,7 @@ public sealed class RelaySessionWorker : IDisposable
     private readonly RelayPollPolicy _pollPolicy;
     private readonly TransferActivity _activity;
     private readonly Action<RelaySessionWorker> _onInvalidated;
+    private readonly LookupStore? _lookup;
     private readonly object _statusGate = new();
     private readonly SemaphoreSlim _pollGate = new(1, 1);
     private readonly SemaphoreSlim _pollWake = new(0, 1);
@@ -50,7 +51,8 @@ public sealed class RelaySessionWorker : IDisposable
         TimeProvider time,
         RelayPollPolicy pollPolicy,
         TransferActivity activity,
-        Action<RelaySessionWorker> onInvalidated)
+        Action<RelaySessionWorker> onInvalidated,
+        LookupStore? lookup = null)
     {
         _session = session;
         _state = state;
@@ -63,6 +65,7 @@ public sealed class RelaySessionWorker : IDisposable
         _pollPolicy = pollPolicy;
         _activity = activity;
         _onInvalidated = onInvalidated;
+        _lookup = lookup;
         _lastActivityUtc = _time.GetUtcNow();
 
         _status = BuildStatus(
@@ -375,6 +378,66 @@ public sealed class RelaySessionWorker : IDisposable
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.Warn($"Relay: не удалось отправить {task.File} на «{DisplayName}» — {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Отправляет этой сессии ещё не доставленные карточки «Информация о товаре»
+    /// внутри <c>type=task</c>, <c>kind=lookup_result</c>. Возвращает true, если
+    /// хотя бы одна пачка ушла. Пометка «доставлено» ставится после успешной
+    /// отправки, поэтому обрыв связи не теряет карточку.
+    /// </summary>
+    public async Task<bool> SendLookupResultsAsync(CancellationToken ct)
+    {
+        if (_lookup is null)
+            return false;
+        if (!_config.Current.RelayEnabled || _state.Current.Paused ||
+            !IsSessionUsable(_session, out var session))
+            return false;
+
+        var state = _state.Current;
+        if (!RelayCrypto.TryDecodePublicKey(state.PhonePublicKey, out _))
+            return false;
+
+        var results = _lookup.TakeForRelay(OwnerId, 5);
+        if (results.Count == 0)
+            return false;
+
+        using var transfer = _activity.Track("relay-send");
+        var payload = new RelayLookupResultPayload
+        {
+            Results = results.Select(LookupValidation.ResultToDto).ToList(),
+        };
+        var plain = JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api);
+
+        try
+        {
+            var keys = DeriveKeys(session!, state.PhonePublicKey!);
+            var envelope = CreateEnvelope(session!, "task", plain, keys.BridgeToPhone, ackOf: null);
+
+            // Телефон мог уйти в локальную сеть, пока результат готовился.
+            if (_state.Current.Paused)
+                return false;
+
+            var client = _clientFactory(_config.Current);
+            await PostWithTrafficAsync(client, session!, envelope, ct).ConfigureAwait(false);
+
+            _lookup.MarkRelayed(OwnerId, results.Select(r => r.RequestId).ToArray());
+            _state.Update(st =>
+            {
+                st.LastTransferAt = _time.GetUtcNow();
+                st.LastTransferName = "информация о товаре";
+                st.LastTransferDirection = "send";
+            });
+            _ops.Add("relay.lookup.send", $"отправлена информация о товаре: {results.Count}", ok: true);
+            _log.Info($"Relay: отправлены карточки информации на «{DisplayName}» ({results.Count} шт.).");
+            TouchActivity();
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Warn($"Relay: не удалось отправить карточку информации на «{DisplayName}» — {ex.Message}");
             return false;
         }
     }
@@ -767,6 +830,10 @@ public sealed class RelaySessionWorker : IDisposable
         if (payload is null)
             return true;
 
+        // «Информация о товаре» переиспользует type=result и различается по kind.
+        if (string.Equals(payload.Kind, RelayLookupKinds.Request, StringComparison.OrdinalIgnoreCase))
+            return HandleLookupRequest(payload.Requests);
+
         byte[] data;
         try
         {
@@ -856,6 +923,51 @@ public sealed class RelaySessionWorker : IDisposable
         _ops.Add("relay.result", $"Получено из интернета «{DisplayName}»: {savedName}", ok: true, path: savedPath);
         _log.Info($"Relay: получен результат {savedName} от «{DisplayName}» ({data.Length} Б).");
         SetStatus(RelayState.Connected, ConnectedDetail());
+        return true;
+    }
+
+    /// <summary>
+    /// Запрос карточки из интернет-режима: кладём в общую очередь, откуда его
+    /// забирает 1С. Содержимое (код/карточка) не логируется. Возвращает true,
+    /// чтобы сообщение было подтверждено и не приходило повторно.
+    /// </summary>
+    private bool HandleLookupRequest(IReadOnlyList<RelayLookupRequestItem>? requests)
+    {
+        using var transfer = _activity.Track("relay-receive");
+        if (_lookup is null)
+        {
+            _log.Warn("Relay: получен lookup_request, но очередь информации не подключена; пропущен.");
+            return true;
+        }
+
+        var inputs = new List<LookupInput>();
+        foreach (var item in requests ?? Array.Empty<RelayLookupRequestItem>())
+        {
+            if (item is null || string.IsNullOrWhiteSpace(item.RequestId) ||
+                string.IsNullOrWhiteSpace(item.Code) ||
+                !LookupValidation.TryNormalizeFormat(item.Format, out _))
+                continue;
+            inputs.Add(new LookupInput(item.RequestId, item.Code, item.Format, item.Ts));
+        }
+
+        if (inputs.Count == 0)
+        {
+            _log.Warn($"Relay: «{DisplayName}» прислал lookup_request без корректных запросов; пропущен.");
+            return true;
+        }
+
+        // Ошибка записи пробрасывается: PollOnce повторит сообщение, а request_id
+        // не даст создать дубль при повторной доставке.
+        var outcome = _lookup.Append(inputs, DisplayName, OwnerId);
+        _state.Update(st =>
+        {
+            st.LastTransferAt = _time.GetUtcNow();
+            st.LastTransferName = "информация о товаре";
+            st.LastTransferDirection = "receive";
+        });
+        _ops.Add("relay.lookup", $"запросов информации о товаре: {outcome.Accepted}", ok: true);
+        _log.Info($"Relay: от «{DisplayName}» получено запросов информации: {outcome.Accepted}.");
+        TouchActivity();
         return true;
     }
 

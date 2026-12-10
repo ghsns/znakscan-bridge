@@ -150,6 +150,48 @@ public sealed class ScanTaskApiTests : IDisposable
         Assert.Empty(CollectFiles());
     }
 
+    // ---------- GET /scan/settings ----------
+
+    [Fact]
+    public async Task Settings_ReturnTheScanKeyAndFoldersOnLoopbackWithoutAKey()
+    {
+        using var doc = await JsonAsync(await _anon.GetAsync("scan/settings"));
+        var root = doc.RootElement;
+
+        Assert.True(root.GetProperty("ok").GetBoolean());
+        Assert.Equal(_config.Current.Port, root.GetProperty("port").GetInt32());
+        Assert.Equal(_config.Current.ScanApiKey, root.GetProperty("scan_key").GetString());
+        Assert.Equal(_tasks.InDir, root.GetProperty("in_dir").GetString());
+        Assert.Equal(_tasks.OutDir, root.GetProperty("out_dir").GetString());
+        Assert.Equal(_tasks.ProcessedDir, root.GetProperty("processed_dir").GetString());
+    }
+
+    [Fact]
+    public async Task Settings_AreRefusedFromNonLoopback()
+    {
+        _server.TreatAsNonLoopbackForTests = true;
+        try
+        {
+            var response = await _anon.GetAsync("scan/settings");
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.DoesNotContain(
+                _config.Current.ScanApiKey,
+                await response.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            _server.TreatAsNonLoopbackForTests = false;
+        }
+    }
+
+    [Fact]
+    public async Task Settings_AllowGetOnly()
+    {
+        var response = await _anon.PostAsync("scan/settings",
+            new StringContent("{}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, response.StatusCode);
+    }
+
     // ---------- POST /scan/task ----------
 
     [Fact]

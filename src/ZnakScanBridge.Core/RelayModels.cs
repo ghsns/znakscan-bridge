@@ -139,6 +139,52 @@ public sealed class RelayResultPayload
     /// <summary>Collect request id the scanned codes belong to (collect tasks only).</summary>
     [JsonPropertyName("request_id")]
     public string? RequestId { get; set; }
+
+    /// <summary>
+    /// Payload discriminator for lookup traffic that reuses <c>type=result</c>:
+    /// <c>"lookup_request"</c>. Null for a normal file result.
+    /// </summary>
+    [JsonPropertyName("kind")]
+    public string? Kind { get; set; }
+
+    /// <summary>Lookup requests when <see cref="Kind"/> is <c>"lookup_request"</c>.</summary>
+    [JsonPropertyName("requests")]
+    public List<RelayLookupRequestItem>? Requests { get; set; }
+}
+
+/// <summary>One «Информация о товаре» request received from the phone over relay.</summary>
+public sealed class RelayLookupRequestItem
+{
+    [JsonPropertyName("request_id")]
+    public string RequestId { get; set; } = "";
+
+    [JsonPropertyName("code")]
+    public string Code { get; set; } = "";
+
+    [JsonPropertyName("format")]
+    public string Format { get; set; } = "";
+
+    [JsonPropertyName("ts")]
+    public DateTimeOffset? Ts { get; set; }
+}
+
+/// <summary>
+/// Plaintext sent inside <c>type=task</c> for lookup results. The phone distinguishes
+/// it from a normal task by <c>kind</c>; relay ALLOWED_TYPES is unchanged.
+/// </summary>
+public sealed class RelayLookupResultPayload
+{
+    [JsonPropertyName("kind")]
+    public string Kind { get; set; } = RelayLookupKinds.Result;
+
+    [JsonPropertyName("results")]
+    public List<Dictionary<string, object?>> Results { get; set; } = new();
+}
+
+public static class RelayLookupKinds
+{
+    public const string Request = "lookup_request";
+    public const string Result = "lookup_result";
 }
 
 public enum RelayState

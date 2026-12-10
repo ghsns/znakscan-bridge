@@ -253,7 +253,7 @@ public sealed record RelayPollPolicy(TimeSpan IdleAfter, TimeSpan SparseDelay)
     public const int DefaultWaitingPhoneWaitSeconds = 4;
 
     public static RelayPollPolicy Default { get; } =
-        new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(60));
+        new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(15));
 
     /// <summary>Long-poll <c>wait</c> while the phone public key is not known yet.</summary>
     public int WaitingPhoneWaitSeconds { get; init; } = DefaultWaitingPhoneWaitSeconds;

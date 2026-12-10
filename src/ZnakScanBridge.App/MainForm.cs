@@ -634,14 +634,17 @@ internal sealed class MainForm : DpiForm
         // A fixed 3×2 grid: five buttons never clip at the right edge and
         // never turn into one very wide row. Empty last cell keeps the rows
         // even; the grid itself is capped like the rest of the relay block.
+        // Position comes from LayoutRelayRight: Dock here would pin the grid
+        // to the top of the panel and draw it over the checkbox/status rows.
         var relayButtons = new TableLayoutPanel
         {
             ColumnCount = 3,
             RowCount = 2,
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            AutoSize = false,
+            // MaximumSize clamps the current height, so the height floor comes
+            // from MinimumSize: the grid keeps both button rows visible.
             MaximumSize = new Size(880, 0),
+            MinimumSize = new Size(0, 76),
             Margin = new Padding(0, 0, 0, 4),
         };
         for (var column = 0; column < 3; column++)
@@ -746,20 +749,31 @@ internal sealed class MainForm : DpiForm
             try
             {
                 var width = Math.Max(360, relayRight.ClientSize.Width - 8);
-                var y = 0;
-                foreach (var child in relayChildOrder)
+                // Two passes: MaximumSize re-wraps a label, and its new height
+                // is only known after the first pass. Without the second pass
+                // the last paragraph was cut by the panel edge.
+                for (var pass = 0; pass < 2; pass++)
                 {
-                    if (!child.Visible)
-                        continue;
-                    child.Left = 0;
-                    child.Top = y;
-                    if (child is Label { AutoSize: true } label)
-                        label.MaximumSize = new Size(width, 0);
-                    else if (child is ListView list)
-                        list.Width = width;
-                    y += child.Height + 6;
+                    var y = 0;
+                    foreach (var child in relayChildOrder)
+                    {
+                        if (!child.Visible)
+                            continue;
+                        child.Left = 0;
+                        child.Top = y;
+                        if (child is Label { AutoSize: true } label)
+                            label.MaximumSize = new Size(width, 0);
+                        else if (child is ListView list)
+                            list.Width = width;
+                        else if (child == relayButtons)
+                        {
+                            relayButtons.Width = width;
+                            relayButtons.PerformLayout();
+                        }
+                        y += child.Height + 6;
+                    }
+                    relayRight.Height = y + 8;
                 }
-                relayRight.Height = y + 8;
             }
             finally
             {

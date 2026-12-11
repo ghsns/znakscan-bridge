@@ -11,10 +11,10 @@
     <RootNamespace>ZnakScanBridge.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.3.35</Version>
-    <FileVersion>1.3.35.0</FileVersion>
-    <AssemblyVersion>1.3.35.0</AssemblyVersion>
-    <InformationalVersion>1.3.35</InformationalVersion>
+    <Version>1.3.36</Version>
+    <FileVersion>1.3.36.0</FileVersion>
+    <AssemblyVersion>1.3.36.0</AssemblyVersion>
+    <InformationalVersion>1.3.36</InformationalVersion>
     <!-- Reproducible release: the commit sha must not change the exe hash, otherwise
          README/SHA256SUMS cannot describe the tagged source. The sha is recorded in
          the GitHub release instead. -->

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Windows.Forms;
 using ZnakScanBridge.Core;
 
@@ -167,15 +168,22 @@ internal static class ServiceInstaller
             return ShowFailure("запуск службы", log.ToString(), WriteLogFile(log), rolledBack: true);
         }
 
+        // В службе нет окна, поэтому ссылка на страницу сопряжения нужна на виду:
+        // ярлык на рабочем столе пользователя, который установил службу.
+        var shortcutCreated = TryCreateDesktopShortcut(dataDir, log);
+
         var logPath = WriteLogFile(log);
         var message =
             "Служба установлена и запущена.\n\n" +
             "• Работает от имени LocalSystem до входа в Windows, без окна и трея.\n" +
             "• Папка данных: " + dataDir + "\n" +
             "• Код сопряжения: " + Path.Combine(dataDir, "pairing-code.txt") + "\n" +
-            "• QR-код для интернет-режима: откройте на этом компьютере ссылку из файла " +
-            Path.Combine(dataDir, "pairing-url.txt") + " (страница 127.0.0.1, есть кнопки " +
-            "«Добавить телефон», «Новый код», «Удалить»).\n" +
+            "• QR-код для интернет-режима: дважды щёлкните файл «" + PairingShortcut.FileName + "» в папке данных " + dataDir +
+            " (откроется локальная страница с кнопками «Добавить телефон», «Новый код», «Удалить»). " +
+            "Ссылка также записана в pairing-url.txt.\n" +
+            (shortcutCreated
+                ? "• Ярлык «ZnakScan Bridge — сопряжение» добавлен на рабочий стол.\n"
+                : "• Ярлык на рабочий стол добавить не удалось — используйте файл из папки данных.\n") +
             "• Телефоны нужно сопрячь заново: у службы отдельный config.json и новая " +
             "конфигурация, старые сопряжения из трея не переносятся.\n" +
             "• Ночной перезапуск для обновлений: ежедневно в " + ServiceLayout.RestartTaskTime + ".\n" +
@@ -234,6 +242,8 @@ internal static class ServiceInstaller
         log.AppendLine($"> schtasks.exe {ServiceLayout.BuildRestartTaskDeleteArguments()}");
         log.AppendLine(task.Output.TrimEnd());
 
+        DeleteDesktopShortcut(log);
+
         string dataNote;
         if (!keepData)
         {
@@ -285,6 +295,96 @@ internal static class ServiceInstaller
 
         var expanded = Environment.ExpandEnvironmentVariables(cli.ConfigPath.Trim().Trim('"'));
         return Path.GetFullPath(expanded);
+    }
+
+    /// <summary>
+    /// Ярлык на рабочем столе пользователя, установившего службу. Токен и порт
+    /// служба пишет при первом старте; ждём их недолго. Если создать не удалось,
+    /// установка всё равно успешна: файл «Сопряжение телефона.url» остаётся в
+    /// папке данных.
+    /// </summary>
+    private static bool TryCreateDesktopShortcut(string dataDir, StringBuilder log)
+    {
+        try
+        {
+            var tokenPath = Path.Combine(dataDir, "pairing-token.txt");
+            string? token = null;
+            for (var attempt = 0; attempt < 30 && string.IsNullOrWhiteSpace(token); attempt++)
+            {
+                if (File.Exists(tokenPath))
+                    token = File.ReadAllText(tokenPath).Trim();
+                if (string.IsNullOrWhiteSpace(token))
+                    Thread.Sleep(500);
+            }
+
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                log.AppendLine("ПРЕДУПРЕЖДЕНИЕ: служба ещё не создала токен страницы сопряжения; ярлык не создан.");
+                return false;
+            }
+
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrWhiteSpace(desktop))
+            {
+                log.AppendLine("ПРЕДУПРЕЖДЕНИЕ: рабочий стол пользователя не найден; ярлык не создан.");
+                return false;
+            }
+
+            var port = ReadServicePort(Path.Combine(dataDir, "config.json"));
+            var path = Path.Combine(desktop, PairingShortcut.DesktopFileName);
+            File.WriteAllText(
+                path,
+                PairingShortcut.Body($"http://127.0.0.1:{port}/pairing?t={token}"),
+                new UTF8Encoding(false));
+            log.AppendLine("Ярлык сопряжения на рабочем столе: " + path);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log.AppendLine("ПРЕДУПРЕЖДЕНИЕ: не удалось создать ярлык сопряжения: " + ex.Message);
+            return false;
+        }
+    }
+
+    private static int ReadServicePort(string configPath)
+    {
+        try
+        {
+            if (File.Exists(configPath))
+            {
+                using var document = JsonDocument.Parse(File.ReadAllText(configPath));
+                if (document.RootElement.TryGetProperty("port", out var port) &&
+                    port.TryGetInt32(out var value) && value is > 0 and < 65536)
+                    return value;
+            }
+        }
+        catch
+        {
+            // Ниже — порт по умолчанию.
+        }
+
+        return 8737;
+    }
+
+    private static void DeleteDesktopShortcut(StringBuilder log)
+    {
+        try
+        {
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrWhiteSpace(desktop))
+                return;
+
+            var path = Path.Combine(desktop, PairingShortcut.DesktopFileName);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                log.AppendLine("Ярлык сопряжения удалён с рабочего стола.");
+            }
+        }
+        catch (Exception ex)
+        {
+            log.AppendLine("ПРЕДУПРЕЖДЕНИЕ: не удалось удалить ярлык с рабочего стола: " + ex.Message);
+        }
     }
 
     private static bool RunScStep(string title, string arguments, StringBuilder log)

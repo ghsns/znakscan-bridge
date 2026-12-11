@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using ZnakScanBridge.Core;
 
 namespace ZnakScanBridge.App;
@@ -93,7 +94,9 @@ internal sealed class AppBootstrap : IDisposable
 
             // У службы нет окна с QR-кодом: страница /pairing отдаёт его локально.
             // Токен в ссылке защищает от POST-запросов с посторонних сайтов.
-            _pairingToken = TokenGenerator.Create();
+            // Храним его между запусками, иначе ярлык на рабочем столе устаревал бы
+            // после каждого перезапуска службы.
+            _pairingToken = LoadOrCreatePairingToken();
             WritePairingUrlFile(cfg.Port);
         }
 
@@ -385,9 +388,40 @@ internal sealed class AppBootstrap : IDisposable
     }
 
     /// <summary>
+    /// Токен страницы сопряжения, переживающий перезапуск службы: иначе ярлык на
+    /// рабочем столе и pairing-url.txt устаревали бы при каждом старте. Файл лежит
+    /// в папке данных с ACL (SYSTEM + Администраторы).
+    /// </summary>
+    private string LoadOrCreatePairingToken()
+    {
+        var path = Path.Combine(DataLocation.DataDir, "pairing-token.txt");
+        try
+        {
+            if (File.Exists(path))
+            {
+                var saved = File.ReadAllText(path).Trim();
+                if (saved.Length is >= 16 and <= 128)
+                    return saved;
+            }
+
+            var token = TokenGenerator.Create();
+            File.WriteAllText(path, token + Environment.NewLine);
+            return token;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Токен не сохранился — страница всё равно нужна: одноразовый на этот запуск.
+            Log.Warn($"Служба: не удалось сохранить токен страницы сопряжения: {ex.Message}");
+            return TokenGenerator.Create();
+        }
+    }
+
+    /// <summary>
     /// Ссылка на локальную страницу сопряжения (только в режиме службы). В службе
     /// нет окна с QR-кодом, поэтому администратор открывает эту ссылку на самом
     /// сервере: <c>http://127.0.0.1:порт/pairing?t=…</c>. Токен — в ссылке.
+    /// Пишем два файла: <c>.url</c> (двойной щелчок открывает браузер) и
+    /// <c>pairing-url.txt</c> (ссылку удобно скопировать в журнал или письмо).
     /// </summary>
     private void WritePairingUrlFile(int port)
     {
@@ -396,10 +430,14 @@ internal sealed class AppBootstrap : IDisposable
 
         try
         {
-            var path = Path.Combine(DataLocation.DataDir, "pairing-url.txt");
             var url = $"http://127.0.0.1:{port}/pairing?t={_pairingToken}";
-            File.WriteAllText(path, url + Environment.NewLine);
-            Log.Info("Служба: страница сопряжения — " + path + " (токен в ссылке).");
+            var shortcut = Path.Combine(DataLocation.DataDir, PairingShortcut.FileName);
+            File.WriteAllText(shortcut, PairingShortcut.Body(url), new UTF8Encoding(false));
+
+            var text = Path.Combine(DataLocation.DataDir, "pairing-url.txt");
+            File.WriteAllText(text, url + Environment.NewLine);
+
+            Log.Info("Служба: страница сопряжения — " + shortcut + " (токен в ссылке).");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -751,9 +789,12 @@ internal sealed class AppBootstrap : IDisposable
         // Ссылка с токеном тоже не должна переживать остановку службы.
         try
         {
-            var pairingUrl = Path.Combine(DataLocation.DataDir, "pairing-url.txt");
-            if (File.Exists(pairingUrl))
-                File.Delete(pairingUrl);
+            foreach (var name in new[] { "pairing-url.txt", PairingShortcut.FileName })
+            {
+                var pairingUrl = Path.Combine(DataLocation.DataDir, name);
+                if (File.Exists(pairingUrl))
+                    File.Delete(pairingUrl);
+            }
         }
         catch { /* ignore */ }
         Log.Info("ZnakScan Bridge остановлен.");

@@ -34,6 +34,17 @@ public sealed class RelaySessionWorker : IDisposable
     private readonly RelayTrafficMeter _traffic = new();
     private DateTimeOffset _lastActivityUtc;
     private DateTimeOffset _startedUtc;
+    private DateTimeOffset _lastAttemptUtc;
+    private DateTimeOffset _lastSuccessUtc;
+    /// <summary>
+    /// Предел на один вызов long-poll. HttpClient.Timeout (70 с) не покрывает чтение
+    /// тела ответа при ResponseHeadersRead, поэтому ограничиваем весь вызов сами:
+    /// иначе «зависший» сокет оставляет опрос мёртвым навсегда.
+    /// </summary>
+    private static readonly TimeSpan PollCallTimeout = TimeSpan.FromSeconds(70);
+
+    /// <summary>Дольше этого без ответа relay считаем связь потерянной (в статусе и UI).</summary>
+    private static readonly TimeSpan RelayStaleAfter = TimeSpan.FromSeconds(90);
     private volatile bool _sparseMode;
     private CancellationTokenSource? _cts;
     private Task? _pollTask;
@@ -96,6 +107,9 @@ public sealed class RelaySessionWorker : IDisposable
 
     public RelayStateStore State => _state;
     public RelayStatus Status { get { lock (_statusGate) return _status; } }
+
+    /// <summary>Test seam: в проде статус пересчитывает сторож RelayService.</summary>
+    internal void RefreshStatusForTests() => RefreshStatus();
     public RelayTrafficStats Traffic => _traffic.Snapshot(_time.GetUtcNow());
     public bool IsConnected => !string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey);
 
@@ -139,6 +153,32 @@ public sealed class RelaySessionWorker : IDisposable
         _log.Info($"Relay: сессия {ShortSid(Sid)} ({DisplayName}) запущена.");
     }
 
+    /// <summary>Когда цикл опроса последний раз начинал запрос (UTC).</summary>
+    public DateTimeOffset LastAttemptUtc
+    {
+        get { lock (_statusGate) return _lastAttemptUtc; }
+    }
+
+    /// <summary>Когда relay последний раз ответил (UTC); null — ещё ни разу.</summary>
+    public DateTimeOffset LastSuccessUtc
+    {
+        get { lock (_statusGate) return _lastSuccessUtc; }
+    }
+
+    /// <summary>
+    /// Цикл опроса завершился сам, без остановки службы: обычно значит, что
+    /// необработанное исключение убило Task, и без перезапуска опрос не вернётся.
+    /// </summary>
+    public bool IsPollLoopDead
+    {
+        get
+        {
+            var task = _pollTask;
+            var cts = _cts;
+            return task is { IsCompleted: true } && !_disposed && cts is { IsCancellationRequested: false };
+        }
+    }
+
     /// <summary>Returns the poller to the normal long-poll (file appeared, join, manual check).</summary>
     public void Wake()
     {
@@ -172,6 +212,7 @@ public sealed class RelaySessionWorker : IDisposable
 
             var result = await PollWithTrafficAsync(client, session!, state.After, waitSeconds, ct)
                 .ConfigureAwait(false);
+            lock (_statusGate) _lastSuccessUtc = _time.GetUtcNow();
 
             if (result.Lost)
             {
@@ -553,7 +594,15 @@ public sealed class RelaySessionWorker : IDisposable
                     continue;
                 }
 
-                var polled = await PollOnceAsync(ct).ConfigureAwait(false);
+                lock (_statusGate) _lastAttemptUtc = _time.GetUtcNow();
+
+                // Свой предел на весь вызов: HttpClient.Timeout не покрывает чтение
+                // тела при ResponseHeadersRead, а «зависший» сокет не должен
+                // останавливать опрос навсегда.
+                using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                callCts.CancelAfter(PollCallTimeout);
+
+                var polled = await PollOnceAsync(callCts.Token).ConfigureAwait(false);
                 errorAttempt = 0;
                 if (polled)
                 {
@@ -582,10 +631,18 @@ public sealed class RelaySessionWorker : IDisposable
                 InvalidateOnce();
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex)
             {
-                SetStatus(RelayState.Error, ex.Message);
-                _log.Warn($"Relay: ошибка long-poll ({DisplayName}) — {ex.Message}");
+                // Сюда попадает и TaskCanceledException от нашего PollCallTimeout:
+                // это обычный таймаут сети, а не остановка — опрос продолжается.
+                var timedOut = ex is OperationCanceledException;
+                var detail = timedOut
+                    ? $"relay не ответил за {PollCallTimeout.TotalSeconds:0} с"
+                    : ex.Message;
+                SetStatus(RelayState.Error, detail);
+                _log.Warn(timedOut
+                    ? $"Relay: таймаут ответа ({DisplayName}) — {PollCallTimeout.TotalSeconds:0} с, повтор."
+                    : $"Relay: ошибка long-poll ({DisplayName}) — {ex.Message}");
                 var delay = ex is RelayApiException api
                     ? RelayBackoff.ForApiError(api, errorAttempt++)
                     : RelayBackoff.Delay(errorAttempt++);
@@ -1084,8 +1141,7 @@ public sealed class RelaySessionWorker : IDisposable
     }
 
     private void RefreshStatus()
-    {
-        if (!_config.Current.RelayEnabled)
+    {        if (!_config.Current.RelayEnabled)
         {
             SetStatus(RelayState.Disabled, "Выключен");
             return;
@@ -1142,6 +1198,19 @@ public sealed class RelaySessionWorker : IDisposable
 
     private RelayStatus BuildStatus(RelayState state, string detail)
     {
+        // Честный статус: если relay давно не отвечал, «Подключено» показывать нельзя.
+        var lastSuccess = LastSuccessUtc;
+        if (_config.Current.RelayEnabled && lastSuccess != default &&
+            state is RelayState.Connected or RelayState.WaitingPhone or RelayState.Starting)
+        {
+            var silent = _time.GetUtcNow() - lastSuccess;
+            if (silent > RelayStaleAfter)
+            {
+                state = RelayState.Error;
+                detail = $"relay не отвечает {(int)silent.TotalSeconds} с";
+            }
+        }
+
         var st = _state.Current;
         if (state == RelayState.Connected && st.Paused)
             detail = PausedDetail;

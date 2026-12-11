@@ -32,6 +32,7 @@ public sealed class RelayService : IDisposable
     private int _dispatchCursor;
     private CancellationTokenSource? _cts;
     private Task? _dispatchTask;
+    private Task? _watchdogTask;
     private bool _started;
     private bool _disposed;
     private RelayStatus _status;
@@ -135,6 +136,7 @@ public sealed class RelayService : IDisposable
             worker.Start();
 
         _dispatchTask = Task.Run(() => DispatchLoopAsync(ct), CancellationToken.None);
+        _watchdogTask = Task.Run(() => WatchdogLoopAsync(ct), CancellationToken.None);
 
         if (cfg.RelayEnabled)
         {
@@ -516,6 +518,60 @@ public sealed class RelayService : IDisposable
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Сторож опроса: раз в 10 секунд проверяет, что цикл long-poll жив. Раньше
+    /// необработанный TaskCanceledException (таймаут HttpClient) убивал Task молча,
+    /// и Мост навсегда оставался «подключённым» без единого запроса к relay.
+    /// </summary>
+    private async Task WatchdogLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                if (!_disposed && _config.Current.RelayEnabled)
+                    CheckWorkers();
+                RefreshStatus();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"Relay: сторож опроса — {ex.Message}");
+            }
+        }
+    }
+
+    private void CheckWorkers()
+    {
+        var now = _time.GetUtcNow();
+        foreach (var worker in SnapshotWorkers())
+        {
+            string? reason = null;
+            if (worker.IsPollLoopDead)
+                reason = "цикл опроса завершился";
+            else if (worker.LastSuccessUtc != default &&
+                     now - worker.LastSuccessUtc > TimeSpan.FromMinutes(7))
+                reason = "нет ответа relay больше 7 минут";
+
+            if (reason is null)
+                continue;
+
+            var sid = worker.Sid;
+            var session = _config.Current.RelaySessions.FirstOrDefault(s => s.Sid == sid);
+            if (session is null)
+                continue;
+
+            _log.Warn($"Relay: сессия {ShortSid(sid)} — {reason}; перезапуск опроса.");
+            _ops.Add("relay.restart", $"Опрос relay перезапущен: {reason}", ok: true);
+            RemoveWorker(sid);
+            EnsureWorker(session);
+        }
     }
 
     private async Task DispatchLoopAsync(CancellationToken ct)

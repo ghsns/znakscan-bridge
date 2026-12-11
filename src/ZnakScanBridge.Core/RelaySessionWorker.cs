@@ -1082,8 +1082,22 @@ public sealed class RelaySessionWorker : IDisposable
             st.LastTransferName = "информация о товаре";
             st.LastTransferDirection = "receive";
         });
-        _ops.Add("relay.lookup", $"запросов информации о товаре: {outcome.Accepted}", ok: true);
-        _log.Info($"Relay: от «{DisplayName}» получено запросов информации: {outcome.Accepted}.");
+
+        // Повторная доставка тех же request_id — штатная ситуация (телефон мог
+        // повторить отправку): в «Операции» не пишем, иначе при долгом простое
+        // Моста журнал забивается пачками строк «запросов: 0».
+        if (outcome.Accepted > 0)
+        {
+            _ops.Add("relay.lookup", $"запросов информации о товаре: {outcome.Accepted}", ok: true);
+            _log.Info($"Relay: от «{DisplayName}» получено запросов информации: {outcome.Accepted}.");
+        }
+        else if (outcome.Rejected.Count > 0 || outcome.QueueFull || outcome.RateLimited)
+        {
+            _ops.Add("relay.lookup", $"запросы информации отклонены: {outcome.Rejected.Count}", ok: false);
+            _log.Warn($"Relay: от «{DisplayName}» отклонены запросы информации: {outcome.Rejected.Count}" +
+                      $" (очередь полна: {outcome.QueueFull}, лимит: {outcome.RateLimited}).");
+        }
+
         TouchActivity();
         return true;
     }

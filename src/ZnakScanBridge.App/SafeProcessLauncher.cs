@@ -418,6 +418,44 @@ internal static class SafeProcessLauncher
         return false;
     }
 
+    /// <summary>
+    /// Preferred restart path: start the freshly installed exe in its hidden
+    /// <c>--restart-watchdog &lt;pid&gt;</c> mode. That instance waits for this
+    /// process to exit and then starts the real one, so the restart depends on
+    /// neither cmd/tasklist/find nor PowerShell. Launched through
+    /// <c>ShellExecuteW</c> only; the bundled app never touches
+    /// <c>System.Diagnostics.Process</c> here.
+    /// </summary>
+    public static bool TryStartWatchdog(
+        string exePath, string? arguments, string? workingDirectory, int waitPid,
+        TimeSpan timeout, out string? error)
+    {
+        if (!ValidateDeferred(exePath, waitPid, out error))
+            return false;
+
+        if (!WaitForReady(exePath, TimeSpan.FromSeconds(5), out error))
+            return false;
+
+        var encoded = string.IsNullOrWhiteSpace(arguments)
+            ? ""
+            : Convert.ToBase64String(Encoding.UTF8.GetBytes(arguments));
+        var parameters = "--restart-watchdog " + waitPid.ToString(CultureInfo.InvariantCulture) +
+                         (encoded.Length > 0 ? " --restart-args " + encoded : "");
+        var directory = string.IsNullOrWhiteSpace(workingDirectory)
+            ? Path.GetDirectoryName(exePath)
+            : workingDirectory;
+
+        var result = (long)ShellExecuteW(IntPtr.Zero, "open", exePath, parameters, directory, SW_HIDE);
+        if (result > 32)
+        {
+            error = null;
+            return true;
+        }
+
+        error = $"ShellExecuteW(watchdog): {result}";
+        return false;
+    }
+
     private static bool ValidateDeferred(string exePath, int waitPid, out string? error)
     {
         error = null;

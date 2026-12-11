@@ -113,7 +113,7 @@ public sealed class RestartAfterUpdateTests
                 error = "ComSpec не найден";
                 return false;
             },
-            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+            (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
                 out string? error) =>
             {
                 calls.Add(pid);
@@ -150,7 +150,7 @@ public sealed class RestartAfterUpdateTests
                 error = "не удалось создать .cmd";
                 return false;
             },
-            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+            (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
                 out string? error) =>
             {
                 fallbackPids.Add(pid);
@@ -180,7 +180,7 @@ public sealed class RestartAfterUpdateTests
                 error = null;
                 return true;
             },
-            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+            (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
                 out string? error) =>
             {
                 fallbackCalls++;
@@ -207,7 +207,7 @@ public sealed class RestartAfterUpdateTests
                 error = null;
                 return true;
             },
-            fallback: (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
+            (string exePath, string? args, string? dir, int pid, TimeSpan timeout,
                 out string? error) =>
             {
                 calls++;
@@ -230,7 +230,7 @@ public sealed class RestartAfterUpdateTests
             exe, null, null, 4242, TimeSpan.FromSeconds(120), afterUpdate: true,
             primary: (string _, string? _, string? _, int _, TimeSpan _, out string? _) =>
                 throw new FileNotFoundException("Process assembly missing", "System.Diagnostics.Process"),
-            fallback: (string _, string? _, string? _, int _, TimeSpan _, out string? _) =>
+            (string _, string? _, string? _, int _, TimeSpan _, out string? _) =>
                 throw new TypeLoadException("fallback type load failed"));
 
         Assert.False(result.Started);
@@ -297,3 +297,5 @@ public sealed class ErrorDiagnosticsTests
             Program.LogDirectory);
     }
 }
+
+

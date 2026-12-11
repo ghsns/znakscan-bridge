@@ -32,8 +32,7 @@ internal static class UpdateRestart
         TimeSpan timeout,
         bool afterUpdate,
         DeferredStart primary,
-        DeferredStart fallback,
-        DeferredStart? extra = null)
+        params DeferredStart[] fallbacks)
     {
         if (string.IsNullOrWhiteSpace(exePath))
         {
@@ -44,17 +43,17 @@ internal static class UpdateRestart
         if (TryDeferred(primary, exePath, arguments, directory, processId, timeout, out var primaryError))
             return new Result(true, false, null, null, null);
 
-        if (TryDeferred(fallback, exePath, arguments, directory, processId, timeout, out var fallbackError))
-            return new Result(true, true, primaryError, null, null);
+        var fallbackErrors = new List<string>(fallbacks.Length);
+        foreach (var fallback in fallbacks)
+        {
+            if (TryDeferred(fallback, exePath, arguments, directory, processId, timeout, out var fallbackError))
+                return new Result(true, true, primaryError, null, null);
 
-        string? extraError = null;
-        if (extra is not null &&
-            TryDeferred(extra, exePath, arguments, directory, processId, timeout, out extraError))
-            return new Result(true, true, primaryError, null, null);
+            fallbackErrors.Add(fallback.Method.Name + ": " + (fallbackError ?? "неизвестная ошибка"));
+        }
 
         var error = "основной помощник: " + (primaryError ?? "неизвестная ошибка") +
-                    "; резервный помощник: " + (fallbackError ?? "неизвестная ошибка") +
-                    (extra is null ? "" : "; PowerShell: " + (extraError ?? "неизвестная ошибка"));
+                    (fallbackErrors.Count == 0 ? "" : "; " + string.Join("; ", fallbackErrors));
         return new Result(false, false, primaryError, error,
             ManualMessage(exePath, error, afterUpdate));
     }

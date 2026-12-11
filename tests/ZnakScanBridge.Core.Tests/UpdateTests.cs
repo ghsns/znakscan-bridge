@@ -377,7 +377,8 @@ public sealed class UpdateServiceTests
         TempDir dir,
         FakeFeed feed,
         TransferActivity activity,
-        string current = "1.2.1") => new()
+        string current = "1.2.1",
+        Func<string, bool>? verifyRunnable = null) => new()
         {
             CurrentVersion = current,
             TargetExePath = dir.Combine("ZnakScanBridge.exe"),
@@ -386,6 +387,7 @@ public sealed class UpdateServiceTests
             Activity = activity,
             Enabled = true,
             UpdatePublicKeyHex = TestUpdateSigning.PublicKeyHex,
+            VerifyRunnable = verifyRunnable,
         };
 
     private static UpdateServiceOptions SecondOptions(
@@ -939,4 +941,41 @@ public sealed class UpdateIdleApplyTests
         Assert.False(ready.Task.IsCompleted);
         Assert.Equal(UpdateStatus.Ready, service.State.Status);
     }
+
+    [Fact]
+    public async Task ApplyIsPostponedWhenDownloadedExeDoesNotStart()
+    {
+        using var dir = new TempDir("idle-apply-verify");
+        var payload = System.Text.Encoding.UTF8.GetBytes("new-bridge-binary-1.2.2");
+        var sha = TestFiles.Sha256Hex(payload);
+        var manifest = TestUpdateSigning.Manifest(
+            "1.2.2", "https://example.test/ZnakScanBridge.exe", sha);
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        File.WriteAllText(exe, "old-binary");
+
+        var feed = new FakeFeed { Manifest = manifest, Payload = payload };
+        var options = new UpdateServiceOptions
+        {
+            CurrentVersion = "1.2.1",
+            TargetExePath = exe,
+            DownloadDirectory = dir.Combine("update"),
+            Feed = feed,
+            Activity = new TransferActivity(),
+            Enabled = true,
+            UpdatePublicKeyHex = TestUpdateSigning.PublicKeyHex,
+            VerifyRunnable = _ => false,
+        };
+        using var service = new UpdateService(options);
+
+        var state = await service.CheckNowAsync();
+        Assert.Equal(UpdateStatus.Ready, state.Status);
+
+        var result = service.TryApplyOnExit(TimeSpan.Zero);
+
+        Assert.Equal(UpdateApplyStatus.Deferred, result.Status);
+        Assert.Equal("old-binary", File.ReadAllText(exe));
+        Assert.Equal(UpdateStatus.Ready, service.State.Status);
+        Assert.True(File.Exists(state.FilePath));
+    }
 }
+

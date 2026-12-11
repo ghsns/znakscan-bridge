@@ -131,6 +131,7 @@ internal sealed class AppBootstrap : IDisposable
             Log = Log,
             Activity = Transfers,
             IsIdle = HasNoActiveExchange,
+            VerifyRunnable = UpdateProbe.CanRun,
         });
         _watcher = new InboxWatcher(cfg.InDir);
 

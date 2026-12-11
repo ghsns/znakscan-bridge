@@ -11,6 +11,11 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // The freshly installed exe waits for the old process and starts the real
+        // instance. Handled before anything else: no mutex, config, UI or logging.
+        if (RestartWatchdog.TryRun(args, out var watchdogExit))
+            return watchdogExit;
+
         var cli = CliOptions.Parse(args);
 
         if (cli.ShowHelp)
@@ -447,6 +452,7 @@ internal static class Program
         var result = UpdateRestart.Schedule(
             exe, argString, directory, Environment.ProcessId, TimeSpan.FromSeconds(120),
             afterUpdate,
+            SafeProcessLauncher.TryStartWatchdog,
             SafeProcessLauncher.TryStartAfterExit,
             SafeProcessLauncher.TryStartAfterExitFallback,
             SafeProcessLauncher.TryStartAfterExitPowerShell);

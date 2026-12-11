@@ -48,6 +48,12 @@ public sealed class UpdateServiceOptions
     public TimeSpan IdleApplyDelay { get; init; } = TimeSpan.FromMinutes(1);
     /// <summary>True when no phone exchange is running; null disables auto-install.</summary>
     public Func<bool>? IsIdle { get; init; }
+    /// <summary>
+    /// Optional pre-flight: returns true when the downloaded exe actually starts
+    /// (<c>--health</c>). A false result postpones the swap, so a broken or
+    /// blocked update never replaces the working exe.
+    /// </summary>
+    public Func<string, bool>? VerifyRunnable { get; init; }
     /// <summary>How often the idle predicate is polled (tests use a few milliseconds).</summary>
     public TimeSpan IdleCheckInterval { get; init; } = TimeSpan.FromSeconds(20);
     public bool Enabled { get; init; } = true;
@@ -413,6 +419,27 @@ public sealed class UpdateService : IDisposable
                 "Обновление отклонено: " + problem, null));
             return new UpdateApplyResult(UpdateApplyStatus.Failed, state.Version,
                 "Обновление отклонено: " + problem);
+        }
+
+        // Pre-flight: the downloaded exe must actually start before it replaces
+        // the working one. A blocked binary (AV, broken build, missing runtime)
+        // stays in the update folder and is retried, never installed blindly.
+        if (_options.VerifyRunnable is { } verifyRunnable)
+        {
+            bool canRun;
+            try { canRun = verifyRunnable(state.FilePath); }
+            catch (Exception ex)
+            {
+                _log?.Warn("Обновления: проверка запуска упала — " + ex.Message);
+                canRun = false;
+            }
+
+            if (!canRun)
+            {
+                _log?.Warn($"Обновления: {state.Version} не запускается (--health) — установка отложена.");
+                return new UpdateApplyResult(UpdateApplyStatus.Deferred, state.Version,
+                    "Скачанный exe не запускается, обновление отложено.");
+            }
         }
 
         lock (_gate)

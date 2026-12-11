@@ -24,6 +24,8 @@ internal sealed class TrayAppContext : ApplicationContext
     private bool _trayNoticeShown;
     private string? _announcedUpdateVersion;
     private string? _balloonTarget;
+    /// <summary>Запуск elevated-помощника после закрытия трея и освобождения порта.</summary>
+    private Action? _postExitAction;
 
     /// <summary>Set when the exe was replaced on exit; Program starts the new build afterwards.</summary>
     public bool RestartRequested { get; private set; }
@@ -604,6 +606,7 @@ internal sealed class TrayAppContext : ApplicationContext
             _main = new MainForm(_app);
             _main.HiddenToTray += OnMainHiddenToTray;
             _main.ExitRequested += OnMainExitRequested;
+            _main.ServiceRequested += OnServiceRequested;
             _main.FormClosed += (_, _) =>
             {
                 _main = null;
@@ -645,6 +648,36 @@ internal sealed class TrayAppContext : ApplicationContext
     }
 
     private void OnMainExitRequested() => ExitApp(confirmUnfinished: false);
+
+    /// <summary>
+    /// Кнопка «Установить/удалить службу»: сначала закрываем трей (Dispose
+    /// освобождает порт 8737 и блокировку папки данных), затем запускаем elevated
+    /// помощник. UAC-запрос появляется уже после закрытия окна — так служба не
+    /// конфликтует с текущим экземпляром за порт.
+    /// </summary>
+    private void OnServiceRequested(BridgeServiceAction action)
+    {
+        if (_exiting)
+            return;
+
+        _postExitAction = () =>
+        {
+            if (ServiceInstaller.LaunchElevated(action, out var error))
+                return;
+
+            try
+            {
+                MessageBox.Show(
+                    "Служба не установлена: " + error + ".\n\n" +
+                    "Системные настройки не изменены. Запустите МОСТ снова, чтобы вернуться " +
+                    "к обычному режиму, и повторите установку при необходимости.",
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            catch { /* сеанс уже завершается */ }
+        };
+
+        ExitApp(confirmUnfinished: false);
+    }
 
     private void ExitApp() => ExitApp(confirmUnfinished: true);
 
@@ -723,12 +756,40 @@ internal sealed class TrayAppContext : ApplicationContext
         try { if (_journal is { IsDisposed: false }) _journal.Close(); } catch { /* ignore */ }
         try { _main?.CloseForExit(); } catch { /* ignore */ }
 
-        ApplyPendingUpdateOnExit();
+        // При установке службы exe не подменяем: установщик сам запустит службу,
+        // а обновление применится при её штатной остановке.
+        if (_postExitAction is null)
+            ApplyPendingUpdateOnExit();
 
         _tray.Visible = false;
         _tray.Dispose();
         _app.Dispose();
+        RunPostExitAction();
         ExitThread();
+    }
+
+    /// <summary>Запуск UAC-помощника уже после освобождения порта и папки данных.</summary>
+    private void RunPostExitAction()
+    {
+        var action = _postExitAction;
+        _postExitAction = null;
+        if (action is null)
+            return;
+
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            Program.LogLifecycle("Не удалось запустить elevated-помощник службы", ex);
+            try
+            {
+                MessageBox.Show("Не удалось запустить помощник службы: " + ex.Message,
+                    AppInfo.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch { /* сеанс уже завершается */ }
+        }
     }
 
     /// <summary>

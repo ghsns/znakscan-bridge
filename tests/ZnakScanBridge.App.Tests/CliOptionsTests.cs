@@ -71,4 +71,72 @@ public sealed class CliOptionsTests
         Assert.Null(cli.PrintScanSettingsPath);
         Assert.Null(cli.Error);
     }
+
+    [Fact]
+    public void ServiceFlags_AreNotUnknownArguments()
+    {
+        var service = CliOptions.Parse(new[] { "--service", "--config", @"C:\ProgramData\ZnakScanBridge\config.json" });
+
+        Assert.True(service.Service);
+        Assert.Equal(@"C:\ProgramData\ZnakScanBridge\config.json", service.ConfigPath);
+        Assert.Null(service.Error);
+
+        var install = CliOptions.Parse(new[] { "--install-service", "--config", @"C:\ProgramData\ZnakScanBridge\config.json" });
+        Assert.True(install.InstallService);
+        Assert.Null(install.Error);
+
+        var uninstall = CliOptions.Parse(new[] { "--uninstall-service" });
+        Assert.True(uninstall.UninstallService);
+        Assert.Null(uninstall.Error);
+    }
+
+    [Fact]
+    public void ServiceCommandLine_IsDetectedBeforeCliParsing()
+    {
+        Assert.True(ServiceCommandLine.IsServiceRequested(new[] { "--service" }));
+        Assert.True(ServiceCommandLine.IsServiceRequested(new[] { "--SERVICE", "--config", "x" }));
+        Assert.False(ServiceCommandLine.IsServiceRequested(new[] { "--headless" }));
+    }
+
+    [Fact]
+    public void ServiceCommandLine_ReadsConfigPath_AndDefaultsToProgramData()
+    {
+        var expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "ZnakScanBridge", "config.json");
+
+        Assert.True(ServiceCommandLine.TryParse(new[] { "--service" }, out var fallback, out var error), error);
+        Assert.Equal(expected, fallback);
+
+        Assert.True(ServiceCommandLine.TryParse(
+            new[] { "--service", "--config", @"C:\ProgramData\ZnakScanBridge\config.json" },
+            out var explicitPath, out error), error);
+        Assert.Equal(Path.GetFullPath(@"C:\ProgramData\ZnakScanBridge\config.json"), explicitPath);
+
+        Assert.True(ServiceCommandLine.TryParse(
+            new[] { "--service", @"--config=C:\Temp\svc\config.json" },
+            out var equalsForm, out error), error);
+        Assert.Equal(Path.GetFullPath(@"C:\Temp\svc\config.json"), equalsForm);
+    }
+
+    [Fact]
+    public void ServiceCommandLine_RequiresServiceAndConfigValue()
+    {
+        Assert.False(ServiceCommandLine.TryParse(new[] { "--config", "x" }, out _, out var noService));
+        Assert.False(string.IsNullOrWhiteSpace(noService));
+
+        Assert.False(ServiceCommandLine.TryParse(new[] { "--service", "--config" }, out _, out var noValue));
+        Assert.False(string.IsNullOrWhiteSpace(noValue));
+    }
+
+    [Fact]
+    public void ElevationRefusal_ExplainsWhyAndWhatToDo()
+    {
+        var text = ServiceInstaller.BuildElevationRequiredMessage("--install-service");
+
+        Assert.Contains("--install-service", text);
+        Assert.Contains("администратора", text);
+        Assert.Contains("UAC", text);
+        Assert.Contains("Ничего не изменено", text);
+    }
 }

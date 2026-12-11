@@ -11,12 +11,26 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Служба Windows: до watchdog, разбора CLI и любого UI. Ошибки здесь идут
+        // в <папка данных>\logs\service.log, а не в MessageBox (LocalSystem без
+        // интерактивного сеанса).
+        if (ServiceCommandLine.IsServiceRequested(args))
+            return WindowsServiceHost.Run(args);
+
         // The freshly installed exe waits for the old process and starts the real
         // instance. Handled before anything else: no mutex, config, UI or logging.
         if (RestartWatchdog.TryRun(args, out var watchdogExit))
             return watchdogExit;
 
         var cli = CliOptions.Parse(args);
+
+        // Elevated-помощники кнопок «Установить как службу…» / «Удалить службу…».
+        // Они сами проверяют UAC, поэтому без прав показывают понятный отказ.
+        if (cli.InstallService)
+            return ServiceInstaller.RunInstall(cli);
+
+        if (cli.UninstallService)
+            return ServiceInstaller.RunUninstall(cli);
 
         if (cli.ShowHelp)
         {
@@ -575,7 +589,7 @@ internal static class Program
     private static readonly object LifecycleGate = new();
     private static readonly object CrashGate = new();
 
-    private static void LogLifecycle(string message, Exception? ex = null)
+    internal static void LogLifecycle(string message, Exception? ex = null)
     {
         try
         {

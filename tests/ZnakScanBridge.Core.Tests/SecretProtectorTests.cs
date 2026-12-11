@@ -52,6 +52,33 @@ public sealed class SecretProtectorTests
         Assert.False(SecretProtector.TryUnprotect(broken, out _, out var error));
         Assert.False(string.IsNullOrWhiteSpace(error));
     }
+
+    [Fact]
+    public void LocalMachineScope_RoundTrips()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var plain = "v2." + new string('c', 32) + "." + new string('D', 43);
+
+        var stored = SecretProtector.Protect(plain, DpapiScope.LocalMachine);
+
+        Assert.StartsWith(SecretProtector.Prefix, stored);
+        Assert.True(SecretProtector.TryUnprotect(
+            stored, out var restored, out var error, DpapiScope.LocalMachine), error);
+        Assert.Equal(plain, restored);
+    }
+
+    [Fact]
+    public void DpapiFlags_SelectTheScope()
+    {
+        var currentUser = SecretProtector.FlagsFor(DpapiScope.CurrentUser);
+        var localMachine = SecretProtector.FlagsFor(DpapiScope.LocalMachine);
+
+        Assert.Equal(0x1, currentUser & 0x1);              // no UI prompt
+        Assert.Equal(0, currentUser & 0x4);                // user scope
+        Assert.Equal(0x4, localMachine & 0x4);             // CRYPTPROTECT_LOCAL_MACHINE
+    }
 }
 
 public sealed class ConfigSecretTests
@@ -95,6 +122,29 @@ public sealed class ConfigSecretTests
         var session = Assert.Single(config.RelaySessions);
         Assert.Equal(expected.RelaySessions[0].PrivateKey, session.PrivateKey);
         Assert.Equal(expected.RelaySessions[0].Token, session.Token);
+        Assert.Empty(reloaded.Warnings);
+    }
+
+    [Fact]
+    public void ServiceScope_IsLocalMachine_AndReadsBackWithTheSameScope()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var service = new ConfigStore(path, temp.Path, DpapiScope.LocalMachine);
+        Assert.Equal(DpapiScope.LocalMachine, service.SecretScope);
+
+        var created = service.Load();
+        var raw = ReadRaw(path);
+        Assert.DoesNotContain(created.ScanApiKey, raw);
+        Assert.Contains(SecretProtector.Prefix, raw);
+
+        var reloaded = new ConfigStore(path, temp.Path, DpapiScope.LocalMachine);
+        var loaded = reloaded.Load();
+
+        Assert.Equal(created.ScanApiKey, loaded.ScanApiKey);
         Assert.Empty(reloaded.Warnings);
     }
 

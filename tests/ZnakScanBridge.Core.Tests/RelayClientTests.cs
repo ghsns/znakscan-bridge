@@ -56,6 +56,7 @@ public sealed class RelayClientTests
             Assert.Equal("Bearer", request.Headers.Authorization!.Scheme);
             var response = new HttpResponseMessage(HttpStatusCode.NoContent);
             response.Headers.TryAddWithoutValidation("X-Peer-Pub", "peer-key");
+            response.Headers.TryAddWithoutValidation("X-Peer-Device", "hmac:device-1");
             return Task.FromResult(response);
         });
         using var http = new HttpClient(handler);
@@ -63,11 +64,13 @@ public sealed class RelayClientTests
         var empty = await client.GetMessagesAsync(new string('a', 32), "v2.token", null, 25, CancellationToken.None);
         Assert.True(empty.NoContent);
         Assert.Equal("peer-key", empty.PeerPublicKey);
+        Assert.Equal("hmac:device-1", empty.PeerDeviceId);
 
         var handler2 = new StubHandler(_ => Task.FromResult(Json(HttpStatusCode.OK, new
         {
             next_after = "01JBQ8Z3K4M5N6P7Q8R9S0T1V2",
             peer_pub = "peer",
+            peer_device_id = "hmac:device-2",
             messages = new[]
             {
                 new
@@ -90,6 +93,7 @@ public sealed class RelayClientTests
         var result = await client2.GetMessagesAsync(new string('a', 32), "v2.token", "after", 25, CancellationToken.None);
         Assert.False(result.NoContent);
         Assert.Equal("peer", result.PeerPublicKey);
+        Assert.Equal("hmac:device-2", result.PeerDeviceId);
         Assert.Single(result.Messages);
         Assert.Equal("result", result.Messages[0].Type);
     }

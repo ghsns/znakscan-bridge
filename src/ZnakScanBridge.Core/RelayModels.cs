@@ -42,7 +42,8 @@ public sealed record RelayPollResult(
     IReadOnlyList<RelayMessage> Messages,
     bool Lost,
     DateTimeOffset? ExpiresAt,
-    long ResponseBytes = 0);
+    long ResponseBytes = 0,
+    string? PeerDeviceId = null);
 
 public sealed class RelayApiException : Exception
 {

@@ -196,6 +196,8 @@ public sealed class RelayRuntimeState
     public string? Sid { get; set; }
     public string? After { get; set; }
     public string? PhonePublicKey { get; set; }
+    /// <summary>Stable per-installation hash reported by the relay (hmac:…).</summary>
+    public string? PhoneDeviceId { get; set; }
     public List<string> Queue { get; set; } = new();
     public List<string> Sent { get; set; } = new();
     public List<string> PendingAcks { get; set; } = new();
@@ -221,6 +223,7 @@ public sealed class RelayRuntimeState
         Sid = Sid,
         After = After,
         PhonePublicKey = PhonePublicKey,
+        PhoneDeviceId = PhoneDeviceId,
         Queue = Queue.ToList(),
         Sent = Sent.ToList(),
         PendingAcks = PendingAcks.ToList(),

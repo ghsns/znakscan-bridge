@@ -759,7 +759,8 @@ public sealed class RelayService : IDisposable
             _pollPolicy,
             _activity,
             OnWorkerInvalidated,
-            _lookup);
+            _lookup,
+            OnWorkerDeviceKnown);
         worker.Changed += OnWorkerChanged;
         worker.PausedChanged += OnWorkerPausedChanged;
         return worker;
@@ -866,13 +867,51 @@ public sealed class RelayService : IDisposable
         }, CancellationToken.None);
     }
 
+    /// <summary>
+    /// A phone paired again: the relay reports the same per-installation hash on
+    /// its new session. The old session is removed (its claims released so the
+    /// packages go to the new phone), instead of leaving a dead duplicate that
+    /// still competes for tasks.
+    /// </summary>
+    private void OnWorkerDeviceKnown(RelaySessionWorker worker)
+    {
+        var device = worker.DeviceId;
+        if (string.IsNullOrWhiteSpace(device) || _disposed)
+            return;
+
+        foreach (var other in SnapshotWorkers())
+        {
+            if (ReferenceEquals(other, worker) ||
+                string.Equals(other.Sid, worker.Sid, StringComparison.Ordinal) ||
+                !string.Equals(other.DeviceId, device, StringComparison.Ordinal))
+                continue;
+
+            _log.Info($"Relay: телефон уже был подключён — сеанс {ShortSid(other.Sid)} «{other.DisplayName}» " +
+                      $"заменён новым {ShortSid(worker.Sid)} «{worker.DisplayName}».");
+            _ops.Add("relay.replace",
+                $"Телефон «{other.DisplayName}» переподключён: старый сеанс заменён, задания переходят новому");
+
+            var oldSid = other.Sid;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await RemoveSessionAsync(oldSid, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _log.Warn($"Relay: не удалось убрать старый сеанс {ShortSid(oldSid)} телефона — {ex.Message}");
+                }
+            }, CancellationToken.None);
+        }
+    }
+
     private void RefreshStatus()
     {
         if (_disposed)
             return;
 
-        var status = ComputeStatus();
-        var changed = false;
+        var status = ComputeStatus();        var changed = false;
         lock (_statusGate)
         {
             if (_status.State != status.State ||

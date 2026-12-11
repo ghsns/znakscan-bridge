@@ -18,6 +18,12 @@ internal sealed class CliOptions
     public int? RunSeconds { get; private set; }
     public bool ShowHelp { get; private set; }
     public bool Health { get; private set; }
+    /// <summary>Запуск в режиме службы Windows (--service; P/Invoke, без UI).</summary>
+    public bool Service { get; private set; }
+    /// <summary>Elevated-помощник: установить службу и выйти.</summary>
+    public bool InstallService { get; private set; }
+    /// <summary>Elevated-помощник: остановить и удалить службу.</summary>
+    public bool UninstallService { get; private set; }
     /// <summary>Force the data folder next to the exe.</summary>
     public bool Portable { get; private set; }
     /// <summary>Data folder (config/state/logs); config path is derived from it.</summary>
@@ -26,6 +32,19 @@ internal sealed class CliOptions
 
     /// <summary>Files passed by «Отправить → ZnakScan» (one or many selected).</summary>
     public List<string> TaskFiles { get; } = new();
+
+    /// <summary>
+    /// Минимальные параметры режима службы. Разбор <c>--service</c> и <c>--config</c>
+    /// выполняется до <see cref="Parse"/> (<c>ServiceCommandLine</c>), чтобы служба
+    /// не показывала MessageBox и не зависела от UI-настроек.
+    /// </summary>
+    internal static CliOptions ForService(string? configPath)
+    {
+        var result = new CliOptions { Service = true };
+        if (!string.IsNullOrWhiteSpace(configPath))
+            result.ConfigPath = configPath;
+        return result;
+    }
 
     public static CliOptions Parse(string[] args)
     {
@@ -91,6 +110,15 @@ internal sealed class CliOptions
                 case "--headless":
                     result.Headless = true;
                     break;
+                case "--service":
+                    result.Service = true;
+                    break;
+                case "--install-service":
+                    result.InstallService = true;
+                    break;
+                case "--uninstall-service":
+                    result.UninstallService = true;
+                    break;
                 case "--minimized":
                     result.Minimized = true;
                     break;
@@ -154,6 +182,9 @@ internal sealed class CliOptions
           --delete-after-process удалять задание после ack вместо перемещения в Processed
           --keep-processed       перемещать задание в Processed (по умолчанию)
           --headless             запуск без окна и трея (для тестов/сервиса)
+          --service              режим службы Windows (вызывается SCM, не вручную)
+          --install-service      установить службу и выйти (нужны права администратора)
+          --uninstall-service    удалить службу и выйти (нужны права администратора)
           --minimized            запуск свёрнутым в трей
           --run-seconds <число>  выйти автоматически через N секунд (headless и GUI)
           --send-task <файл>     отправить CSV/JSON в очередь заданий и выйти

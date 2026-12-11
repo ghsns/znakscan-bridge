@@ -36,6 +36,8 @@ internal sealed class MainForm : DpiForm
     private readonly CheckBox _notifyErrors;
     private readonly CheckBox _notifyHints;
     private readonly Button _checkUpdates;
+    private readonly Button _installService;
+    private readonly Button _uninstallService;
     private readonly Label _archiveHint;
     private readonly TextBox _inPath;
     private readonly TextBox _outPath;
@@ -104,6 +106,12 @@ internal sealed class MainForm : DpiForm
 
     /// <summary>The user chose to leave the application (close dialog or the tray-minimize option is off).</summary>
     public event Action? ExitRequested;
+
+    /// <summary>
+    /// «Установить как службу…» / «Удалить службу…»: трей закрывается, порт
+    /// освобождается, а TrayAppContext запускает elevated-помощник.
+    /// </summary>
+    public event Action<BridgeServiceAction>? ServiceRequested;
 
     public MainForm(AppBootstrap app)
     {
@@ -1073,6 +1081,41 @@ internal sealed class MainForm : DpiForm
         settings.Controls.Add(serviceRow);
         settings.SetFlowBreak(serviceRow, true);
 
+        // Служба Windows для серверов 1С: служба запускается до входа в Windows,
+        // без окна и трея. UAC неизбежен, поэтому помощник — отдельный запуск.
+        var serverRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Margin = new Padding(0, 4, 0, 0),
+        };
+        _installService = new Button
+        {
+            Text = "Установить как службу (для сервера)…",
+            AutoSize = true,
+            Margin = new Padding(0, 0, 8, 0),
+        };
+        _installService.Click += OnInstallServiceClick;
+        _toolTip.SetToolTip(_installService,
+            "Служба Windows от LocalSystem: запускается до входа в Windows, без окна и трея. " +
+            "Нужны права администратора (UAC). У службы своя папка данных и новый код сопряжения.");
+        serverRow.Controls.Add(_installService);
+
+        _uninstallService = new Button
+        {
+            Text = "Удалить службу…",
+            AutoSize = true,
+            Margin = new Padding(0),
+        };
+        _uninstallService.Click += OnUninstallServiceClick;
+        _toolTip.SetToolTip(_uninstallService,
+            "Останавливает и удаляет службу Windows. Можно сохранить или удалить папку данных службы.");
+        serverRow.Controls.Add(_uninstallService);
+        settings.Controls.Add(serverRow);
+        settings.SetFlowBreak(serverRow, true);
+
         var versionLabel = new Label
         {
             Text = $"Версия {AppInfo.Version}",
@@ -1904,6 +1947,49 @@ internal sealed class MainForm : DpiForm
             if (button is not null)
                 button.Enabled = true;
         }
+    }
+
+    private void OnInstallServiceClick(object? sender, EventArgs e)
+    {
+        var dataDir = ServiceLayout.DefaultDataDirectory;
+        var pending = _app.HasUnfinishedWork()
+            ? "\n\nВнимание: в текущей очереди есть незавершённые задания. Они останутся " +
+              "в старой папке In и не перейдут службе — завершите их до установки."
+            : "";
+        var answer = MessageBox.Show(this,
+            "Установить МОСТ как службу Windows?\n\n" +
+            "• Служба работает от имени LocalSystem и запускается до входа в Windows.\n" +
+            "• Окна и значка в трее у службы нет.\n" +
+            "• Текущий экземпляр будет закрыт, порт 8737 освободится.\n" +
+            "• Служба создаст свою папку данных " + dataDir + " с новым config.json " +
+            "и новым ключом скана — настройки, очередь и телефоны из трея не переносятся.\n" +
+            "• Телефоны придётся сопрячь заново: 6-значный код появится в файле " +
+            Path.Combine(dataDir, "pairing-code.txt") + ".\n" +
+            "• Windows покажет запрос UAC — без прав администратора установка невозможна." +
+            pending + "\n\n" +
+            "Продолжить?",
+            AppInfo.Title + " — служба Windows",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        ServiceRequested?.Invoke(BridgeServiceAction.Install);
+    }
+
+    private void OnUninstallServiceClick(object? sender, EventArgs e)
+    {
+        var answer = MessageBox.Show(this,
+            "Удалить службу Windows?\n\n" +
+            "Служба будет остановлена и удалена, ежедневная задача перезапуска — тоже.\n" +
+            "Windows покажет запрос UAC. Затем можно сохранить или удалить папку данных службы.\n\n" +
+            "После удаления запустите МОСТ снова — он займёт порт 8737.\n\n" +
+            "Продолжить?",
+            AppInfo.Title + " — служба Windows",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        ServiceRequested?.Invoke(BridgeServiceAction.Uninstall);
     }
 
     private void ApplyConfig(AppConfig cfg)

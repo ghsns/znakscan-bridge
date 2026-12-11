@@ -26,6 +26,7 @@ public sealed class RelaySessionWorker : IDisposable
     private readonly RelayPollPolicy _pollPolicy;
     private readonly TransferActivity _activity;
     private readonly Action<RelaySessionWorker> _onInvalidated;
+    private readonly Action<RelaySessionWorker>? _onDeviceKnown;
     private readonly LookupStore? _lookup;
     private readonly object _statusGate = new();
     private readonly SemaphoreSlim _pollGate = new(1, 1);
@@ -53,7 +54,8 @@ public sealed class RelaySessionWorker : IDisposable
         RelayPollPolicy pollPolicy,
         TransferActivity activity,
         Action<RelaySessionWorker> onInvalidated,
-        LookupStore? lookup = null)
+        LookupStore? lookup = null,
+        Action<RelaySessionWorker>? onDeviceKnown = null)
     {
         _session = session;
         _state = state;
@@ -67,6 +69,7 @@ public sealed class RelaySessionWorker : IDisposable
         _activity = activity;
         _onInvalidated = onInvalidated;
         _lookup = lookup;
+        _onDeviceKnown = onDeviceKnown;
         _lastActivityUtc = _time.GetUtcNow();
         _startedUtc = _lastActivityUtc;
 
@@ -101,6 +104,9 @@ public sealed class RelaySessionWorker : IDisposable
     /// previous run). The code stays hidden even when the phone is briefly offline.
     /// </summary>
     public bool CodeUsed => IsConnected || _state.Current.EverConnected;
+
+    /// <summary>Stable per-installation hash of the phone, reported by the relay.</summary>
+    public string? DeviceId => _state.Current.PhoneDeviceId;
     public bool IsUsable => IsSessionUsable(_session, out _);
 
     /// <summary>
@@ -191,6 +197,13 @@ public sealed class RelaySessionWorker : IDisposable
                     _log.Info($"Relay: телефон «{DisplayName}» подключён к сессии {ShortSid(Sid)}.");
                 }
 
+                if (!string.IsNullOrWhiteSpace(result.PeerDeviceId) &&
+                    !string.Equals(state.PhoneDeviceId, result.PeerDeviceId, StringComparison.Ordinal))
+                {
+                    _state.Update(st => st.PhoneDeviceId = result.PeerDeviceId);
+                    NotifyDeviceKnown();
+                }
+
                 await FlushAcksAsync(ct).ConfigureAwait(false);
                 if (gotPeer)
                     SetStatus(RelayState.Connected, ConnectedDetail());
@@ -212,6 +225,14 @@ public sealed class RelaySessionWorker : IDisposable
                 _ops.Add("relay.join", $"Интернет-режим: телефон «{DisplayName}» подключён");
                 _log.Info($"Relay: телефон «{DisplayName}» подключён к сессии {ShortSid(Sid)}.");
                 state = _state.Current;
+            }
+
+            if (!string.IsNullOrWhiteSpace(result.PeerDeviceId) &&
+                !string.Equals(state.PhoneDeviceId, result.PeerDeviceId, StringComparison.Ordinal))
+            {
+                _state.Update(st => st.PhoneDeviceId = result.PeerDeviceId);
+                state = _state.Current;
+                NotifyDeviceKnown();
             }
 
             var processedAny = false;
@@ -663,6 +684,23 @@ public sealed class RelaySessionWorker : IDisposable
     }
 
     private void TouchActivity() => _lastActivityUtc = _time.GetUtcNow();
+
+    /// <summary>
+    /// The relay reported the phone's stable device hash (or a new one). The
+    /// service compares it with other sessions: the same phone paired again must
+    /// replace its old session instead of living next to it.
+    /// </summary>
+    private void NotifyDeviceKnown()
+    {
+        try
+        {
+            _onDeviceKnown?.Invoke(this);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Relay: не удалось обработать смену устройства телефона — " + ex.Message);
+        }
+    }
 
     /// <summary>
     /// type="progress" from the phone: license report, phone-initiated release and

@@ -106,8 +106,11 @@ public sealed class RelayClient : IRelayClient
             string? peerHeader = null;
             if (response.Headers.TryGetValues("X-Peer-Pub", out var peerValues))
                 peerHeader = peerValues.FirstOrDefault();
+            string? deviceHeader = null;
+            if (response.Headers.TryGetValues("X-Peer-Device", out var deviceValues))
+                deviceHeader = deviceValues.FirstOrDefault();
             var bytes204 = HeaderBytes(response) + (response.Content.Headers.ContentLength ?? 0);
-            return new RelayPollResult(true, after, peerHeader, Array.Empty<RelayMessage>(), false, null, bytes204);
+            return new RelayPollResult(true, after, peerHeader, Array.Empty<RelayMessage>(), false, null, bytes204, deviceHeader);
         }
         if (!response.IsSuccessStatusCode)
             await ThrowApiErrorAsync(response, ct).ConfigureAwait(false);
@@ -148,7 +151,8 @@ public sealed class RelayClient : IRelayClient
             messages,
             root.TryGetProperty("lost", out var lost) && lost.ValueKind == JsonValueKind.True,
             GetDate(root, "expires_at"),
-            HeaderBytes(response) + Encoding.UTF8.GetByteCount(body));
+            HeaderBytes(response) + Encoding.UTF8.GetByteCount(body),
+            GetString(root, "peer_device_id"));
     }
 
     /// <summary>Rough HTTP header overhead, used only for the traffic estimate.</summary>

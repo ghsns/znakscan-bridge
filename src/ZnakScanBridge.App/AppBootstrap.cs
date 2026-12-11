@@ -22,16 +22,25 @@ internal sealed class AppBootstrap : IDisposable
     private readonly object _oneCGate = new();
     private readonly string _oneCSettingsPath;
     private (int Port, string Key, bool Enabled)? _lastOneC;
+    private readonly string? _pairCodePath;
+    private readonly bool _isService;
 
     public AppBootstrap(CliOptions cli, string? oneCSettingsDirectory = null)
     {
         DataLocation = ResolveDataLocation(cli);
+        _isService = cli.Service;
         _oneCSettingsPath = Path.Combine(
             string.IsNullOrWhiteSpace(oneCSettingsDirectory)
                 ? OneCSettingsWriter.ExecutableDirectory
                 : oneCSettingsDirectory,
             OneCSettingsWriter.FileName);
-        Config = new ConfigStore(DataLocation.ConfigPath);
+        // Служба работает от LocalSystem: секреты в области LocalMachine, а свежий
+        // config.json кладёт In/Out/Processed внутрь C:\ProgramData\ZnakScanBridge.
+        // Трей сохраняет прежнее поведение (CurrentUser).
+        Config = new ConfigStore(
+            DataLocation.ConfigPath,
+            cli.Service ? DataLocation.DataDir : null,
+            cli.Service ? DpapiScope.LocalMachine : DpapiScope.CurrentUser);
         Config.Load();
         if (DataLocation.CreatedFresh)
             DataDirectory.EnsureDataFiles(DataLocation.DataDir);
@@ -71,6 +80,16 @@ internal sealed class AppBootstrap : IDisposable
                  $"удалять после обработки={cfg.DeleteAfterProcess}.");
         _lastOneC = OneCSignature(cfg);
         WriteOneCSettings(cfg);
+
+        // У службы нет окна, где показан 6-значный код. Пишем его в файл рядом с
+        // config.json (папка закрыта ACL: SYSTEM и Администраторы): администратор
+        // сервера читает код и сопрягает телефон заново. В журнал код не пишется.
+        if (cli.Service)
+        {
+            _pairCodePath = Path.Combine(DataLocation.DataDir, "pairing-code.txt");
+            PairingCode.Changed += WritePairingCodeFile;
+            WritePairingCodeFile();
+        }
 
         Operations = new OperationLog();
         Tasks = new TaskStore(
@@ -254,9 +273,8 @@ internal sealed class AppBootstrap : IDisposable
             ? $"HTTP: {Server.BoundPrefix} ({(Server.LanMode ? "LAN" : "только localhost")})."
             : $"HTTP не запущен: {Server.LastError}");
 
-        if (cfg.Autostart)
+        if (cfg.Autostart && !_isService)
             SyncAutostart(true);
-
         var initial = Tasks.Refresh();
         Log.Info($"Очередь: ожидают {initial.Count(v => v.Status == PackageStatus.Pending && !v.ResultReceived)}, " +
                  $"в работе {initial.Count(v => v.Status == PackageStatus.Claimed)}.");
@@ -289,6 +307,32 @@ internal sealed class AppBootstrap : IDisposable
             }
         }
 
+        return FinishHeadless();
+    }
+
+    /// <summary>
+    /// Цикл для службы Windows: тот же headless-старт, но остановку запрашивает
+    /// SCM (STOP/SHUTDOWN), а не Ctrl+C. <paramref name="started"/> вызывается
+    /// после успешного <see cref="Start"/>, чтобы хост сообщил SERVICE_RUNNING.
+    /// </summary>
+    internal int RunService(Func<bool> stopRequested, Action? started = null)
+    {
+        Start();
+        Log.Info("Режим службы Windows: без окна, трея и консоли.");
+        started?.Invoke();
+
+        while (!_disposed && !stopRequested())
+            Thread.Sleep(250);
+
+        return FinishHeadless();
+    }
+
+    /// <summary>
+    /// Общий выход headless-режима и службы: применить скачанное обновление и
+    /// освободить порт/файлы. Возвращает 0, если HTTP-сервер работал.
+    /// </summary>
+    private int FinishHeadless()
+    {
         // Headless installs have no tray/exit hook: apply a downloaded update
         // before leaving so the next start uses the new build.
         try
@@ -311,6 +355,27 @@ internal sealed class AppBootstrap : IDisposable
         var ok = Server.IsRunning && Server.LastError is null;
         Dispose();
         return ok ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Шесть цифр сопряжения для службы: без окна их негде показать, поэтому код
+    /// лежит в <c>pairing-code.txt</c> рядом с config.json. Папка данных службы
+    /// закрыта ACL (SYSTEM + Администраторы), в журнал сам код не попадает.
+    /// </summary>
+    private void WritePairingCodeFile()
+    {
+        if (_pairCodePath is null)
+            return;
+
+        try
+        {
+            File.WriteAllText(_pairCodePath, PairingCode.Current + Environment.NewLine);
+            Log.Info("Служба: код сопряжения обновлён в " + _pairCodePath + " (в журнал не пишется).");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"Служба: не удалось записать код сопряжения: {ex.Message}");
+        }
     }
 
     private void OnInboxChanged()
@@ -352,7 +417,9 @@ internal sealed class AppBootstrap : IDisposable
         if (_lastAutostart != cfg.Autostart)
         {
             _lastAutostart = cfg.Autostart;
-            SyncAutostart(cfg.Autostart);
+            // У службы нет входа пользователя и трея: HKCU\Run ей не нужен.
+            if (!_isService)
+                SyncAutostart(cfg.Autostart);
         }
 
         if (_started && _lastDiscovery != cfg.LanDiscoveryEnabled)
@@ -650,6 +717,8 @@ internal sealed class AppBootstrap : IDisposable
         try { Server.Dispose(); } catch { /* ignore */ }
         try { PairingCode.Dispose(); } catch { /* ignore */ }
         try { PairingTicket.Dispose(); } catch { /* ignore */ }
+        // Не оставлять на диске устаревший код сопряжения остановленной службы.
+        try { if (_pairCodePath is not null) File.Delete(_pairCodePath); } catch { /* ignore */ }
         Log.Info("ZnakScan Bridge остановлен.");
         Log.Dispose();
     }

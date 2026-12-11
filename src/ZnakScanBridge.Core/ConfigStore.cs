@@ -11,12 +11,22 @@ public sealed class ConfigStore
     private readonly object _gate = new();
     private readonly List<string> _warnings = new();
     private readonly string? _defaultRoot;
+    private readonly DpapiScope _secretScope;
     private AppConfig _config = new();
     private bool _loaded;
 
-    public ConfigStore(string? configPath = null, string? defaultRoot = null)
+    /// <summary>
+    /// <paramref name="secretScope"/> selects the DPAPI scope of the config secrets:
+    /// the tray keeps CurrentUser, the Windows service uses LocalMachine because it
+    /// runs as LocalSystem (LocalSystem cannot decrypt a CurrentUser blob).
+    /// </summary>
+    public ConfigStore(
+        string? configPath = null,
+        string? defaultRoot = null,
+        DpapiScope secretScope = DpapiScope.CurrentUser)
     {
         _defaultRoot = string.IsNullOrWhiteSpace(defaultRoot) ? null : Path.GetFullPath(defaultRoot);
+        _secretScope = secretScope;
         ConfigPath = string.IsNullOrWhiteSpace(configPath)
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge", "config.json")
             : Path.GetFullPath(configPath);
@@ -28,6 +38,8 @@ public sealed class ConfigStore
 
     public string ConfigPath { get; }
     public string BaseDir { get; }
+    /// <summary>DPAPI scope used for config secrets (CurrentUser for the tray).</summary>
+    public DpapiScope SecretScope => _secretScope;
     public string LogDir { get; }
     public string StatePath { get; }
     public string RelayStatePath { get; }
@@ -72,7 +84,7 @@ public sealed class ConfigStore
                 }
             }
 
-            UnprotectSecrets(config);
+            UnprotectSecrets(config, _secretScope);
             Normalize(config);
             _config = config;
             _loaded = true;
@@ -349,33 +361,34 @@ public sealed class ConfigStore
     private void SaveLocked()
     {
         Directory.CreateDirectory(BaseDir);
-        // Secrets are encrypted on disk (DPAPI CurrentUser) but stay plain in memory.
+        // Secrets are encrypted on disk (DPAPI; the service uses LocalMachine) but
+        // stay plain in memory.
         var stored = _config.Clone();
-        ProtectSecrets(stored);
+        ProtectSecrets(stored, _secretScope);
         var json = JsonSerializer.Serialize(stored, JsonDefaults.Config);
         var tmp = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
         File.WriteAllText(tmp, json);
         File.Move(tmp, ConfigPath, overwrite: true);
     }
 
-    private static void ProtectSecrets(AppConfig c)
+    private static void ProtectSecrets(AppConfig c, DpapiScope scope)
     {
-        c.ScanApiKey = SecretProtector.Protect(c.ScanApiKey);
-        c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret);
+        c.ScanApiKey = SecretProtector.Protect(c.ScanApiKey, scope);
+        c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret, scope);
         if (!string.IsNullOrWhiteSpace(c.ErrorReportKey))
-            c.ErrorReportKey = SecretProtector.Protect(c.ErrorReportKey);
+            c.ErrorReportKey = SecretProtector.Protect(c.ErrorReportKey, scope);
         foreach (var session in c.RelaySessions ?? new List<RelaySession>())
         {
             if (session is null)
                 continue;
-            session.Token = SecretProtector.Protect(session.Token);
-            session.PrivateKey = SecretProtector.Protect(session.PrivateKey);
+            session.Token = SecretProtector.Protect(session.Token, scope);
+            session.PrivateKey = SecretProtector.Protect(session.PrivateKey, scope);
         }
 
         if (c.RelaySession is { } legacy)
         {
-            legacy.Token = SecretProtector.Protect(legacy.Token);
-            legacy.PrivateKey = SecretProtector.Protect(legacy.PrivateKey);
+            legacy.Token = SecretProtector.Protect(legacy.Token, scope);
+            legacy.PrivateKey = SecretProtector.Protect(legacy.PrivateKey, scope);
         }
     }
 
@@ -384,11 +397,11 @@ public sealed class ConfigStore
     /// read as is and encrypted on the next save. A secret from another machine or
     /// user cannot be decrypted: it is cleared with a clear warning and regenerated.
     /// </summary>
-    private void UnprotectSecrets(AppConfig c)
+    private void UnprotectSecrets(AppConfig c, DpapiScope scope)
     {
         if (SecretProtector.IsProtected(c.ScanApiKey))
         {
-            if (SecretProtector.TryUnprotect(c.ScanApiKey, out var scanKey, out var error))
+            if (SecretProtector.TryUnprotect(c.ScanApiKey, out var scanKey, out var error, scope))
             {
                 c.ScanApiKey = scanKey;
             }
@@ -402,7 +415,7 @@ public sealed class ConfigStore
 
         if (SecretProtector.IsProtected(c.RelayDeviceSecret))
         {
-            if (SecretProtector.TryUnprotect(c.RelayDeviceSecret, out var secret, out var error))
+            if (SecretProtector.TryUnprotect(c.RelayDeviceSecret, out var secret, out var error, scope))
             {
                 c.RelayDeviceSecret = secret;
             }
@@ -417,7 +430,7 @@ public sealed class ConfigStore
         if (!string.IsNullOrWhiteSpace(c.ErrorReportKey) &&
             SecretProtector.IsProtected(c.ErrorReportKey))
         {
-            if (SecretProtector.TryUnprotect(c.ErrorReportKey, out var errorKey, out _))
+            if (SecretProtector.TryUnprotect(c.ErrorReportKey, out var errorKey, out _, scope))
                 c.ErrorReportKey = errorKey;
             else
                 c.ErrorReportKey = "";
@@ -427,19 +440,19 @@ public sealed class ConfigStore
         foreach (var session in c.RelaySessions)
         {
             if (session is not null)
-                UnprotectRelaySession(session);
+                UnprotectRelaySession(session, scope);
         }
 
         if (c.RelaySession is { } legacy)
-            UnprotectRelaySession(legacy);
+            UnprotectRelaySession(legacy, scope);
     }
 
-    private void UnprotectRelaySession(RelaySession session)
+    private void UnprotectRelaySession(RelaySession session, DpapiScope scope)
     {
         var broken = false;
         if (SecretProtector.IsProtected(session.Token))
         {
-            if (SecretProtector.TryUnprotect(session.Token, out var token, out _))
+            if (SecretProtector.TryUnprotect(session.Token, out var token, out _, scope))
                 session.Token = token;
             else
                 broken = true;
@@ -447,7 +460,7 @@ public sealed class ConfigStore
 
         if (SecretProtector.IsProtected(session.PrivateKey))
         {
-            if (SecretProtector.TryUnprotect(session.PrivateKey, out var key, out _))
+            if (SecretProtector.TryUnprotect(session.PrivateKey, out var key, out _, scope))
                 session.PrivateKey = key;
             else
                 broken = true;

@@ -36,7 +36,12 @@ public sealed class AdminRelayApiTests : IDisposable
             _config, _tasks, _log, _ops, _temp.Combine("relay-state.json"), _ => _fake);
         _server = new BridgeServer(
             _config, _tasks, _log, _ops,
-            new BridgeServerOptions { ListenerPrefixes = new[] { baseUrl }, Version = "test" },
+            new BridgeServerOptions
+            {
+                ListenerPrefixes = new[] { baseUrl },
+                Version = "test",
+                PairingPageToken = "pairing-test-token",
+            },
             relay: _relay);
         Assert.True(_server.Start(), _server.LastError);
         _anon = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(20) };
@@ -327,6 +332,79 @@ public sealed class AdminRelayApiTests : IDisposable
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         using var doc = await JsonAsync(response);
         Assert.Equal("phone_limit", doc.RootElement.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task PairingPage_RequiresLoopbackAndToken()
+    {
+        var denied = await _anon.GetAsync("pairing");
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+
+        var wrong = await _anon.GetAsync("pairing?t=nope");
+        Assert.Equal(HttpStatusCode.Forbidden, wrong.StatusCode);
+
+        var page = await _anon.GetAsync("pairing?t=pairing-test-token");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        var html = await page.Content.ReadAsStringAsync();
+        Assert.Contains("Добавить телефон", html);
+        Assert.Contains("img-src data:", page.Headers.GetValues("Content-Security-Policy").Single());
+
+        try
+        {
+            _server.TreatAsNonLoopbackForTests = true;
+            var remote = await _anon.GetAsync("pairing?t=pairing-test-token");
+            Assert.Equal(HttpStatusCode.Forbidden, remote.StatusCode);
+        }
+        finally
+        {
+            _server.TreatAsNonLoopbackForTests = false;
+        }
+    }
+
+    [Fact]
+    public async Task PairingPage_PostWithoutToken_DoesNotAddPhone()
+    {
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["action"] = "add",
+            ["name"] = "Чужой",
+        });
+        var response = await _anon.PostAsync("pairing", content);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(_relay.Phones);
+    }
+
+    [Fact]
+    public async Task PairingPage_PostAdd_CreatesPhoneAndShowsQr()
+    {
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["t"] = "pairing-test-token",
+            ["action"] = "add",
+            ["name"] = "Склад",
+        });
+        var response = await _anon.PostAsync("pairing", content);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Single(_relay.Phones);
+
+        var html = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Склад", html);
+        Assert.Contains("data:image/png;base64,", html);
+    }
+
+    [Fact]
+    public async Task PairingPage_PostDelete_RemovesPhone()
+    {
+        var phone = await _relay.AddPhoneAsync("Старый");
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["t"] = "pairing-test-token",
+            ["action"] = "delete",
+            ["sid"] = phone.Sid,
+        });
+        var response = await _anon.PostAsync("pairing", content);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Empty(_relay.Phones);
     }
 
     private sealed class FakeRelayClient : IRelayClient

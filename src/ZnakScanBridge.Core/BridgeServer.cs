@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -21,6 +22,12 @@ public sealed class BridgeServerOptions
     public TimeSpan RestartDelay { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>Upper bound for the restart backoff (network change, sleep, port in use).</summary>
     public TimeSpan RestartDelayMax { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>
+    /// Токен локальной страницы сопряжения (<c>/pairing</c>). Задаётся только в
+    /// режиме службы: страница заменяет окно, в котором обычно виден QR. Без
+    /// токена страница недоступна.
+    /// </summary>
+    public string? PairingPageToken { get; init; }
     public string Version { get; init; } = BridgeInfo.DefaultVersion;
 }
 
@@ -564,6 +571,33 @@ public sealed class BridgeServer : IDisposable
             {
                 if (method != "GET") { await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false); return; }
                 await WriteHtmlAsync(context, 200, RootPage()).ConfigureAwait(false);
+                return;
+            }
+
+            // Окна у службы нет: QR и кнопки сопряжения отдаёт эта локальная
+            // страница. Только 127.0.0.1 и только по токену из pairing-url.txt,
+            // иначе любая внешняя страница могла бы POST-ом добавить телефон.
+            if (path == "/pairing")
+            {
+                if (!IsLoopbackRequest(context))
+                {
+                    _ops.Add("relay.admin", "страница сопряжения с нелокального адреса", ip, false);
+                    await WriteJsonAsync(context, 403, new
+                    {
+                        ok = false,
+                        error = "loopback_only",
+                        detail = "pairing page is available only on 127.0.0.1/::1",
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method is not ("GET" or "POST"))
+                {
+                    await MethodNotAllowedAsync(context, "GET, POST").ConfigureAwait(false);
+                    return;
+                }
+
+                await HandlePairingPageAsync(context, ip, method).ConfigureAwait(false);
                 return;
             }
 
@@ -3957,6 +3991,297 @@ public sealed class BridgeServer : IDisposable
               <p class="hint">{{BridgeInfo.UiProductName}} {{_options.Version}} · подключение только по локальной сети</p>
             </div></body></html>
             """;
+    }
+
+    /// <summary>
+    /// Локальная страница сопряжения для режима службы. Окна у службы нет, поэтому
+    /// QR-код и кнопки «Добавить/Перевыпустить/Удалить» отдаёт HTTP, но только на
+    /// 127.0.0.1 и только по токену: иначе любая открытая в браузере страница могла
+    /// бы POST-ом создать телефон и получить доступ к сессии.
+    /// </summary>
+    private async Task HandlePairingPageAsync(HttpListenerContext context, string ip, string method)
+    {
+        var expected = _options.PairingPageToken;
+        if (string.IsNullOrEmpty(expected))
+        {
+            await WritePairingHtmlAsync(context, 404, PairingNoticeHtml(
+                "Страница сопряжения",
+                "Доступна только в режиме службы Windows. В обычном режиме QR-код " +
+                "показывает окно «Модуль связи с телефоном».")).ConfigureAwait(false);
+            return;
+        }
+
+        Dictionary<string, string>? form = null;
+        if (method == "POST")
+            form = await ReadUrlEncodedFormAsync(context).ConfigureAwait(false);
+
+        var presented = method == "POST"
+            ? form?.GetValueOrDefault("t")
+            : context.Request.QueryString["t"];
+
+        if (!TokenGenerator.FixedTimeEquals(expected, presented))
+        {
+            await WritePairingHtmlAsync(context, 403, PairingNoticeHtml(
+                "Нет доступа",
+                "Откройте ссылку из файла pairing-url.txt в папке данных Моста: " +
+                "в ней есть токен этой страницы.")).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST")
+        {
+            if (await RunPairingActionAsync(form!, ip).ConfigureAwait(false))
+            {
+                context.Response.StatusCode = 303;
+                context.Response.RedirectLocation = "/pairing?t=" + Uri.EscapeDataString(expected);
+                context.Response.ContentLength64 = 0;
+                return;
+            }
+
+            // Действие не выполнилось (лимит, сессия уже удалена): показываем
+            // страницу заново, без редиректа, чтобы ошибка не терялась.
+        }
+
+        await WritePairingHtmlAsync(context, 200, PairingPageHtml(expected)).ConfigureAwait(false);
+    }
+
+    private async Task<bool> RunPairingActionAsync(Dictionary<string, string> form, string ip)
+    {
+        var relay = _relay;
+        if (relay is null)
+            return false;
+
+        var action = form.GetValueOrDefault("action") ?? "";
+        var sid = form.GetValueOrDefault("sid") ?? "";
+        try
+        {
+            switch (action)
+            {
+                case "add":
+                {
+                    if (_config.Current.RelaySessions.Count >= RelayDefaults.MaxPhones)
+                        return false;
+
+                    var name = (form.GetValueOrDefault("name") ?? "").Trim();
+                    if (name.Length == 0)
+                        name = "Телефон";
+                    if (name.Length > 40)
+                        name = name[..40];
+
+                    var phone = await relay.AddPhoneAsync(name).ConfigureAwait(false);
+                    _ops.Add("relay.admin", $"страница сопряжения: добавлен телефон «{name}»", ip, true);
+                    _log.Info($"Сопряжение: добавлен телефон «{name}» ({ShortSid(phone.Sid)}).");
+                    return true;
+                }
+
+                case "reissue":
+                {
+                    if (!_config.Current.RelaySessions.Any(s => string.Equals(s.Sid, sid, StringComparison.Ordinal)))
+                        return false;
+
+                    await relay.RegenerateSessionAsync(sid).ConfigureAwait(false);
+                    _ops.Add("relay.admin", $"страница сопряжения: код перевыпущен ({ShortSid(sid)})", ip, true);
+                    _log.Info($"Сопряжение: код сессии {ShortSid(sid)} перевыпущен.");
+                    return true;
+                }
+
+                case "delete":
+                {
+                    if (!await relay.RemoveSessionAsync(sid).ConfigureAwait(false))
+                        return false;
+
+                    _ops.Add("relay.admin", $"страница сопряжения: телефон удалён ({ShortSid(sid)})", ip, true);
+                    _log.Info($"Сопряжение: сессия {ShortSid(sid)} удалена.");
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Warn($"Сопряжение: действие «{action}» не выполнено — {ex.Message}");
+        }
+
+        return false;
+    }
+
+    private static async Task<Dictionary<string, string>> ReadUrlEncodedFormAsync(HttpListenerContext context)
+    {
+        var body = await MultipartFormParser.ReadBodyAsync(
+            context.Request.InputStream,
+            context.Request.ContentLength64,
+            8 * 1024).ConfigureAwait(false);
+
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in Encoding.UTF8.GetString(body).Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var index = pair.IndexOf('=');
+            var key = index < 0 ? pair : pair[..index];
+            var value = index < 0 ? "" : pair[(index + 1)..];
+            var decodedKey = WebUtility.UrlDecode(key);
+            if (!string.IsNullOrEmpty(decodedKey))
+                result[decodedKey] = WebUtility.UrlDecode(value);
+        }
+
+        return result;
+    }
+
+    private string PairingPageHtml(string token)
+    {
+        var relay = _relay;
+        var cfg = _config.Current;
+        var phones = relay?.Phones ?? Array.Empty<RelayPhone>();
+        var escapedToken = WebUtility.HtmlEncode(token);
+
+        var sb = new StringBuilder(4096);
+        sb.Append("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">")
+          .Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+          .Append("<title>Сопряжение телефона — ")
+          .Append(WebUtility.HtmlEncode(BridgeInfo.UiProductName))
+          .Append("</title><style>")
+          .Append("body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#0f172a;color:#e2e8f0;padding:24px;box-sizing:border-box}")
+          .Append("h1{font-size:22px;margin:0 0 6px}p{color:#94a3b8;line-height:1.5;margin:6px 0}")
+          .Append(".wrap{max-width:960px;margin:0 auto}.grid{display:flex;flex-wrap:wrap;gap:16px;margin-top:18px}")
+          .Append(".card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:16px;width:300px}")
+          .Append(".qr{background:#fff;border-radius:12px;padding:8px;display:flex;justify-content:center}")
+          .Append(".qr img{width:240px;height:240px;image-rendering:pixelated}")
+          .Append(".name{font-weight:600;margin:10px 0 2px}.meta{font-size:12px;color:#64748b;word-break:break-all}")
+          .Append(".badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;background:#0f172a;border:1px solid #334155}")
+          .Append(".ok{color:#4ade80}.wait{color:#fbbf24}.bad{color:#f87171}")
+          .Append("form{display:inline-block;margin:10px 6px 0 0}")
+          .Append("button{font:inherit;cursor:pointer;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;padding:7px 12px}")
+          .Append("button.primary{background:#2563eb;border-color:#2563eb}button.danger{border-color:#7f1d1d;color:#fca5a5}")
+          .Append("input[type=text]{font:inherit;background:#0f172a;border:1px solid #475569;border-radius:8px;color:#e2e8f0;padding:7px 10px;width:220px}")
+          .Append(".hint{font-size:12px;color:#64748b;margin-top:16px}")
+          .Append("</style></head><body><div class=\"wrap\">")
+          .Append("<h1>Сопряжение телефона</h1>")
+          .Append("<p>Откройте на телефоне ZnakScan → «Связь с ПК» → «Через интернет» и отсканируйте QR. ")
+          .Append("Эта страница доступна только с этого компьютера (127.0.0.1).</p>")
+          .Append("<p class=\"meta\">Интернет-режим: ")
+          .Append(cfg.RelayEnabled ? "<span class=\"ok\">включён</span>" : "выключен (включится при добавлении телефона)")
+          .Append(" · relay: ").Append(WebUtility.HtmlEncode(cfg.RelayUrl))
+          .Append(" · телефонов: ").Append(phones.Count.ToString(CultureInfo.InvariantCulture))
+          .Append("</p>");
+
+        sb.Append("<form method=\"post\" action=\"/pairing\">")
+          .Append("<input type=\"hidden\" name=\"t\" value=\"").Append(escapedToken).Append("\">")
+          .Append("<input type=\"hidden\" name=\"action\" value=\"add\">")
+          .Append("<input type=\"text\" name=\"name\" maxlength=\"40\" placeholder=\"Имя телефона (необязательно)\"> ")
+          .Append("<button class=\"primary\" type=\"submit\">Добавить телефон</button>")
+          .Append("</form>");
+
+        if (relay is null)
+        {
+            sb.Append("<p class=\"bad\">Служба relay недоступна.</p>");
+        }
+        else if (phones.Count == 0)
+        {
+            sb.Append("<p>Пока нет ни одного телефона. Нажмите «Добавить телефон» — появится QR-код.</p>");
+        }
+        else
+        {
+            sb.Append("<div class=\"grid\">");
+            foreach (var phone in phones)
+            {
+                var qr = BuildQrDataUri(phone.Sid);
+                var stateClass = phone.Status.State switch
+                {
+                    RelayState.Connected => "ok",
+                    RelayState.Error or RelayState.Expired => "bad",
+                    _ => "wait",
+                };
+
+                sb.Append("<div class=\"card\">");
+                if (qr is null)
+                    sb.Append("<div class=\"qr\" style=\"color:#334155;height:240px;align-items:center\">Нет QR — перевыпустите код</div>");
+                else
+                    sb.Append("<div class=\"qr\"><img alt=\"QR\" src=\"").Append(qr).Append("\"></div>");
+
+                sb.Append("<div class=\"name\">").Append(WebUtility.HtmlEncode(phone.Name)).Append("</div>");
+                sb.Append("<div class=\"meta\">").Append(WebUtility.HtmlEncode(ShortSid(phone.Sid)))
+                  .Append(" · ").Append(WebUtility.HtmlEncode(phone.Status.Detail)).Append("</div>");
+                sb.Append("<div class=\"meta\"><span class=\"badge ").Append(stateClass).Append("\">")
+                  .Append(WebUtility.HtmlEncode(PairingStateText(phone))).Append("</span></div>");
+                sb.Append("<div class=\"meta\">до ").Append(WebUtility.HtmlEncode(phone.ExpiresAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture))).Append("</div>");
+
+                sb.Append("<form method=\"post\" action=\"/pairing\">")
+                  .Append("<input type=\"hidden\" name=\"t\" value=\"").Append(escapedToken).Append("\">")
+                  .Append("<input type=\"hidden\" name=\"action\" value=\"reissue\">")
+                  .Append("<input type=\"hidden\" name=\"sid\" value=\"").Append(WebUtility.HtmlEncode(phone.Sid)).Append("\">")
+                  .Append("<button type=\"submit\">Новый код</button></form>");
+
+                sb.Append("<form method=\"post\" action=\"/pairing\">")
+                  .Append("<input type=\"hidden\" name=\"t\" value=\"").Append(escapedToken).Append("\">")
+                  .Append("<input type=\"hidden\" name=\"action\" value=\"delete\">")
+                  .Append("<input type=\"hidden\" name=\"sid\" value=\"").Append(WebUtility.HtmlEncode(phone.Sid)).Append("\">")
+                  .Append("<button class=\"danger\" type=\"submit\">Удалить</button></form>");
+
+                sb.Append("</div>");
+            }
+            sb.Append("</div>");
+        }
+
+        sb.Append("<p class=\"hint\">Ссылка на эту страницу с токеном: ")
+          .Append(WebUtility.HtmlEncode($"http://127.0.0.1:{cfg.Port}/pairing?t={token}"))
+          .Append(" · файл pairing-url.txt в папке данных</p>")
+          .Append("<p class=\"hint\">").Append(WebUtility.HtmlEncode(BridgeInfo.UiProductName))
+          .Append(' ').Append(WebUtility.HtmlEncode(_options.Version))
+          .Append(" · обновляется при каждом запросе</p>")
+          .Append("</div></body></html>");
+
+        return sb.ToString();
+    }
+
+    private string? BuildQrDataUri(string sid)
+    {
+        try
+        {
+            var payload = _relay?.BuildQrPayload(sid);
+            if (string.IsNullOrWhiteSpace(payload))
+                return null;
+            return "data:image/png;base64," + Convert.ToBase64String(QrPng.Create(payload));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.Warn($"Сопряжение: не удалось нарисовать QR ({ShortSid(sid)}) — {ex.Message}");
+            return null;
+        }
+    }
+
+    private static string PairingStateText(RelayPhone phone) => phone.Status.State switch
+    {
+        RelayState.Connected => "на связи",
+        RelayState.WaitingPhone when phone.CodeUsed => "ждёт подключения",
+        RelayState.WaitingPhone => "ждёт сканирования QR",
+        RelayState.Starting => "запускается",
+        RelayState.Error => "ошибка",
+        RelayState.Expired => "срок истёк",
+        _ => "выключен",
+    };
+
+    private static string PairingNoticeHtml(string title, string text) => $$"""
+        <!doctype html>
+        <html lang="ru"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>{{title}}</title>
+        <style>
+          body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#0f172a;color:#e2e8f0;
+               display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+          .card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;max-width:520px}
+          h1{font-size:20px;margin:0 0 10px} p{color:#94a3b8;line-height:1.5}
+        </style></head>
+        <body><div class="card"><h1>{{title}}</h1><p>{{text}}</p></div></body></html>
+        """;
+
+    private static async Task WritePairingHtmlAsync(HttpListenerContext context, int status, string html)
+    {
+        var bytes = Encoding.UTF8.GetBytes(html);
+        context.Response.StatusCode = status;
+        context.Response.ContentType = "text/html; charset=utf-8";
+        context.Response.Headers["Cache-Control"] = "no-store";
+        context.Response.ContentLength64 = bytes.Length;
+        context.Response.Headers["Content-Security-Policy"] =
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'";
+        await context.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
     }
 
     private void RaiseStateChanged()

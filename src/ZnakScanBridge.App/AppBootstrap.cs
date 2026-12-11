@@ -23,6 +23,7 @@ internal sealed class AppBootstrap : IDisposable
     private readonly string _oneCSettingsPath;
     private (int Port, string Key, bool Enabled)? _lastOneC;
     private readonly string? _pairCodePath;
+    private readonly string? _pairingToken;
     private readonly bool _isService;
 
     public AppBootstrap(CliOptions cli, string? oneCSettingsDirectory = null)
@@ -89,6 +90,11 @@ internal sealed class AppBootstrap : IDisposable
             _pairCodePath = Path.Combine(DataLocation.DataDir, "pairing-code.txt");
             PairingCode.Changed += WritePairingCodeFile;
             WritePairingCodeFile();
+
+            // У службы нет окна с QR-кодом: страница /pairing отдаёт его локально.
+            // Токен в ссылке защищает от POST-запросов с посторонних сайтов.
+            _pairingToken = TokenGenerator.Create();
+            WritePairingUrlFile(cfg.Port);
         }
 
         Operations = new OperationLog();
@@ -113,7 +119,7 @@ internal sealed class AppBootstrap : IDisposable
             Tasks,
             Log,
             Operations,
-            new BridgeServerOptions { Version = AppInfo.Version },
+            new BridgeServerOptions { Version = AppInfo.Version, PairingPageToken = _pairingToken },
             Transfers,
             PairingCode,
             PairingTicket,
@@ -375,6 +381,29 @@ internal sealed class AppBootstrap : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Log.Warn($"Служба: не удалось записать код сопряжения: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Ссылка на локальную страницу сопряжения (только в режиме службы). В службе
+    /// нет окна с QR-кодом, поэтому администратор открывает эту ссылку на самом
+    /// сервере: <c>http://127.0.0.1:порт/pairing?t=…</c>. Токен — в ссылке.
+    /// </summary>
+    private void WritePairingUrlFile(int port)
+    {
+        if (_pairingToken is null)
+            return;
+
+        try
+        {
+            var path = Path.Combine(DataLocation.DataDir, "pairing-url.txt");
+            var url = $"http://127.0.0.1:{port}/pairing?t={_pairingToken}";
+            File.WriteAllText(path, url + Environment.NewLine);
+            Log.Info("Служба: страница сопряжения — " + path + " (токен в ссылке).");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"Служба: не удалось записать ссылку на страницу сопряжения: {ex.Message}");
         }
     }
 
@@ -719,6 +748,14 @@ internal sealed class AppBootstrap : IDisposable
         try { PairingTicket.Dispose(); } catch { /* ignore */ }
         // Не оставлять на диске устаревший код сопряжения остановленной службы.
         try { if (_pairCodePath is not null) File.Delete(_pairCodePath); } catch { /* ignore */ }
+        // Ссылка с токеном тоже не должна переживать остановку службы.
+        try
+        {
+            var pairingUrl = Path.Combine(DataLocation.DataDir, "pairing-url.txt");
+            if (File.Exists(pairingUrl))
+                File.Delete(pairingUrl);
+        }
+        catch { /* ignore */ }
         Log.Info("ZnakScan Bridge остановлен.");
         Log.Dispose();
     }

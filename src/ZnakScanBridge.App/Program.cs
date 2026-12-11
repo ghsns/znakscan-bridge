@@ -448,7 +448,8 @@ internal static class Program
             exe, argString, directory, Environment.ProcessId, TimeSpan.FromSeconds(120),
             afterUpdate,
             SafeProcessLauncher.TryStartAfterExit,
-            SafeProcessLauncher.TryStartAfterExitFallback);
+            SafeProcessLauncher.TryStartAfterExitFallback,
+            SafeProcessLauncher.TryStartAfterExitPowerShell);
 
         if (result.Started)
         {

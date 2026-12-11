@@ -32,7 +32,8 @@ internal static class UpdateRestart
         TimeSpan timeout,
         bool afterUpdate,
         DeferredStart primary,
-        DeferredStart fallback)
+        DeferredStart fallback,
+        DeferredStart? extra = null)
     {
         if (string.IsNullOrWhiteSpace(exePath))
         {
@@ -46,8 +47,14 @@ internal static class UpdateRestart
         if (TryDeferred(fallback, exePath, arguments, directory, processId, timeout, out var fallbackError))
             return new Result(true, true, primaryError, null, null);
 
+        string? extraError = null;
+        if (extra is not null &&
+            TryDeferred(extra, exePath, arguments, directory, processId, timeout, out extraError))
+            return new Result(true, true, primaryError, null, null);
+
         var error = "основной помощник: " + (primaryError ?? "неизвестная ошибка") +
-                    "; резервный помощник: " + (fallbackError ?? "неизвестная ошибка");
+                    "; резервный помощник: " + (fallbackError ?? "неизвестная ошибка") +
+                    (extra is null ? "" : "; PowerShell: " + (extraError ?? "неизвестная ошибка"));
         return new Result(false, false, primaryError, error,
             ManualMessage(exePath, error, afterUpdate));
     }

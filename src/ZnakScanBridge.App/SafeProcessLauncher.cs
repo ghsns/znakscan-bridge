@@ -364,6 +364,60 @@ internal static class SafeProcessLauncher
         return false;
     }
 
+    /// <summary>
+    /// Third, PowerShell-based deferral for locked-down servers. The two .cmd
+    /// helpers depend on <c>cmd.exe</c>, <c>tasklist</c> and <c>find</c>; where
+    /// they are missing or blocked the update lands but nothing starts. This path
+    /// sends an <c>-EncodedCommand</c> script (no quoting, no .cmd file):
+    /// <c>Wait-Process</c> for the current PID, then <c>Start-Process</c> the new
+    /// exe. Started through <c>ShellExecuteW</c> so the bundled app never needs
+    /// <c>System.Diagnostics.Process</c> for it.
+    /// </summary>
+    public static bool TryStartAfterExitPowerShell(
+        string exePath, string? arguments, string? workingDirectory, int waitPid,
+        TimeSpan timeout, out string? error)
+    {
+        if (!ValidateDeferred(exePath, waitPid, out error))
+            return false;
+
+        if (!WaitForReady(exePath, TimeSpan.FromSeconds(5), out error))
+            return false;
+
+        var directory = string.IsNullOrWhiteSpace(workingDirectory)
+            ? Path.GetDirectoryName(exePath)
+            : workingDirectory;
+        var seconds = Math.Max(1, (int)timeout.TotalSeconds);
+
+        static string Ps(string value) => value.Replace("'", "''");
+
+        var script = new StringBuilder();
+        script.Append("$p=").Append(waitPid.ToString(CultureInfo.InvariantCulture)).Append(';');
+        script.Append("try{Wait-Process -Id $p -Timeout ")
+              .Append(seconds.ToString(CultureInfo.InvariantCulture))
+              .Append(" -ErrorAction SilentlyContinue}catch{};");
+        // The mutex is released when this process really exits; a short pause
+        // also lets the config/log handles close under a slow antivirus scan.
+        script.Append("Start-Sleep -Milliseconds 700;");
+        script.Append("Start-Process -FilePath '").Append(Ps(exePath)).Append('\'');
+        if (!string.IsNullOrWhiteSpace(directory))
+            script.Append(" -WorkingDirectory '").Append(Ps(directory)).Append('\'');
+        if (!string.IsNullOrWhiteSpace(arguments))
+            script.Append(" -ArgumentList '").Append(Ps(arguments)).Append('\'');
+        script.Append(';');
+
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script.ToString()));
+        var parameters = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded;
+        var result = (long)ShellExecuteW(IntPtr.Zero, "open", "powershell.exe", parameters, null, SW_HIDE);
+        if (result > 32)
+        {
+            error = null;
+            return true;
+        }
+
+        error = $"ShellExecuteW(powershell.exe): {result}";
+        return false;
+    }
+
     private static bool ValidateDeferred(string exePath, int waitPid, out string? error)
     {
         error = null;

@@ -17,7 +17,7 @@ public sealed class ServiceUiTests
             using var env = new TestEnvironment();
             var form = env.Form!;
 
-            Assert.NotNull(UiTree.Button(form, "Установить как службу (для сервера)…"));
+            Assert.NotNull(UiTree.Button(form, "Установить как службу…"));
             Assert.NotNull(UiTree.Button(form, "Удалить службу…"));
         });
     }
@@ -37,6 +37,7 @@ public sealed class ServiceUiTests
 
             Assert.True(app.Config.CreatedNew);
             Assert.Equal(DpapiScope.LocalMachine, app.Config.SecretScope);
+            Assert.True(app.Config.Current.RelayEnabled, "a new service config must start with internet mode enabled");
             Assert.Equal(root, Path.GetDirectoryName(app.Config.Current.InDir));
             Assert.Equal(root, Path.GetDirectoryName(app.Config.Current.OutDir));
 

@@ -58,6 +58,10 @@ public sealed class AppConfig
     public bool ErrorReportEnabled { get; set; } = true;
     /// <summary>Shared key for <c>X-Error-Key</c>; env <c>ZNAKSCAN_ERROR_KEY</c> overrides it.</summary>
     public string ErrorReportKey { get; set; } = "";
+    /// <summary>Manual support reports (<c>X-Support-Key</c>); env <c>ZNAKSCAN_SUPPORT_KEY</c> overrides it.</summary>
+    public string SupportReportKey { get; set; } = "";
+    /// <summary>Support upload endpoint; env <c>ZNAKSCAN_SUPPORT_URL</c> overrides it.</summary>
+    public string SupportReportUrl { get; set; } = SupportReportDefaults.Endpoint;
     /// <summary>
     /// Internet-mode phones. Each entry is an independent relay v2 session with its
     /// own code/QR and SAS, so several phones can work at once.
@@ -73,7 +77,7 @@ public sealed class AppConfig
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents"),
             "ZnakScan");
 
-    public static AppConfig CreateDefault(string? root = null)
+    public static AppConfig CreateDefault(string? root = null, bool relayEnabled = false)
     {
         var baseRoot = root ?? DefaultRoot;
         return new AppConfig
@@ -83,6 +87,7 @@ public sealed class AppConfig
             ProcessedDir = Path.Combine(baseRoot, "Processed"),
             Port = 8737,
             AllowCgnat = true,
+            RelayEnabled = relayEnabled,
             CreatedAt = DateTimeOffset.UtcNow,
         };
     }

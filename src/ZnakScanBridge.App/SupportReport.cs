@@ -1,15 +1,16 @@
 using System.Windows.Forms;
+using ZnakScanBridge.Core;
 
 namespace ZnakScanBridge.App;
 
 /// <summary>
-/// «Отчёт об ошибке»: журналы и конфиг без секретов складываются в zip,
-/// Проводник показывает файл, почтовый клиент открывается по желанию.
+/// «Отчёт об ошибке»: журналы и info.txt складываются в замаскированный zip,
+/// затем открывается форма с ручной отправкой. Автоматической отправки нет.
 /// Один сценарий для окна Bridge (Настройки) и для подсказки о сбое.
 /// </summary>
 internal static class SupportReport
 {
-    /// <summary>Builds the zip, reveals it in Explorer and offers to open the mail client.</summary>
+    /// <summary>Builds the zip and shows the review/upload form.</summary>
     public static void Send(AppBootstrap app, IWin32Window? owner = null)
     {
         try
@@ -18,19 +19,23 @@ internal static class SupportReport
                 app.Config.Current,
                 app.Config.LogDir,
                 app.Config.ConfigPath);
-            app.Log.Info("Отчёт об ошибке собран.");
-            Diagnostics.Reveal(path);
+            var size = new FileInfo(path).Length;
+            app.Log.Info($"Отчёт об ошибке собран: {path} ({size / 1024.0:0.0} КБ).");
 
-            var send = MessageBox.Show(
-                owner,
-                "Отчёт готов:\n\n" + path +
-                "\n\nФайл выделен в Проводнике — прикрепите его к письму." +
-                "\n\nОткрыть почту?",
-                AppInfo.Title,
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Information);
-            if (send == DialogResult.Yes)
-                Diagnostics.ComposeMail(path);
+            var settings = SupportReportSettings.FromConfig(app.Config.Current);
+            using var uploader = new SupportReportUploader();
+            using var form = new SupportReportForm(path, settings, uploader);
+            if (owner is not null)
+                form.ShowDialog(owner);
+            else
+                form.ShowDialog();
+
+            if (form.LastResult is { } result)
+            {
+                app.Log.Info(result.Ok
+                    ? $"Отчёт об ошибке отправлен, id {result.Id}."
+                    : $"Отчёт об ошибке не отправлен: {result.Error}");
+            }
         }
         catch (Exception ex)
         {

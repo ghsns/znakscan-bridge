@@ -168,6 +168,10 @@ public sealed class RelayStateFile
         state.Sent = state.Sent.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).TakeLast(2000).ToList();
         state.PendingAcks = state.PendingAcks.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).TakeLast(200).ToList();
         state.Processed = state.Processed.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).TakeLast(500).ToList();
+        // The timestamp marks the oldest protocol ack still waiting for delivery.
+        // Without pending acks it carries no meaning and must not survive forever.
+        if (state.PendingAcks.Count == 0)
+            state.PendingAcksSince = null;
     }
 }
 
@@ -201,6 +205,12 @@ public sealed class RelayRuntimeState
     public List<string> Queue { get; set; } = new();
     public List<string> Sent { get; set; } = new();
     public List<string> PendingAcks { get; set; } = new();
+    /// <summary>
+    /// When the oldest entry in <see cref="PendingAcks"/> was queued. Protocol acks
+    /// are not user work: after <c>PendingAckMaxAge</c> they are dropped instead of
+    /// blocking the idle/update path and spamming the relay forever.
+    /// </summary>
+    public DateTimeOffset? PendingAcksSince { get; set; }
     public List<string> Processed { get; set; } = new();
     public DateTimeOffset? LastTransferAt { get; set; }
     public string? LastTransferName { get; set; }
@@ -227,6 +237,7 @@ public sealed class RelayRuntimeState
         Queue = Queue.ToList(),
         Sent = Sent.ToList(),
         PendingAcks = PendingAcks.ToList(),
+        PendingAcksSince = PendingAcksSince,
         Processed = Processed.ToList(),
         LastTransferAt = LastTransferAt,
         LastTransferName = LastTransferName,

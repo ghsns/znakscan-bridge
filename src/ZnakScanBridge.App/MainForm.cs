@@ -14,6 +14,7 @@ internal sealed class MainForm : DpiForm
     private readonly TabPage _connectionPage;
     private readonly Panel _updateBanner;
     private readonly Label _updateLabel;
+    private readonly LinkLabel _updateLink;
     private readonly Button _networkButton;
     private readonly PictureBox _qr;
     private readonly ComboBox _addresses;
@@ -63,13 +64,17 @@ internal sealed class MainForm : DpiForm
     private bool _relayPhonesUpdating;
     private string? _relaySelectedSid;
     private Action? _relayLayout;
-    private readonly PictureBox _relayQr;
+    private readonly QrOverlayPictureBox _relayQr;
     private readonly Label _relayLast;
     private readonly Button _relayCopyCode;
     private readonly Button _relayCopyQr;
     private readonly Button _relayCheckNow;
     private readonly Button _relayReissue;
     private readonly CheckBox _errorReports;
+    private readonly TextBox _supportKey;
+    private readonly Button _supportKeySave;
+    private readonly Button _supportKeyDelete;
+    private readonly Label _supportKeyState;
     private readonly Label _dataDirLabel;
     private readonly TabPage _settingsPage;
     private readonly GroupBox _scanKeyGroup;
@@ -90,6 +95,8 @@ internal sealed class MainForm : DpiForm
     private JournalForm? _journalWindow;
     private string? _qrUrl;
     private string? _relayQrPayload;
+    /// <summary>Payload of the picture currently shown; survives a used code so the QR stays visible.</summary>
+    private string? _relayQrImagePayload;
     private string _recentSignature = "";
     private string _queueSignature = "";
     private bool _updating;
@@ -177,6 +184,14 @@ internal sealed class MainForm : DpiForm
             AutoSize = true,
             Margin = new Padding(2, 0, 0, 0),
         });
+        titlePanel.Controls.Add(new Label
+        {
+            Text = $"Версия {AppInfo.Version}",
+            ForeColor = Color.FromArgb(148, 163, 184),
+            AutoSize = true,
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 8.25f),
+            Margin = new Padding(2, 1, 0, 0),
+        });
         header.Controls.Add(titlePanel, 0, 0);
 
         _statusLabel = new Label
@@ -191,7 +206,8 @@ internal sealed class MainForm : DpiForm
         header.Controls.Add(_statusLabel, 1, 0);
         root.Controls.Add(header, 0, 0);
 
-        // Update banner: "Доступно обновление 1.2.2 — установится при закрытии".
+        // Update banner: text on the left, «Установить сейчас» on the right. The
+        // link is shown only when the update is actually downloaded and verified.
         _updateBanner = new Panel
         {
             Dock = DockStyle.Top,
@@ -202,16 +218,40 @@ internal sealed class MainForm : DpiForm
             Padding = new Padding(10, 6, 8, 6),
             Visible = false,
         };
+        var updateLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            AutoSize = true,
+            Margin = new Padding(0),
+        };
+        updateLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        updateLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _updateLabel = new Label
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
-            MaximumSize = new Size(900, 0),
+            MaximumSize = new Size(760, 0),
             ForeColor = Color.FromArgb(30, 64, 175),
             Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 9f, FontStyle.Bold),
             Text = "",
+            Margin = new Padding(0, 2, 8, 0),
         };
-        _updateBanner.Controls.Add(_updateLabel);
+        _updateLink = new LinkLabel
+        {
+            Text = "Установить сейчас",
+            AutoSize = true,
+            Visible = false,
+            LinkColor = Color.FromArgb(29, 78, 216),
+            ActiveLinkColor = Color.FromArgb(30, 64, 175),
+            VisitedLinkColor = Color.FromArgb(29, 78, 216),
+            Font = new Font((SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont).FontFamily, 9f, FontStyle.Bold),
+            Margin = new Padding(0, 2, 0, 0),
+        };
+        _updateLink.LinkClicked += OnInstallUpdateNow;
+        updateLayout.Controls.Add(_updateLabel, 0, 0);
+        updateLayout.Controls.Add(_updateLink, 1, 0);
+        _updateBanner.Controls.Add(updateLayout);
         root.Controls.Add(_updateBanner, 0, 1);
 
         // Banner
@@ -525,7 +565,7 @@ internal sealed class MainForm : DpiForm
         relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
         relayLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        _relayQr = new PictureBox
+        _relayQr = new QrOverlayPictureBox
         {
             Size = new Size(232, 232),
             SizeMode = PictureBoxSizeMode.Zoom,
@@ -690,7 +730,11 @@ internal sealed class MainForm : DpiForm
         _toolTip.SetToolTip(_relayAddPhone,
             "Создаёт ещё один код и QR для второго телефона. Каждый телефон получает свою сессию.");
         _relayCopyQr = RelayButton("Копировать QR");
-        _relayCopyQr.Click += (_, _) => CopyQrImage(_relayQrPayload);
+        _relayCopyQr.Click += (_, _) =>
+        {
+            if (!_relayQr.Used)
+                CopyQrImage(_relayQrPayload);
+        };
         _toolTip.SetToolTip(_relayCopyQr, "Копирует QR как картинку — вставьте в Word, Paint или мессенджер.");
         _relayCopyCode = RelayButton("Скопировать код");
         _relayCopyCode.Click += (_, _) => CopyText(SelectedRelayCode());
@@ -938,7 +982,6 @@ internal sealed class MainForm : DpiForm
         };
         _showOnStart.CheckedChanged += OnShowOnStartChanged;
         settings.Controls.Add(_showOnStart);
-        settings.SetFlowBreak(_showOnStart, true);
 
         _minimizeToTray = new CheckBox
         {
@@ -1024,20 +1067,16 @@ internal sealed class MainForm : DpiForm
             AutoSize = true,
             Margin = new Padding(0, 8, 0, 0),
         });
-        settings.Controls.Add(retentionRow);
-        settings.SetFlowBreak(retentionRow, true);
 
-        _clearArchive = new Button
-        {
-            Text = "Очистить архив",
-            AutoSize = true,
-            Margin = new Padding(0, 2, 0, 0),
-        };
+        _clearArchive = UiIcons.TextButton("Очистить", UiIcon.Broom, minimumHeight: 26);
+        _clearArchive.Margin = new Padding(12, 0, 0, 0);
         _clearArchive.Click += OnClearArchive;
         _toolTip.SetToolTip(_clearArchive,
             "Удаляет все файлы из Processed. Задания уже завершены, повторно они не выдаются.");
-        settings.Controls.Add(_clearArchive);
-        settings.SetFlowBreak(_clearArchive, true);
+        retentionRow.Controls.Add(_clearArchive);
+
+        settings.Controls.Add(retentionRow);
+        settings.SetFlowBreak(retentionRow, true);
 
         var serviceTitle = new Label
         {
@@ -1067,63 +1106,39 @@ internal sealed class MainForm : DpiForm
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Margin = new Padding(0, 4, 0, 0),
+            WrapContents = true,
+            Margin = new Padding(0, 2, 0, 0),
+            MaximumSize = new Size(880, 0),
         };
-        _checkUpdates = new Button { Text = "Проверить обновления", AutoSize = true, Margin = new Padding(0, 0, 8, 0) };
+        _checkUpdates = UiIcons.TextButton("Проверить обновления", UiIcon.Refresh);
         _checkUpdates.Click += OnCheckUpdatesClick;
         _toolTip.SetToolTip(_checkUpdates, "Проверяет новую версию программы; скачанная установится автоматически, когда не идёт обмен (или при закрытии).");
         serviceRow.Controls.Add(_checkUpdates);
-        var report = new Button { Text = "Отчёт об ошибке…", AutoSize = true, Margin = new Padding(0) };
+
+        var report = UiIcons.TextButton("Отчёт об ошибке…", UiIcon.Warning);
         _toolTip.SetToolTip(report, "Собирает журналы и конфиг в zip и предлагает отправить их в поддержку.");
         report.Click += (_, _) => SupportReport.Send(_app, this);
         serviceRow.Controls.Add(report);
-        settings.Controls.Add(serviceRow);
-        settings.SetFlowBreak(serviceRow, true);
 
-        // Служба Windows для серверов 1С: служба запускается до входа в Windows,
-        // без окна и трея. UAC неизбежен, поэтому помощник — отдельный запуск.
-        var serverRow = new FlowLayoutPanel
-        {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = true,
-            Margin = new Padding(0, 4, 0, 0),
-        };
-        _installService = new Button
-        {
-            Text = "Установить как службу (для сервера)…",
-            AutoSize = true,
-            Margin = new Padding(0, 0, 8, 0),
-        };
+        // Служба Windows для серверов: запускается до входа в Windows, без окна
+        // и трея. UAC неизбежен, поэтому помощник — отдельный запуск.
+        _installService = UiIcons.TextButton("Установить как службу…", UiIcon.InstallService);
         _installService.Click += OnInstallServiceClick;
         _toolTip.SetToolTip(_installService,
             "Служба Windows от LocalSystem: запускается до входа в Windows, без окна и трея. " +
             "Нужны права администратора (UAC). У службы своя папка данных и новый код сопряжения.");
-        serverRow.Controls.Add(_installService);
+        serviceRow.Controls.Add(_installService);
 
-        _uninstallService = new Button
-        {
-            Text = "Удалить службу…",
-            AutoSize = true,
-            Margin = new Padding(0),
-        };
+        _uninstallService = UiIcons.TextButton("Удалить службу…", UiIcon.UninstallService);
         _uninstallService.Click += OnUninstallServiceClick;
         _toolTip.SetToolTip(_uninstallService,
             "Останавливает и удаляет службу Windows. Можно сохранить или удалить папку данных службы.");
-        serverRow.Controls.Add(_uninstallService);
-        settings.Controls.Add(serverRow);
-        settings.SetFlowBreak(serverRow, true);
+        serviceRow.Controls.Add(_uninstallService);
 
-        var versionLabel = new Label
-        {
-            Text = $"Версия {AppInfo.Version}",
-            AutoSize = true,
-            ForeColor = Color.FromArgb(100, 116, 139),
-            Margin = new Padding(0, 16, 0, 0),
-        };
-        settings.Controls.Add(versionLabel);
+        settings.Controls.Add(serviceRow);
+        settings.SetFlowBreak(serviceRow, true);
+        settings.SizeChanged += (_, _) =>
+            serviceRow.MaximumSize = new Size(Math.Max(320, settings.ClientSize.Width - 8), 0);
 
         settingsGroup.Controls.Add(settings);
 
@@ -1222,6 +1237,80 @@ internal sealed class MainForm : DpiForm
         };
         _errorReports.CheckedChanged += OnErrorReportsChanged;
         errorsLayout.Controls.Add(_errorReports);
+
+        var supportKeyRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            MaximumSize = new Size(820, 0),
+            Margin = new Padding(0, 2, 0, 2),
+        };
+        supportKeyRow.Controls.Add(new Label
+        {
+            Text = "Ключ отправки:",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Margin = new Padding(0, 6, 8, 0),
+        });
+        _supportKey = new TextBox
+        {
+            UseSystemPasswordChar = true,
+            Width = 240,
+            MaxLength = 512,
+            AccessibleName = "Ключ отправки отчётов",
+            Margin = new Padding(0, 3, 6, 0),
+        };
+        _toolTip.SetToolTip(_supportKey,
+            "Ключ X-Support-Key для кнопки «Отправить разработчику». " +
+            "После сохранения не показывается и в журнал не пишется.");
+        supportKeyRow.Controls.Add(_supportKey);
+
+        _supportKeySave = new Button
+        {
+            Text = "Сохранить ключ",
+            AutoSize = true,
+            Margin = new Padding(0, 2, 6, 0),
+        };
+        _supportKeySave.Click += OnSaveSupportKey;
+        _toolTip.SetToolTip(_supportKeySave,
+            "Сохранить ключ в config.json (DPAPI) и очистить поле.");
+        supportKeyRow.Controls.Add(_supportKeySave);
+
+        _supportKeyDelete = new Button
+        {
+            Text = "Удалить ключ",
+            AutoSize = true,
+            Enabled = false,
+            Margin = new Padding(0, 2, 6, 0),
+        };
+        _supportKeyDelete.Click += OnDeleteSupportKey;
+        _toolTip.SetToolTip(_supportKeyDelete,
+            "Удалить сохранённый ключ. Без ключа кнопка отправки станет недоступна.");
+        supportKeyRow.Controls.Add(_supportKeyDelete);
+
+        _supportKeyState = new Label
+        {
+            AutoSize = true,
+            ForeColor = Color.FromArgb(22, 101, 52),
+            Margin = new Padding(0, 6, 0, 0),
+            Visible = false,
+        };
+        supportKeyRow.Controls.Add(_supportKeyState);
+        errorsLayout.Controls.Add(supportKeyRow);
+
+        errorsLayout.Controls.Add(new Label
+        {
+            Text = "Ключ нужен только для кнопки «Отправить разработчику». " +
+                   "Хранится зашифрованным, в журнал не пишется; без ключа отправка недоступна.",
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = Color.FromArgb(100, 116, 139),
+            Margin = new Padding(0, 0, 0, 4),
+        });
+
         errorsLayout.Controls.Add(new Label
         {
             Text = "Отправляются только версия, ОС, текст и стек ошибки. " +
@@ -1233,91 +1322,121 @@ internal sealed class MainForm : DpiForm
         });
         errorsGroup.Controls.Add(errorsLayout);
 
-        // «1С: очередь сканов»: address and X-Scan-Key for the 1С processing.
-        // The key is read-only, hidden by default and never written to the journal.
+        // «Внешние программы: очередь сканов»: address and X-Scan-Key for any
+        // external integration. The key is read-only, hidden by default and
+        // never written to the journal.
         var scanGroup = new GroupBox
         {
-            Text = "  1С: очередь сканов  ",
+            Text = "  Внешние программы: очередь сканов  ",
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0, 0, 0, 8),
             Padding = new Padding(8),
         };
-        var scanLayout = new FlowLayoutPanel
+        var scanLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
+            ColumnCount = 1,
+            RowCount = 7,
             Margin = new Padding(0),
         };
+        scanLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (var i = 0; i < 7; i++)
+            scanLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
         _scanAddress = new Label
         {
-            Text = "Адрес для 1С: " + ScanKeyUi.Address(_app.Config.Current.Port),
+            Text = "Адрес API: " + ScanKeyUi.Address(_app.Config.Current.Port),
             AutoSize = true,
             ForeColor = Color.FromArgb(51, 65, 85),
             Margin = new Padding(0, 0, 0, 4),
         };
-        scanLayout.Controls.Add(_scanAddress);
+        scanLayout.Controls.Add(_scanAddress, 0, 0);
 
-        var scanKeyRow = new FlowLayoutPanel
+        // Caption — stretching field — eye — copy. The icon buttons follow the
+        // field height, so the row looks like one control instead of four blocks.
+        var scanKeyRow = new TableLayoutPanel
         {
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            ColumnCount = 4,
+            RowCount = 1,
             Margin = new Padding(0),
         };
+        scanKeyRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        scanKeyRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        scanKeyRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        scanKeyRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        scanKeyRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
         scanKeyRow.Controls.Add(new Label
         {
             Text = "Ключ X-Scan-Key:",
             AutoSize = true,
+            Anchor = AnchorStyles.Left,
             TextAlign = ContentAlignment.MiddleLeft,
-            Margin = new Padding(0, 6, 8, 0),
-        });
+            Margin = new Padding(0, 0, 8, 0),
+        }, 0, 0);
+
         _scanKey = new TextBox
         {
             ReadOnly = true,
             UseSystemPasswordChar = true,
-            Width = 360,
-            Margin = new Padding(0, 3, 8, 0),
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 4, 0),
         };
         _toolTip.SetToolTip(_scanKey, "Ключ для заголовка X-Scan-Key. По умолчанию скрыт.");
-        scanKeyRow.Controls.Add(_scanKey);
+        scanKeyRow.Controls.Add(_scanKey, 1, 0);
 
-        _scanKeyToggle = new Button
-        {
-            Text = "Показать",
-            AutoSize = true,
-            Margin = new Padding(0, 2, 6, 0),
-        };
+        _scanKeyToggle = UiIcons.IconButton(UiIcon.Eye, "Показать ключ", 1);
+        _scanKeyToggle.MinimumSize = Size.Empty;
+        _scanKeyToggle.Size = new Size(1, 1);
+        _scanKeyToggle.Margin = new Padding(2, 0, 2, 0);
         _scanKeyToggle.Click += (_, _) => SetScanKeyVisible(!_scanKeyVisible);
         _toolTip.SetToolTip(_scanKeyToggle,
             "Показать ключ на экране. В журнал, отчёты и заголовок окна ключ не попадает.");
-        scanKeyRow.Controls.Add(_scanKeyToggle);
+        scanKeyRow.Controls.Add(_scanKeyToggle, 2, 0);
 
-        _scanKeyCopy = new Button
-        {
-            Text = "Копировать ключ",
-            AutoSize = true,
-            Margin = new Padding(0, 2, 8, 0),
-        };
+        _scanKeyCopy = UiIcons.IconButton(UiIcon.Copy, "Копировать ключ", 1);
+        _scanKeyCopy.MinimumSize = Size.Empty;
+        _scanKeyCopy.Size = new Size(1, 1);
+        _scanKeyCopy.Margin = new Padding(2, 0, 0, 0);
         _scanKeyCopy.Click += OnCopyScanKey;
         _toolTip.SetToolTip(_scanKeyCopy,
-            "Скопировать ключ в буфер обмена и вставить его в обработку 1С.");
-        scanKeyRow.Controls.Add(_scanKeyCopy);
+            "Скопировать ключ в буфер обмена для внешней программы.");
+        scanKeyRow.Controls.Add(_scanKeyCopy, 3, 0);
+
+        void FitKeyButtons()
+        {
+            var height = _scanKey.Height > 0 ? _scanKey.Height : _scanKey.PreferredHeight;
+            if (height <= 0)
+                return;
+            foreach (var button in new[] { _scanKeyToggle, _scanKeyCopy })
+            {
+                button.MinimumSize = Size.Empty;
+                if (button.Width != height)
+                    button.Width = height;
+                if (button.Height != height)
+                    button.Height = height;
+            }
+        }
+
+        _scanKey.SizeChanged += (_, _) => FitKeyButtons();
+        scanKeyRow.Layout += (_, _) => FitKeyButtons();
+        scanLayout.Controls.Add(scanKeyRow, 0, 1);
 
         _scanKeyCopied = new Label
         {
             AutoSize = true,
             ForeColor = Color.FromArgb(22, 101, 52),
-            Margin = new Padding(0, 6, 0, 0),
+            Margin = new Padding(0, 2, 0, 0),
             Visible = false,
         };
-        scanKeyRow.Controls.Add(_scanKeyCopied);
-        scanLayout.Controls.Add(scanKeyRow);
+        scanLayout.Controls.Add(_scanKeyCopied, 0, 2);
 
         _scanKeyState = new Label
         {
@@ -1327,11 +1446,11 @@ internal sealed class MainForm : DpiForm
             Margin = new Padding(0, 2, 0, 2),
             Visible = false,
         };
-        scanLayout.Controls.Add(_scanKeyState);
+        scanLayout.Controls.Add(_scanKeyState, 0, 3);
 
         _oneCSettingsPath = new Label
         {
-            Text = "Файл для 1С: " + _app.OneCSettingsPath,
+            Text = "Файл настроек: " + _app.OneCSettingsPath,
             AutoSize = true,
             MaximumSize = new Size(820, 0),
             ForeColor = Color.FromArgb(51, 65, 85),
@@ -1340,7 +1459,7 @@ internal sealed class MainForm : DpiForm
         _toolTip.SetToolTip(_oneCSettingsPath,
             "Bridge сам обновляет этот файл при запуске и при смене порта или ключа. " +
             "Права на папку настраивает администратор; ключ на диске открытым текстом.");
-        scanLayout.Controls.Add(_oneCSettingsPath);
+        scanLayout.Controls.Add(_oneCSettingsPath, 0, 4);
 
         var oneCRow = new FlowLayoutPanel
         {
@@ -1352,13 +1471,13 @@ internal sealed class MainForm : DpiForm
         };
         _oneCSettingsWrite = new Button
         {
-            Text = "Записать файл для 1С",
+            Text = "Записать файл настроек",
             AutoSize = true,
             Margin = new Padding(0, 2, 8, 0),
         };
         _oneCSettingsWrite.Click += (_, _) => OnWriteOneCSettings();
         _toolTip.SetToolTip(_oneCSettingsWrite,
-            "Записать адрес и ключ в файл настроек 1С сейчас. Обычно это происходит автоматически.");
+            "Записать адрес и ключ в файл настроек сейчас. Обычно это происходит автоматически.");
         oneCRow.Controls.Add(_oneCSettingsWrite);
 
         _oneCSettingsState = new Label
@@ -1369,17 +1488,17 @@ internal sealed class MainForm : DpiForm
             Visible = false,
         };
         oneCRow.Controls.Add(_oneCSettingsState);
-        scanLayout.Controls.Add(oneCRow);
+        scanLayout.Controls.Add(oneCRow, 0, 5);
 
         scanLayout.Controls.Add(new Label
         {
-            Text = "Вставьте адрес и ключ в обработку 1С «Сканы из Bridge» " +
-                   "(внешняя обработка .epf). Ключ не показывается в журнале.",
+            Text = "Скопируйте адрес и ключ во внешнюю программу — она работает " +
+                   "с локальным API Bridge. Ключ не показывается в журнале.",
             AutoSize = true,
             MaximumSize = new Size(820, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
             Margin = new Padding(0, 4, 0, 0),
-        });
+        }, 0, 6);
         scanGroup.Controls.Add(scanLayout);
         _scanKeyGroup = scanGroup;
 
@@ -1443,7 +1562,7 @@ internal sealed class MainForm : DpiForm
         dataLayout.Controls.Add(new Label
         {
             Text = "В этой папке лежат config.json, state.json, relay-state.json, error-queue.json и logs. " +
-                   "Для 1С путь к config.json фиксирован. Portable-режим: положите config.json рядом с exe.",
+                   "Путь к config.json фиксирован для внешних программ. Portable-режим: положите config.json рядом с exe.",
             AutoSize = true,
             MaximumSize = new Size(820, 0),
             ForeColor = Color.FromArgb(100, 116, 139),
@@ -1579,19 +1698,19 @@ internal sealed class MainForm : DpiForm
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
+            FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             Margin = new Padding(0, 4, 0, 0),
         };
-        var openLog = new Button { Text = "Журнал", AutoSize = true };
-        openLog.Click += (_, _) => ShowJournalWindow();
-        var refresh = new Button { Text = "Обновить", AutoSize = true };
-        refresh.Click += (_, _) => RefreshUi();
-        var processed = new Button { Text = "Открыть Processed", AutoSize = true };
+        var processed = new Button { Text = "Открыть Processed", AutoSize = true, Margin = new Padding(0, 0, 6, 0) };
         processed.Click += (_, _) => OpenFolder(_app.Config.Current.ProcessedDir);
-        operationsBottom.Controls.Add(openLog);
-        operationsBottom.Controls.Add(refresh);
+        var refresh = new Button { Text = "Обновить", AutoSize = true, Margin = new Padding(0, 0, 6, 0) };
+        refresh.Click += (_, _) => RefreshUi();
+        var openLog = new Button { Text = "Журнал", AutoSize = true, Margin = new Padding(0) };
+        openLog.Click += (_, _) => ShowJournalWindow();
         operationsBottom.Controls.Add(processed);
+        operationsBottom.Controls.Add(refresh);
+        operationsBottom.Controls.Add(openLog);
         operationsLayout.Controls.Add(operationsBottom, 0, 1);
         operationsPage.Controls.Add(operationsLayout);
 
@@ -1638,9 +1757,11 @@ internal sealed class MainForm : DpiForm
                           $"client={ClientSize}, font={Font.Name} {Font.SizeInPoints:0.#}pt");
             ApplyInitialTab(mainTabs);
             LayoutListColumns();
+            UiIcons.ApplyAll(this);
             _timer.Start();
             RefreshUi();
         };
+        DpiChanged += (_, _) => UiIcons.ApplyAll(this);
 
         _app.Config.Changed += OnConfigChanged;
         _app.Server.StateChanged += OnServerStateChanged;
@@ -1707,7 +1828,7 @@ internal sealed class MainForm : DpiForm
         {
             Dock = DockStyle.Fill,
             ReadOnly = true,
-            Margin = new Padding(0, 3, 6, 3),
+            Margin = new Padding(0, 0, 4, 0),
             BackColor = Color.White,
         };
         _toolTip.SetToolTip(box, tooltip);
@@ -1721,12 +1842,43 @@ internal sealed class MainForm : DpiForm
             WrapContents = false,
             Margin = new Padding(0),
         };
-        var open = new Button { Text = "Открыть", AutoSize = true, MinimumSize = new Size(74, 27), Margin = new Padding(0, 2, 2, 0) };
+        // Start tiny so the row height is owned by the path field, not by the
+        // buttons. After layout the square icons are matched to the real TextBox
+        // height, which also works after DPI scaling.
+        var open = UiIcons.IconButton(UiIcon.FolderOpen, $"Открыть папку {which}", 1);
+        open.MinimumSize = Size.Empty;
+        open.Size = new Size(1, 1);
+        open.Margin = new Padding(2, 0, 0, 0);
         open.Click += (_, _) => OpenFolder(path());
-        var change = new Button { Text = "Сменить…", AutoSize = true, MinimumSize = new Size(92, 27), Margin = new Padding(0, 2, 0, 0) };
+        _toolTip.SetToolTip(open, $"Открыть папку {which} в Проводнике.");
+        var change = UiIcons.IconButton(UiIcon.FolderEdit, $"Сменить папку {which}", 1);
+        change.MinimumSize = Size.Empty;
+        change.Size = new Size(1, 1);
+        change.Margin = new Padding(2, 0, 0, 0);
         change.Click += (_, _) => ChangeFolder(which);
+        _toolTip.SetToolTip(change, $"Выбрать другую папку {which}.");
         buttons.Controls.Add(open);
         buttons.Controls.Add(change);
+
+        void FitButtonHeight()
+        {
+            var height = box.Height > 0 ? box.Height : box.PreferredHeight;
+            if (height <= 0)
+                return;
+            foreach (var button in new[] { open, change })
+            {
+                button.MinimumSize = Size.Empty;
+                if (button.Width != height)
+                    button.Width = height;
+                if (button.Height != height)
+                    button.Height = height;
+            }
+        }
+
+        box.SizeChanged += (_, _) => FitButtonHeight();
+        buttons.SizeChanged += (_, _) => FitButtonHeight();
+        layout.Layout += (_, _) => FitButtonHeight();
+
         layout.Controls.Add(buttons, 2, row);
         return box;
     }
@@ -1949,6 +2101,48 @@ internal sealed class MainForm : DpiForm
         }
     }
 
+    /// <summary>
+    /// «Установить сейчас»: the user does not have to hide the window and wait for
+    /// the idle timer. Only real transfers/tasks block it; a downloaded and verified
+    /// update is then applied by the normal exit path (TrayAppContext.ExitApp).
+    /// </summary>
+    private void OnInstallUpdateNow(object? sender, LinkLabelLinkClickedEventArgs e)
+    {
+        var state = _app.Updates.State;
+        if (state.Status != UpdateStatus.Ready)
+        {
+            MessageBox.Show(this,
+                "Обновление ещё не скачано. Дождитесь окончания загрузки — баннер обновится.",
+                "Обновления", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        if (!_app.HasNoActiveExchange())
+        {
+            var detail = _app.Transfers.IsActive
+                ? "Сейчас идёт передача файла с телефоном или на телефон."
+                : "Есть незавершённые задания или файлы, ждущие обработки.";
+            MessageBox.Show(this,
+                detail + "\n\nОбновление установится автоматически, когда обмен закончится " +
+                "и окно будет скрыто в трее; также можно закрыть программу вручную.",
+                "Обновления", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var answer = MessageBox.Show(this,
+            $"Установить обновление {state.Version} сейчас?\n\n" +
+            "Программа закроется, заменит себя новой версией и запустится снова. " +
+            "Скачанный файл уже проверен по SHA-256 и подписи.",
+            "Обновления", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        _app.Log.Info($"Обновления: {state.Version} — установка по ссылке «Установить сейчас».");
+        // Let the click handler return before the tray context disposes the form.
+        BeginInvoke(new Action(() => ExitRequested?.Invoke()));
+    }
+
     private void OnInstallServiceClick(object? sender, EventArgs e)
     {
         var dataDir = ServiceLayout.DefaultDataDirectory;
@@ -2015,6 +2209,7 @@ internal sealed class MainForm : DpiForm
             if (_sendTo.Checked != sendToReady) _sendTo.Checked = sendToReady;
             SyncNotificationBoxes(cfg.Notifications ?? new NotificationSettings());
             SyncScanKey(cfg);
+            SyncSupportKey(cfg);
         }
         finally
         {
@@ -2027,16 +2222,16 @@ internal sealed class MainForm : DpiForm
     }
 
     /// <summary>
-    /// Settings → «1С: очередь сканов»: the loopback address follows the port and
-    /// the key follows the config. Nothing here is written to the journal.
+    /// Settings → «Внешние программы: очередь сканов»: the loopback address follows
+    /// the port and the key follows the config. Nothing here is written to the journal.
     /// </summary>
     private void SyncScanKey(AppConfig cfg)
     {
-        var address = "Адрес для 1С: " + ScanKeyUi.Address(cfg.Port);
+        var address = "Адрес API: " + ScanKeyUi.Address(cfg.Port);
         if (_scanAddress.Text != address)
             _scanAddress.Text = address;
 
-        var settingsPath = "Файл для 1С: " + _app.OneCSettingsPath;
+        var settingsPath = "Файл настроек: " + _app.OneCSettingsPath;
         if (_oneCSettingsPath.Text != settingsPath)
             _oneCSettingsPath.Text = settingsPath;
         _oneCSettingsWrite.Enabled = cfg.OneCScanSettingsEnabled;
@@ -2068,11 +2263,17 @@ internal sealed class MainForm : DpiForm
         _oneCSettingsState.Visible = true;
     }
 
-    /// <summary>«Показать»/«Скрыть»: the key stays masked until the user asks.</summary>
-    private void SetScanKeyVisible(bool visible)    {
+    /// <summary>Eye/eye-off icon: the key stays masked until the user asks.</summary>
+    private void SetScanKeyVisible(bool visible)
+    {
         _scanKeyVisible = visible;
         _scanKey.UseSystemPasswordChar = !visible;
-        _scanKeyToggle.Text = visible ? "Скрыть" : "Показать";
+        _scanKeyToggle.AccessibleName = visible ? "Скрыть ключ" : "Показать ключ";
+        _scanKeyToggle.AccessibleDescription = _scanKeyToggle.AccessibleName;
+        UiIcons.SetIcon(_scanKeyToggle, visible ? UiIcon.EyeOff : UiIcon.Eye);
+        _toolTip.SetToolTip(_scanKeyToggle, visible
+            ? "Скрыть ключ на экране."
+            : "Показать ключ на экране. В журнал, отчёты и заголовок окна ключ не попадает.");
     }
 
     private void OnCopyScanKey(object? sender, EventArgs e)
@@ -2092,7 +2293,7 @@ internal sealed class MainForm : DpiForm
         catch (Exception ex)
         {
             // The key itself never reaches the journal, only the clipboard error.
-            _app.Log.Warn("1С: не удалось скопировать ключ в буфер обмена: " + ex.Message);
+            _app.Log.Warn("Ключ X-Scan-Key: не удалось скопировать в буфер обмена: " + ex.Message);
             ShowScanKeyCopyHint("Не удалось скопировать");
         }
     }
@@ -2140,6 +2341,81 @@ internal sealed class MainForm : DpiForm
         _app.Log.Info(_errorReports.Checked
             ? "Отчёты об ошибках включены."
             : "Отчёты об ошибках выключены.");
+    }
+
+    /// <summary>
+    /// The support key is never loaded into the UI: only the placeholder tells
+    /// whether it is configured. Saving goes through ConfigStore (DPAPI).
+    /// </summary>
+    private void SyncSupportKey(AppConfig cfg)
+    {
+        var effective = SupportReportSettings.FromConfig(cfg);
+        _supportKey.PlaceholderText = effective.CanUpload ? "ключ задан" : "ключ не задан";
+        _supportKeyDelete.Enabled = !string.IsNullOrWhiteSpace(cfg.SupportReportKey);
+    }
+
+    internal bool SaveSupportReportKey(string? value)
+    {
+        var key = (value ?? "").Trim();
+        if (key.Length == 0)
+        {
+            ShowSupportKeyState("Введите ключ", false);
+            return false;
+        }
+        if (key.Length > 512)
+        {
+            ShowSupportKeyState("Ключ слишком длинный", false);
+            return false;
+        }
+
+        _app.Config.Update(c => c.SupportReportKey = key);
+        _supportKey.Clear();
+        _app.Log.Info("Ключ отправки отчётов сохранён.");
+        SyncSupportKey(_app.Config.Current);
+        ShowSupportKeyState("Сохранено", true);
+        return true;
+    }
+
+    /// <summary>Deletes the stored key and refreshes the placeholder/delete state.</summary>
+    internal void DeleteSupportReportKey()
+    {
+        if (string.IsNullOrWhiteSpace(_app.Config.Current.SupportReportKey))
+            return;
+
+        _app.Config.Update(c => c.SupportReportKey = "");
+        _supportKey.Clear();
+        _app.Log.Info("Ключ отправки отчётов удалён.");
+        SyncSupportKey(_app.Config.Current);
+        ShowSupportKeyState("Ключ удалён", true);
+    }
+
+    private void OnSaveSupportKey(object? sender, EventArgs e) =>
+        SaveSupportReportKey(_supportKey.Text);
+
+    private void OnDeleteSupportKey(object? sender, EventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_app.Config.Current.SupportReportKey))
+            return;
+
+        var answer = MessageBox.Show(this,
+            "Удалить сохранённый ключ отправки отчётов?\n\n" +
+            "Кнопка «Отправить разработчику» станет недоступна, пока ключ не задан снова. " +
+            "Отчёт можно будет отправить почтой.",
+            AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+            return;
+
+        DeleteSupportReportKey();
+    }
+
+    private void ShowSupportKeyState(string text, bool ok)
+    {
+        _supportKeyState.Text = text;
+        _supportKeyState.ForeColor = ok
+            ? Color.FromArgb(22, 101, 52)
+            : Color.FromArgb(185, 28, 28);
+        _supportKeyState.Visible = true;
     }
 
     private static string? DataFolderAdvice(DataDirectoryLocation location)
@@ -2415,11 +2691,14 @@ internal sealed class MainForm : DpiForm
 
             var update = _app.Updates.State;
             _updateBanner.Visible = update.Status is UpdateStatus.Ready or UpdateStatus.Available or UpdateStatus.Downloading;
+            _updateLink.Visible = update.Status == UpdateStatus.Ready;
             if (_updateBanner.Visible)
             {
                 _updateLabel.Text = update.Status switch
                 {
-                    UpdateStatus.Ready => $"Обновление {update.Version} готово — установится, когда не идёт обмен",
+                    UpdateStatus.Ready =>
+                        $"Обновление {update.Version} готово и проверено — установится само, когда окно скрыто " +
+                        "в трее (или при закрытии) и нет обмена с телефоном. Можно установить сразу:",
                     UpdateStatus.Downloading => $"Загружается обновление {update.Version}…",
                     _ => $"Доступно обновление {update.Version} — скачивание начнётся автоматически",
                 };
@@ -2529,6 +2808,12 @@ internal sealed class MainForm : DpiForm
         };
 
         var codeUsed = selected?.CodeUsed ?? false;
+        // The picture stays visible for a used code (with the red overlay), but the
+        // copy payload is cleared, so a used QR can never be copied.
+        var qrImagePayload = _app.Relay.BuildQrPayload(selected?.Sid);
+        _relayQrPayload = codeUsed ? null : qrImagePayload;
+        _relayQr.Used = codeUsed;
+
         var code = codeUsed ? "" : (selectedStatus.ShortCode ?? "").Trim();
         _relayCode.Text = codeUsed
             ? "код использован"
@@ -2565,6 +2850,9 @@ internal sealed class MainForm : DpiForm
             ? "Код уже использован: телефон сопряжён. Скопировать его нельзя."
             : "Копирует код из 8 символов выбранного телефона.");
         _relayCopyQr.Enabled = !_relayBusy && !string.IsNullOrWhiteSpace(_relayQrPayload);
+        _toolTip.SetToolTip(_relayCopyQr, codeUsed
+            ? "QR уже использован для сопряжения. Скопировать его нельзя — перевыпустите код."
+            : "Копирует QR как картинку — вставьте в Word, Paint или мессенджер.");
 
         if (selectedStatus.LastTransferAt is { } at)
         {
@@ -2578,15 +2866,18 @@ internal sealed class MainForm : DpiForm
                 ? "Передач ещё не было."
                 : $"«{selected.Name}»: передач ещё не было.";
         }
+        if (selectedStatus.PendingAcks > 0)
+            _relayLast.Text += $" · непринятых служебных сообщений relay: {selectedStatus.PendingAcks}";
 
-        var payload = _app.Relay.BuildQrPayload(selected?.Sid);
-        if (!string.Equals(payload, _relayQrPayload, StringComparison.Ordinal))
+        // The picture stays visible for a used code (with the red overlay), but the
+        // copy payload is cleared, so a used QR can never be copied.
+        if (!string.Equals(qrImagePayload, _relayQrImagePayload, StringComparison.Ordinal))
         {
-            _relayQrPayload = payload;
+            _relayQrImagePayload = qrImagePayload;
             var old = _relayQr.Image;
             try
             {
-                _relayQr.Image = string.IsNullOrWhiteSpace(payload) ? null : QrImage.Create(payload, 7);
+                _relayQr.Image = string.IsNullOrWhiteSpace(qrImagePayload) ? null : QrImage.Create(qrImagePayload, 7);
             }
             catch
             {

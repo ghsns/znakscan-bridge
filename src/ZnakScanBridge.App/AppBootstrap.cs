@@ -42,7 +42,8 @@ internal sealed class AppBootstrap : IDisposable
         Config = new ConfigStore(
             DataLocation.ConfigPath,
             cli.Service ? DataLocation.DataDir : null,
-            cli.Service ? DpapiScope.LocalMachine : DpapiScope.CurrentUser);
+            cli.Service ? DpapiScope.LocalMachine : DpapiScope.CurrentUser,
+            defaultRelayEnabled: cli.Service);
         Config.Load();
         if (DataLocation.CreatedFresh)
             DataDirectory.EnsureDataFiles(DataLocation.DataDir);
@@ -529,19 +530,22 @@ internal sealed class AppBootstrap : IDisposable
     /// <summary>
     /// Pending/claimed tasks plus the internet outbox. Used by the close and tray-exit
     /// prompts so the user does not lose unfinished work by accident.
+    ///
+    /// Protocol-level relay acknowledgements (<see cref="RelayRuntimeState.PendingAcks"/>)
+    /// are deliberately NOT user work: they only confirm delivery of already handled
+    /// messages and can be retried/dropped without losing a task or result.
     /// </summary>
     public bool HasUnfinishedWork()
     {
         try
         {
-            // Missing files are not actionable and must not block closing.
-            if (Tasks.GetTasks().Any(t => t.Status is PackageStatus.Pending or PackageStatus.Claimed))
-                return true;
-            if (!Config.Current.RelayEnabled)
-                return false;
-
+            var pendingTask = Tasks.GetTasks()
+                .Any(t => t.Status is PackageStatus.Pending or PackageStatus.Claimed);
+            var cfg = Config.Current;
             var relay = Relay.State;
-            return relay.Queue.Count > 0 || relay.PendingAcks.Count > 0;
+
+            return HasUnfinishedUserWork(
+                pendingTask, cfg.RelayEnabled, cfg.RelayEnabled ? relay.Queue.Count : 0, relay.PendingAcks.Count);
         }
         catch
         {
@@ -550,10 +554,25 @@ internal sealed class AppBootstrap : IDisposable
     }
 
     /// <summary>
+    /// Pure predicate behind <see cref="HasUnfinishedWork"/>: only real work (files,
+    /// tasks, queued transfers) counts. <paramref name="pendingAcks"/> is accepted so
+    /// a test can prove that protocol acks never trigger the closing dialog.
+    /// </summary>
+    internal static bool HasUnfinishedUserWork(
+        bool hasPendingOrClaimedTask, bool relayEnabled, int relayQueue, int pendingAcks)
+    {
+        _ = pendingAcks;
+        if (hasPendingOrClaimedTask)
+            return true;
+        return relayEnabled && relayQueue > 0;
+    }
+
+    /// <summary>
     /// True when no phone exchange is in flight, so a downloaded update may be
     /// installed and the app restarted without losing anything:
     /// no file transfers, no pending/claimed packages, empty internet outbox,
-    /// no scanned codes waiting for 1С.
+    /// no scanned codes waiting for 1С. Protocol acks in
+    /// <see cref="RelayRuntimeState.PendingAcks"/> are housekeeping and do not count.
     /// </summary>
     public bool HasNoActiveExchange()
     {

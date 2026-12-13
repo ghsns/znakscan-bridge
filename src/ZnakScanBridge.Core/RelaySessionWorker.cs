@@ -11,6 +11,15 @@ namespace ZnakScanBridge.Core;
 public sealed class RelaySessionWorker : IDisposable
 {
     private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(1);
+    /// <summary>
+    /// Protocol acknowledgements are housekeeping, not user work. A relay that keeps
+    /// rejecting them must not leave an eternal backlog: after this age the ids are
+    /// dropped (the relay will expire them by its own TTL anyway).
+    /// </summary>
+    private static readonly TimeSpan PendingAckMaxAge = TimeSpan.FromMinutes(15);
+    /// <summary>First retry pause after a failed ack; doubles up to <see cref="AckBackoffMax"/>.</summary>
+    private static readonly TimeSpan AckBackoffBase = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan AckBackoffMax = TimeSpan.FromMinutes(5);
     /// <summary>Base64url ciphertext bigger than this is dropped before decryption.</summary>
     private const int MaxCipherChars = 28 * 1024 * 1024;
     private const string PausedDetail = "Пауза: телефон в локальной сети, задания через интернет не отправляются";
@@ -36,6 +45,13 @@ public sealed class RelaySessionWorker : IDisposable
     private DateTimeOffset _startedUtc;
     private DateTimeOffset _lastAttemptUtc;
     private DateTimeOffset _lastSuccessUtc;
+    /// <summary>When the next ack delivery may be attempted after a failure.</summary>
+    private DateTimeOffset _ackRetryAtUtc;
+    private int _ackFailures;
+    /// <summary>True after the first failure; prevents a log line every poll.</summary>
+    private bool _ackFailureLogged;
+    /// <summary>True after a stale backlog was dropped; prevents a log line every flush.</summary>
+    private bool _ackStaleLogged;
     /// <summary>
     /// Предел на один вызов long-poll. HttpClient.Timeout (70 с) не покрывает чтение
     /// тела ответа при ResponseHeadersRead, поэтому ограничиваем весь вызов сами:
@@ -301,6 +317,7 @@ public sealed class RelaySessionWorker : IDisposable
                             st.Processed.Add(message.Id);
                         if (!st.PendingAcks.Contains(message.Id, StringComparer.Ordinal))
                             st.PendingAcks.Add(message.Id);
+                        st.PendingAcksSince ??= _time.GetUtcNow();
                     });
                     processedAny = true;
                 }
@@ -317,6 +334,7 @@ public sealed class RelaySessionWorker : IDisposable
                             st.Processed.Add(message.Id);
                         if (!st.PendingAcks.Contains(message.Id, StringComparer.Ordinal))
                             st.PendingAcks.Add(message.Id);
+                        st.PendingAcksSince ??= _time.GetUtcNow();
                     });
                     processedAny = true;
                 }
@@ -511,8 +529,44 @@ public sealed class RelaySessionWorker : IDisposable
         if (!IsSessionUsable(_session, out var session))
             return;
         var state = _state.Current;
-        if (state.PendingAcks.Count == 0 || !RelayCrypto.TryDecodePublicKey(state.PhonePublicKey, out _))
+        if (state.PendingAcks.Count == 0)
+        {
+            ResetAckBackoff();
             return;
+        }
+        if (!RelayCrypto.TryDecodePublicKey(state.PhonePublicKey, out _))
+            return;
+
+        var now = _time.GetUtcNow();
+        if (now < _ackRetryAtUtc)
+            return;
+
+        // Acks queued by design are transient: the phone polls, the relay expires old
+        // ids. A relay that keeps rejecting them must not grow an eternal backlog or
+        // make the queue look like unfinished user work.
+        if (state.PendingAcksSince is not { } since)
+        {
+            _state.Update(st => st.PendingAcksSince ??= now);
+            since = now;
+        }
+
+        if (now - since >= PendingAckMaxAge)
+        {
+            var dropped = state.PendingAcks.Count;
+            _state.Update(st =>
+            {
+                st.PendingAcks.Clear();
+                st.PendingAcksSince = null;
+            });
+            if (!_ackStaleLogged)
+            {
+                _ackStaleLogged = true;
+                _log.Warn($"Relay: {dropped} протокольных подтверждений «{DisplayName}» не приняты за " +
+                          $"{PendingAckMaxAge.TotalMinutes:0} мин и отброшены; это не задания и не результаты.");
+            }
+            ResetAckBackoff(keepStaleFlag: true);
+            return;
+        }
 
         var keys = DeriveKeys(session!, state.PhonePublicKey!);
         foreach (var ackOf in state.PendingAcks.ToArray())
@@ -522,18 +576,57 @@ public sealed class RelaySessionWorker : IDisposable
             try
             {
                 await PostWithTrafficAsync(client, session!, envelope, ct).ConfigureAwait(false);
-                _state.Update(st => st.PendingAcks.RemoveAll(id => string.Equals(id, ackOf, StringComparison.Ordinal)));
+                _state.Update(st =>
+                {
+                    st.PendingAcks.RemoveAll(id => string.Equals(id, ackOf, StringComparison.Ordinal));
+                    if (st.PendingAcks.Count == 0)
+                        st.PendingAcksSince = null;
+                });
+                ResetAckBackoff();
             }
             catch (RelayApiException ex) when (ex.Status is 404 or 410)
             {
-                _state.Update(st => st.PendingAcks.RemoveAll(id => string.Equals(id, ackOf, StringComparison.Ordinal)));
+                // The relay already forgot this message: there is nothing to confirm.
+                _state.Update(st =>
+                {
+                    st.PendingAcks.RemoveAll(id => string.Equals(id, ackOf, StringComparison.Ordinal));
+                    if (st.PendingAcks.Count == 0)
+                        st.PendingAcksSince = null;
+                });
+                ResetAckBackoff();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _log.Warn($"Relay: ack не отправлен ({ex.Message}); повторю позже.");
+                _ackFailures++;
+                var delay = AckDelay(_ackFailures);
+                _ackRetryAtUtc = _time.GetUtcNow() + delay;
+                if (!_ackFailureLogged)
+                {
+                    _ackFailureLogged = true;
+                    _log.Warn($"Relay: ack для «{DisplayName}» не отправлен ({ex.Message}); " +
+                              $"повторю не раньше чем через {delay.TotalSeconds:0} с, без повторов в журнале.");
+                }
                 break;
             }
         }
+    }
+
+    private static TimeSpan AckDelay(int failures)
+    {
+        var seconds = AckBackoffBase.TotalSeconds * Math.Pow(2, Math.Max(0, Math.Min(failures - 1, 6)));
+        return TimeSpan.FromSeconds(Math.Min(seconds, AckBackoffMax.TotalSeconds));
+    }
+
+    private void ResetAckBackoff(bool keepStaleFlag = false)
+    {
+        var recovered = _ackFailureLogged;
+        _ackFailures = 0;
+        _ackRetryAtUtc = default;
+        _ackFailureLogged = false;
+        if (!keepStaleFlag)
+            _ackStaleLogged = false;
+        if (recovered)
+            _log.Info($"Relay: протокольные подтверждения «{DisplayName}» снова отправляются.");
     }
 
     private async Task<RelayPollResult> PollWithTrafficAsync(
@@ -1192,6 +1285,7 @@ public sealed class RelaySessionWorker : IDisposable
                 !string.Equals(_status.LastTransferName, status.LastTransferName, StringComparison.Ordinal) ||
                 !string.Equals(_status.LastTransferDirection, status.LastTransferDirection, StringComparison.Ordinal) ||
                 _status.Queued != status.Queued ||
+                _status.PendingAcks != status.PendingAcks ||
                 !string.Equals(_status.Sas, status.Sas, StringComparison.Ordinal) ||
                 _status.Sparse != status.Sparse ||
                 _status.Paused != status.Paused ||
@@ -1242,7 +1336,8 @@ public sealed class RelaySessionWorker : IDisposable
             _sparseMode,
             PairSasFor(_session, st.PhonePublicKey),
             st.License,
-            st.Paused);
+            st.Paused,
+            st.PendingAcks.Count);
     }
 
     /// <summary>Three-char code the operator compares with the phone after join.</summary>

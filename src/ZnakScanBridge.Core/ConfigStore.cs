@@ -11,6 +11,7 @@ public sealed class ConfigStore
     private readonly object _gate = new();
     private readonly List<string> _warnings = new();
     private readonly string? _defaultRoot;
+    private readonly bool _defaultRelayEnabled;
     private readonly DpapiScope _secretScope;
     private AppConfig _config = new();
     private bool _loaded;
@@ -19,14 +20,19 @@ public sealed class ConfigStore
     /// <paramref name="secretScope"/> selects the DPAPI scope of the config secrets:
     /// the tray keeps CurrentUser, the Windows service uses LocalMachine because it
     /// runs as LocalSystem (LocalSystem cannot decrypt a CurrentUser blob).
+    /// <paramref name="defaultRelayEnabled"/> is applied only to a brand-new config:
+    /// the service is meant for remote warehouses and starts with internet mode on,
+    /// while the tray keeps the historical «off by default» behaviour.
     /// </summary>
     public ConfigStore(
         string? configPath = null,
         string? defaultRoot = null,
-        DpapiScope secretScope = DpapiScope.CurrentUser)
+        DpapiScope secretScope = DpapiScope.CurrentUser,
+        bool defaultRelayEnabled = false)
     {
         _defaultRoot = string.IsNullOrWhiteSpace(defaultRoot) ? null : Path.GetFullPath(defaultRoot);
         _secretScope = secretScope;
+        _defaultRelayEnabled = defaultRelayEnabled;
         ConfigPath = string.IsNullOrWhiteSpace(configPath)
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge", "config.json")
             : Path.GetFullPath(configPath);
@@ -59,7 +65,7 @@ public sealed class ConfigStore
             Directory.CreateDirectory(BaseDir);
             _warnings.Clear();
 
-            var config = AppConfig.CreateDefault(_defaultRoot);
+            var config = AppConfig.CreateDefault(_defaultRoot, _defaultRelayEnabled);
             var created = true;
 
             if (File.Exists(ConfigPath))
@@ -377,6 +383,8 @@ public sealed class ConfigStore
         c.RelayDeviceSecret = SecretProtector.Protect(c.RelayDeviceSecret, scope);
         if (!string.IsNullOrWhiteSpace(c.ErrorReportKey))
             c.ErrorReportKey = SecretProtector.Protect(c.ErrorReportKey, scope);
+        if (!string.IsNullOrWhiteSpace(c.SupportReportKey))
+            c.SupportReportKey = SecretProtector.Protect(c.SupportReportKey, scope);
         foreach (var session in c.RelaySessions ?? new List<RelaySession>())
         {
             if (session is null)
@@ -434,6 +442,15 @@ public sealed class ConfigStore
                 c.ErrorReportKey = errorKey;
             else
                 c.ErrorReportKey = "";
+        }
+
+        if (!string.IsNullOrWhiteSpace(c.SupportReportKey) &&
+            SecretProtector.IsProtected(c.SupportReportKey))
+        {
+            if (SecretProtector.TryUnprotect(c.SupportReportKey, out var supportKey, out _, scope))
+                c.SupportReportKey = supportKey;
+            else
+                c.SupportReportKey = "";
         }
 
         c.RelaySessions ??= new List<RelaySession>();
@@ -516,6 +533,10 @@ public sealed class ConfigStore
         c.ProcessedRetentionDays = Math.Clamp(c.ProcessedRetentionDays, 0, 3650);
         c.OutRetentionDays = Math.Clamp(c.OutRetentionDays, 0, 3650);
         c.OneCGroup = (c.OneCGroup ?? "").Trim();
+        c.SupportReportUrl = string.IsNullOrWhiteSpace(c.SupportReportUrl)
+            ? SupportReportDefaults.Endpoint
+            : c.SupportReportUrl.Trim();
+        c.SupportReportKey = (c.SupportReportKey ?? "").Trim();
         c.SecuredExtraDirs = (c.SecuredExtraDirs ?? new List<string>())
             .Where(d => !string.IsNullOrWhiteSpace(d))
             .Select(NormalizeOptionalPath)

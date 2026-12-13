@@ -977,6 +977,7 @@ public sealed class RelayService : IDisposable
                 !string.Equals(_status.LastTransferName, status.LastTransferName, StringComparison.Ordinal) ||
                 !string.Equals(_status.LastTransferDirection, status.LastTransferDirection, StringComparison.Ordinal) ||
                 _status.Queued != status.Queued ||
+                _status.PendingAcks != status.PendingAcks ||
                 !string.Equals(_status.Sas, status.Sas, StringComparison.Ordinal) ||
                 _status.Sparse != status.Sparse ||
                 _status.Paused != status.Paused ||
@@ -1033,7 +1034,8 @@ public sealed class RelayService : IDisposable
             lastTransfer?.Status.LastTransferName,
             lastTransfer?.Status.LastTransferDirection,
             phones.All(p => p.Status.Sparse),
-            phones.All(p => p.Status.Paused));
+            phones.All(p => p.Status.Paused),
+            phones.Sum(p => p.Status.PendingAcks));
     }
 
     private RelayStatus BuildStatus(
@@ -1046,7 +1048,8 @@ public sealed class RelayService : IDisposable
         string? lastTransferName = null,
         string? lastTransferDirection = null,
         bool sparse = false,
-        bool paused = false)
+        bool paused = false,
+        int pendingAcks = 0)
     {
         return new RelayStatus(
             state,
@@ -1059,7 +1062,8 @@ public sealed class RelayService : IDisposable
             sparse,
             sas,
             license,
-            paused);
+            paused,
+            pendingAcks);
     }
 
     private void SetStatus(RelayState state, string detail)

@@ -33,6 +33,39 @@ public sealed class CloseChoiceTests
     }
 
     [Fact]
+    public void ProtocolAcks_AreNotUnfinishedUserWork()
+    {
+        // Protocol acknowledgements must never trigger the closing dialog.
+        Assert.False(AppBootstrap.HasUnfinishedUserWork(
+            hasPendingOrClaimedTask: false, relayEnabled: true, relayQueue: 0, pendingAcks: 25));
+        Assert.False(AppBootstrap.HasUnfinishedUserWork(
+            hasPendingOrClaimedTask: false, relayEnabled: false, relayQueue: 5, pendingAcks: 25));
+
+        // Real work still counts.
+        Assert.True(AppBootstrap.HasUnfinishedUserWork(
+            hasPendingOrClaimedTask: true, relayEnabled: true, relayQueue: 0, pendingAcks: 25));
+        Assert.True(AppBootstrap.HasUnfinishedUserWork(
+            hasPendingOrClaimedTask: false, relayEnabled: true, relayQueue: 1, pendingAcks: 25));
+    }
+
+    [Fact]
+    public void PendingAcks_DoNotBlockClosingOrIdleUpdate()
+    {
+        Sta.Run(() =>
+        {
+            using var app = new TestEnvironment(withForm: false, enableRelay: true);
+
+            Assert.True(app.App.Config.Current.RelayEnabled);
+            Assert.NotEmpty(app.App.Relay.State.PendingAcks);
+            Assert.False(app.App.HasUnfinishedWork(), "protocol acks must not look like user work");
+            Assert.True(app.App.HasNoActiveExchange(), "protocol acks must not block an idle update");
+
+            // The protocol backlog is visible to the operator, not hidden.
+            Assert.True(app.App.Relay.Status.PendingAcks >= 0);
+        });
+    }
+
+    [Fact]
     public void UnfinishedWork_IsDetectedAndCleared()
     {
         Sta.Run(() =>

@@ -58,7 +58,7 @@ public sealed class MainFormTests
             Assert.Equal(2, buttons.Count(b => b.Text == "Копировать QR"));
             Assert.Equal(2, buttons.Count(b => b.Text == "Скопировать код"));
             Assert.NotNull(UiTree.Button(form, "Перевыпустить код"));
-            Assert.NotNull(UiTree.Button(form, "Очистить архив"));
+            Assert.NotNull(UiTree.Button(form, "Очистить"));
 
             var minimize = controls.OfType<CheckBox>().Single(c => c.Text == "Сворачивать в трей при закрытии");
             Assert.True(minimize.Checked);
@@ -124,12 +124,191 @@ public sealed class MainFormTests
         {
             using var env = new TestEnvironment();
             var tabs = UiTree.Descendants(env.Form!).OfType<TabControl>().Single();
-            var controls = UiTree.Descendants(tabs.TabPages[4]).ToArray();
+            var settings = tabs.TabPages[4];
+            var buttons = UiTree.Descendants(settings).OfType<Button>().ToArray();
 
-            Assert.Contains(controls.OfType<Button>(), b => b.Text == "Проверить обновления");
-            Assert.Contains(controls.OfType<Button>(), b => b.Text == "Отчёт об ошибке…");
-            Assert.Contains(controls.OfType<CheckBox>(),
-                c => c.Text.StartsWith("«Отправить»", StringComparison.Ordinal));
+            Assert.Contains(buttons, b => b.Text == "Проверить обновления");
+            Assert.Contains(buttons, b => b.Text == "Отчёт об ошибке…");
+            Assert.Contains(buttons, b => b.Text == "Установить как службу…");
+            Assert.Contains(buttons, b => b.Text == "Удалить службу…");
+            Assert.Contains(buttons, b => b.Text == "Очистить");
+        });
+    }
+
+    [Fact]
+    public void FolderRows_UseCompactIconButtons()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var form = env.Form!;
+
+            foreach (var which in new[] { "In", "Out", "Processed" })
+            {
+                var open = UiTree.ButtonByAccessibleName(form, $"Открыть папку {which}");
+                var change = UiTree.ButtonByAccessibleName(form, $"Сменить папку {which}");
+
+                Assert.NotNull(open);
+                Assert.NotNull(change);
+                Assert.Equal("", open!.Text);
+                Assert.Equal("", change!.Text);
+                Assert.NotNull(open.Image);
+                Assert.NotNull(change.Image);
+                Assert.True(open.Width <= open.Height + 6, $"{which}: open={open.Size}");
+                Assert.True(change.Width <= change.Height + 6, $"{which}: change={change.Size}");
+            }
+
+            // The old wide captions are gone.
+            Assert.Null(UiTree.Button(form, "Сменить…"));
+        });
+    }
+
+    [Fact]
+    public void ArchiveClear_IsOnRetentionRow_AndServiceButtonsShareOneRow()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var form = env.Form!;
+
+            var clear = UiTree.Button(form, "Очистить");
+            Assert.NotNull(clear);
+            var retentionRow = Assert.IsType<FlowLayoutPanel>(clear!.Parent);
+            Assert.Contains(retentionRow.Controls.OfType<NumericUpDown>(), _ => true);
+            Assert.Contains(retentionRow.Controls.OfType<Label>(),
+                l => l.Text == "Удалять файлы старше");
+
+            var updates = UiTree.Button(form, "Проверить обновления");
+            var report = UiTree.Button(form, "Отчёт об ошибке…");
+            var install = UiTree.Button(form, "Установить как службу…");
+            var uninstall = UiTree.Button(form, "Удалить службу…");
+            Assert.NotNull(updates);
+            Assert.NotNull(report);
+            Assert.NotNull(install);
+            Assert.NotNull(uninstall);
+            Assert.Same(updates!.Parent, report!.Parent);
+            Assert.Same(updates.Parent, install!.Parent);
+            Assert.Same(updates.Parent, uninstall!.Parent);
+            Assert.NotNull(updates.Image);
+            Assert.NotNull(report.Image);
+            Assert.NotNull(install.Image);
+            Assert.NotNull(uninstall.Image);
+        });
+    }
+
+    [Fact]
+    public void Settings_CheckboxRow_HasNoExtraFlowBreak()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var form = env.Form!;
+
+            var autostart = UiTree.Descendants(form).OfType<CheckBox>()
+                .Single(c => c.Text == "Автозапуск Windows");
+            var show = UiTree.Descendants(form).OfType<CheckBox>()
+                .Single(c => c.Text == "Показывать окно при запуске");
+            var minimize = UiTree.Descendants(form).OfType<CheckBox>()
+                .Single(c => c.Text == "Сворачивать в трей при закрытии");
+
+            Assert.Same(autostart.Parent, show.Parent);
+            Assert.Same(autostart.Parent, minimize.Parent);
+            var row = Assert.IsType<FlowLayoutPanel>(autostart.Parent);
+            Assert.False(row.GetFlowBreak(show));
+            Assert.True(row.GetFlowBreak(minimize));
+        });
+    }
+
+    [Fact]
+    public void Version_IsOnlyInHeader()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var form = env.Form!;
+            var tabs = UiTree.Descendants(form).OfType<TabControl>().Single();
+            var settings = tabs.TabPages[4];
+
+            Assert.DoesNotContain(UiTree.Texts(settings),
+                t => t.StartsWith("Версия ", StringComparison.Ordinal));
+            Assert.Contains(UiTree.Texts(form),
+                t => t == "Версия " + AppInfo.Version);
+        });
+    }
+
+    [Fact]
+    public void OperationsButtons_AreLeftAlignedInOrder()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var form = env.Form!;
+
+            var bottom = UiTree.Descendants(form).OfType<FlowLayoutPanel>()
+                .Single(p => p.Controls.OfType<Button>().Any(b => b.Text == "Открыть Processed") &&
+                             p.Controls.OfType<Button>().Any(b => b.Text == "Обновить") &&
+                             p.Controls.OfType<Button>().Any(b => b.Text == "Журнал"));
+
+            Assert.Equal(FlowDirection.LeftToRight, bottom.FlowDirection);
+            var texts = bottom.Controls.OfType<Button>().Select(b => b.Text).ToArray();
+            Assert.Equal(new[] { "Открыть Processed", "Обновить", "Журнал" }, texts);
+        });
+    }
+
+    [Theory]
+    [InlineData("1.0")]
+    [InlineData("1.25")]
+    [InlineData("1.5")]
+    [InlineData("2.0")]
+    public void FolderIconButtons_MatchTextBoxHeight_AtEveryDpi(string scale)
+    {
+        Sta.Run(() =>
+        {
+            var previous = Environment.GetEnvironmentVariable("ZNAKSCAN_UI_SCALE");
+            Environment.SetEnvironmentVariable("ZNAKSCAN_UI_SCALE", scale);
+            try
+            {
+                using var env = new TestEnvironment(withForm: false);
+                using var form = new MainForm(env.App);
+                _ = form.Handle;
+                form.PerformLayout();
+
+                foreach (var which in new[] { "In", "Out", "Processed" })
+                {
+                    var open = UiTree.ButtonByAccessibleName(form, $"Открыть папку {which}");
+                    var change = UiTree.ButtonByAccessibleName(form, $"Сменить папку {which}");
+                    Assert.NotNull(open);
+                    Assert.NotNull(change);
+
+                    var panel = Assert.IsType<FlowLayoutPanel>(open!.Parent);
+                    var table = Assert.IsType<TableLayoutPanel>(panel.Parent);
+                    var row = table.GetRow(panel);
+                    var box = Assert.IsType<TextBox>(table.GetControlFromPosition(1, row));
+
+                    Assert.Equal(box.Height, open.Height);
+                    Assert.Equal(box.Height, open.Width);
+                    Assert.Equal(box.Height, change!.Height);
+                    Assert.Equal(box.Height, change.Width);
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("ZNAKSCAN_UI_SCALE", previous);
+            }
+        });
+    }
+
+    [Fact]
+    public void UpdateBanner_HasInstallNowLink()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment();
+            var link = UiTree.Descendants(env.Form!).OfType<LinkLabel>()
+                .Single(l => l.Text == "Установить сейчас");
+
+            // Nothing downloaded yet: the link stays hidden, the banner too.
+            Assert.False(link.Visible);
         });
     }
 

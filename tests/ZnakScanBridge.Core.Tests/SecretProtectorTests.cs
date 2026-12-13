@@ -196,6 +196,31 @@ public sealed class ConfigSecretTests
     }
 
     [Fact]
+    public void SupportReportKey_IsEncryptedAtRest_AndReadsBack()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var store = new ConfigStore(path, temp.Path);
+        store.Load();
+        store.Update(c =>
+        {
+            c.SupportReportKey = "support-secret-value";
+            c.SupportReportUrl = "https://relay.example/v1/support/reports";
+        });
+
+        var raw = ReadRaw(path);
+        Assert.DoesNotContain("support-secret-value", raw, StringComparison.Ordinal);
+        Assert.Contains(SecretProtector.Prefix, raw);
+
+        var reloaded = new ConfigStore(path, temp.Path).Load();
+        Assert.Equal("support-secret-value", reloaded.SupportReportKey);
+        Assert.Equal("https://relay.example/v1/support/reports", reloaded.SupportReportUrl);
+    }
+
+    [Fact]
     public void ForeignRelaySessionKeys_ClearSessionWithWarning()
     {
         if (!OperatingSystem.IsWindows())

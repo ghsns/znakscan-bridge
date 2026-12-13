@@ -23,4 +23,8 @@
     <ProjectReference Include="..\..\src\ZnakScanBridge.Core\ZnakScanBridge.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

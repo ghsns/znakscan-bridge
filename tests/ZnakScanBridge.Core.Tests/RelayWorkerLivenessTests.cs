@@ -48,10 +48,11 @@ public sealed class RelayWorkerLivenessTests : IDisposable
         _temp.Dispose();
     }
 
-    private RelaySessionWorker CreateWorker(IRelayClient client, TimeProvider? time = null) =>
+    private RelaySessionWorker CreateWorker(
+        IRelayClient client, TimeProvider? time = null, RelayStateStore? state = null) =>
         new(
             _session,
-            new RelayStateFile(_temp.Combine("relay-state.json")).ForSession(_session.Sid),
+            state ?? new RelayStateFile(_temp.Combine("relay-state.json")).ForSession(_session.Sid),
             _config,
             _tasks,
             _log,
@@ -95,6 +96,69 @@ public sealed class RelayWorkerLivenessTests : IDisposable
         Assert.Contains("relay не отвечает", worker.Status.Detail);
     }
 
+    [Fact]
+    public async Task StaleProtocolAcks_AreDroppedInsteadOfRetriedForever()
+    {
+        var time = new TestClock { UtcNow = DateTimeOffset.UtcNow };
+        var client = new FailingAckClient();
+        var state = new RelayStateFile(_temp.Combine("relay-state-stale.json")).ForSession(_session.Sid);
+        var phone = RelayCrypto.CreateKeyPair();
+        state.Update(st =>
+        {
+            st.PhonePublicKey = phone.PublicKey;
+            st.PendingAcks.Add("old-message-id");
+            st.PendingAcksSince = time.UtcNow - TimeSpan.FromMinutes(16);
+        });
+
+        using var worker = CreateWorker(client, time, state);
+        await worker.FlushAcksAsync(CancellationToken.None);
+
+        Assert.Empty(state.Current.PendingAcks);
+        Assert.Null(state.Current.PendingAcksSince);
+        Assert.Equal(0, client.Posts);
+        Assert.Contains(_log.Tail(), l => l.Contains("отброшены", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FailedAcks_UseBackoff_AndLogTheTransitionOnce()
+    {
+        var time = new TestClock { UtcNow = DateTimeOffset.UtcNow };
+        var client = new FailingAckClient();
+        var state = new RelayStateFile(_temp.Combine("relay-state-backoff.json")).ForSession(_session.Sid);
+        var phone = RelayCrypto.CreateKeyPair();
+        state.Update(st =>
+        {
+            st.PhonePublicKey = phone.PublicKey;
+            st.PendingAcks.Add("message-id");
+            st.PendingAcksSince = time.UtcNow;
+        });
+
+        using var worker = CreateWorker(client, time, state);
+
+        await worker.FlushAcksAsync(CancellationToken.None);
+        Assert.Equal(1, client.Posts);
+        Assert.Single(state.Current.PendingAcks);
+
+        // The next poll must not hammer the relay with the same ack.
+        await worker.FlushAcksAsync(CancellationToken.None);
+        Assert.Equal(1, client.Posts);
+
+        // After the backoff window a single retry is made, still without a new log line.
+        time.Advance(TimeSpan.FromSeconds(31));
+        await worker.FlushAcksAsync(CancellationToken.None);
+        Assert.Equal(2, client.Posts);
+
+        var warnings = _log.Tail().Count(l =>
+            l.Contains("WARN", StringComparison.Ordinal) &&
+            l.Contains("ack", StringComparison.OrdinalIgnoreCase) &&
+            l.Contains("не отправлен", StringComparison.Ordinal));
+        Assert.Equal(1, warnings);
+
+        // The count is visible to the UI instead of being confused with user work.
+        worker.RefreshStatusForTests();
+        Assert.Equal(1, worker.Status.PendingAcks);
+    }
+
     private sealed class TimeoutClient : IRelayClient
     {
         private int _calls;
@@ -112,6 +176,32 @@ public sealed class RelayWorkerLivenessTests : IDisposable
 
         public Task PostMessageAsync(string sid, string token, RelayEnvelope envelope, CancellationToken ct) =>
             Task.CompletedTask;
+
+        public Task<RelayCreatedSession> CreateSessionAsync(
+            string bridgePublicKey, string label, CancellationToken ct, string? deviceId = null) =>
+            throw new NotSupportedException();
+
+        public Task DeleteSessionAsync(string sid, string token, CancellationToken ct) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class FailingAckClient : IRelayClient
+    {
+        private int _posts;
+
+        public int Posts => Volatile.Read(ref _posts);
+
+        public Task<RelayPollResult> GetMessagesAsync(
+            string sid, string token, string? after, int waitSeconds, CancellationToken ct) =>
+            Task.FromResult(new RelayPollResult(
+                true, after, null, Array.Empty<RelayMessage>(), false, null));
+
+        public Task PostMessageAsync(string sid, string token, RelayEnvelope envelope, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _posts);
+            return Task.FromException(new RelayApiException(
+                409, "too_many_messages", "слишком много активных сообщений"));
+        }
 
         public Task<RelayCreatedSession> CreateSessionAsync(
             string bridgePublicKey, string label, CancellationToken ct, string? deviceId = null) =>

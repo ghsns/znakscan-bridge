@@ -247,22 +247,13 @@ internal static class ServiceInstaller
         string dataNote;
         if (!keepData)
         {
-            try
-            {
-                if (Directory.Exists(dataDir))
-                {
-                    Directory.Delete(dataDir, recursive: true);
-                    dataNote = "Папка данных удалена: " + dataDir;
-                }
-                else
-                {
-                    dataNote = "Папки данных уже не было: " + dataDir;
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                dataNote = "Не удалось удалить папку данных (" + ex.Message + "): " + dataDir;
-            }
+            // Out/Processed were secured for SYSTEM by the service, so a plain
+            // Directory.Delete from the elevated helper would fail on them.
+            var cleanup = ServiceDataCleanup.DeleteRecursive(dataDir);
+            log.AppendLine(cleanup.Message);
+            dataNote = cleanup.Ok
+                ? (cleanup.Existed ? "Папка данных удалена: " + dataDir : cleanup.Message)
+                : "Не удалось удалить папку данных: " + cleanup.Message;
         }
         else
         {

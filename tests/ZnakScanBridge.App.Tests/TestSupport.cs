@@ -42,7 +42,7 @@ internal sealed class TestEnvironment : IDisposable
 {
     private readonly string _root;
 
-    public TestEnvironment(bool withForm = true)
+    public TestEnvironment(bool withForm = true, bool enableRelay = false, bool relayCodeUsed = false)
     {
         _root = Path.Combine(Path.GetTempPath(), "znakscan-app-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_root);
@@ -72,7 +72,40 @@ internal sealed class TestEnvironment : IDisposable
                 oneCScanSettingsEnabled = false,
             }));
 
+        var keys = RelayCrypto.CreateKeyPair();
+        var sid = new string('f', 32);
+        if (enableRelay)
+        {
+            // Pre-seed the runtime state before AppBootstrap loads RelayStateFile, so
+            // the service sees a protocol ack backlog exactly like a real install.
+            new RelayStateFile(Path.Combine(_root, "relay-state.json")).ForSession(sid).Update(st =>
+            {
+                st.Sid = sid;
+                st.PendingAcks.Add("protocol-message");
+                st.PendingAcksSince = DateTimeOffset.UtcNow;
+                st.EverConnected = relayCodeUsed;
+            });
+        }
+
         App = new AppBootstrap(cli);
+        if (enableRelay)
+        {
+            App.Config.Update(c =>
+            {
+                c.RelayEnabled = true;
+                c.RelaySessions.Add(new RelaySession
+                {
+                    Sid = sid,
+                    Token = "v2.test",
+                    PublicKey = keys.PublicKey,
+                    PrivateKey = keys.PrivateKey,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+                    Name = "Тест",
+                });
+            });
+        }
+
         if (withForm)
             Form = new MainForm(App);
     }
@@ -107,4 +140,8 @@ internal static class UiTree
 
     public static Button? Button(Control root, string text) =>
         Descendants(root).OfType<Button>().FirstOrDefault(b => b.Text == text);
+
+    public static Button? ButtonByAccessibleName(Control root, string name) =>
+        Descendants(root).OfType<Button>()
+            .FirstOrDefault(b => string.Equals(b.AccessibleName, name, StringComparison.Ordinal));
 }

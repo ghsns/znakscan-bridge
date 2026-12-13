@@ -27,6 +27,46 @@ public sealed class ConfigStoreTests
     }
 
     [Fact]
+    public void NewConfig_RelayIsOffForTheTrayByDefault()
+    {
+        using var temp = new TempDir();
+        var cfg = new ConfigStore(temp.Combine("config.json"), temp.Path).Load();
+
+        Assert.False(cfg.RelayEnabled);
+    }
+
+    [Fact]
+    public void NewServiceConfig_RelayIsOnByDefault()
+    {
+        using var temp = new TempDir();
+        var store = new ConfigStore(
+            temp.Combine("config.json"), temp.Path, DpapiScope.LocalMachine,
+            defaultRelayEnabled: true);
+        var cfg = store.Load();
+
+        Assert.True(store.CreatedNew);
+        Assert.True(cfg.RelayEnabled);
+    }
+
+    [Fact]
+    public void ExistingConfig_IsNotForcedToRelayOn()
+    {
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var first = new ConfigStore(path, temp.Path);
+        first.Load();
+        Assert.False(first.Current.RelayEnabled);
+
+        // A service start must not rewrite an existing tray config.
+        var second = new ConfigStore(
+            path, temp.Path, DpapiScope.LocalMachine, defaultRelayEnabled: true);
+        var cfg = second.Load();
+
+        Assert.False(second.CreatedNew);
+        Assert.False(cfg.RelayEnabled);
+    }
+
+    [Fact]
     public void SaveAndReload_KeepsPortAndFolders()
     {
         using var temp = new TempDir();

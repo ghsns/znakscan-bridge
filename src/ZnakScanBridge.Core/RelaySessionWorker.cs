@@ -59,8 +59,12 @@ public sealed class RelaySessionWorker : IDisposable
     /// </summary>
     private static readonly TimeSpan PollCallTimeout = TimeSpan.FromSeconds(70);
 
-    /// <summary>Дольше этого без ответа relay считаем связь потерянной (в статусе и UI).</summary>
-    private static readonly TimeSpan RelayStaleAfter = TimeSpan.FromSeconds(90);
+    /// <summary>
+    /// Дольше этого без ответа relay считаем связь потерянной (в статусе и UI).
+    /// Совпадает с порогом перезапуска опроса: ПК и телефон называют одну и ту
+    /// же потерю одновременно.
+    /// </summary>
+    private static readonly TimeSpan RelayStaleAfter = RelayWorkerLiveness.SilenceLimit;
     private volatile bool _sparseMode;
     private CancellationTokenSource? _cts;
     private Task? _pollTask;
@@ -180,6 +184,12 @@ public sealed class RelaySessionWorker : IDisposable
     {
         get { lock (_statusGate) return _lastSuccessUtc; }
     }
+
+    /// <summary>
+    /// When this worker (i.e. this poll loop) was created. A worker that never
+    /// answered is measured from here, not from the epoch.
+    /// </summary>
+    public DateTimeOffset StartedUtc => _startedUtc;
 
     /// <summary>
     /// Цикл опроса завершился сам, без остановки службы: обычно значит, что
@@ -1307,15 +1317,20 @@ public sealed class RelaySessionWorker : IDisposable
     private RelayStatus BuildStatus(RelayState state, string detail)
     {
         // Честный статус: если relay давно не отвечал, «Подключено» показывать нельзя.
+        // A worker that has not answered once is measured from its start, so a
+        // restarted (or never connected) poller is not shown as connected either.
         var lastSuccess = LastSuccessUtc;
-        if (_config.Current.RelayEnabled && lastSuccess != default &&
-            state is RelayState.Connected or RelayState.WaitingPhone or RelayState.Starting)
+        if (_config.Current.RelayEnabled && state is RelayState.Connected or RelayState.WaitingPhone or RelayState.Starting)
         {
-            var silent = _time.GetUtcNow() - lastSuccess;
-            if (silent > RelayStaleAfter)
+            var since = lastSuccess != default ? lastSuccess : _startedUtc;
+            if (since != default)
             {
-                state = RelayState.Error;
-                detail = $"relay не отвечает {(int)silent.TotalSeconds} с";
+                var silent = _time.GetUtcNow() - since;
+                if (silent > RelayStaleAfter)
+                {
+                    state = RelayState.Error;
+                    detail = $"relay не отвечает {(int)silent.TotalSeconds} с";
+                }
             }
         }
 

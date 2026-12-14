@@ -29,6 +29,9 @@ public sealed class RelayService : IDisposable
     private readonly SemaphoreSlim _sendGate = new(1, 1);
     private readonly SemaphoreSlim _sendSignal = new(0, 1);
     private readonly Dictionary<string, RelaySessionWorker> _workers = new(StringComparer.Ordinal);
+    /// <summary>Restart counter/last restart per session (silent poller backoff).</summary>
+    private readonly Dictionary<string, WorkerRestart> _restarts = new(StringComparer.Ordinal);
+    private DateTimeOffset _lastClientResetUtc;
     private int _dispatchCursor;
     private CancellationTokenSource? _cts;
     private Task? _dispatchTask;
@@ -547,31 +550,82 @@ public sealed class RelayService : IDisposable
         }
     }
 
-    private void CheckWorkers()
+    /// <summary>
+    /// Сторож опроса: перезапускает сессию, которая замолчала раньше, чем
+    /// телефон покажет «ПК не отвечает» (75 с, затем backoff). Вызывается
+    /// фоновым циклом, но доступен тестам напрямую — иначе проверка ждала бы
+    /// реальные 10 с на тик.
+    /// </summary>
+    internal void CheckWorkers()
     {
         var now = _time.GetUtcNow();
         foreach (var worker in SnapshotWorkers())
         {
-            string? reason = null;
-            if (worker.IsPollLoopDead)
-                reason = "цикл опроса завершился";
-            else if (worker.LastSuccessUtc != default &&
-                     now - worker.LastSuccessUtc > TimeSpan.FromMinutes(7))
-                reason = "нет ответа relay больше 7 минут";
+            var sid = worker.Sid;
+            _restarts.TryGetValue(sid, out var known);
+            var attempts = known.Attempts;
+            // A success after the last restart proves the recovery worked: drop
+            // back to the shortest limit instead of keeping the longer one.
+            if (known.RestartedAt != default && worker.LastSuccessUtc > known.RestartedAt)
+            {
+                attempts = 0;
+                _restarts.Remove(sid);
+            }
 
-            if (reason is null)
+            var silent = RelayWorkerLiveness.SilentFor(
+                now, worker.LastSuccessUtc, worker.StartedUtc);
+            if (!RelayWorkerLiveness.ShouldRestart(
+                    silent, worker.IsPollLoopDead, attempts, out var reason))
                 continue;
 
-            var sid = worker.Sid;
             var session = _config.Current.RelaySessions.FirstOrDefault(s => s.Sid == sid);
             if (session is null)
+            {
+                // The phone was removed while this check ran.
+                _restarts.Remove(sid);
                 continue;
+            }
 
+            // Read before disposing: a disposed worker no longer reports «dead».
+            var loopDead = worker.IsPollLoopDead;
             _log.Warn($"Relay: сессия {ShortSid(sid)} — {reason}; перезапуск опроса.");
             _ops.Add("relay.restart", $"Опрос relay перезапущен: {reason}", ok: true);
+
+            // A wedged socket survives a new worker: drop the pooled connections
+            // before the replacement starts, so it cannot inherit the hang. Pure
+            // code failures (a dead loop) need no new HttpClient.
+            if (!loopDead)
+                ResetClientPool(now);
+
             RemoveWorker(sid);
             EnsureWorker(session);
+            _restarts[sid] = new WorkerRestart(attempts + 1, now);
         }
+
+        // Forget counters of phones that no longer exist.
+        if (_restarts.Count > 0)
+        {
+            var alive = SnapshotWorkers().Select(w => w.Sid).ToHashSet(StringComparer.Ordinal);
+            foreach (var sid in _restarts.Keys.Where(sid => !alive.Contains(sid)).ToArray())
+                _restarts.Remove(sid);
+        }
+    }
+
+    /// <summary>
+    /// Recreates the shared relay HttpClient after a silent poll. A TLS
+    /// connection wedged by sleep/VPN/DNS never recovers on its own; a fresh
+    /// pool does. Rate-limited so several silent sessions share one reset.
+    /// </summary>
+    private void ResetClientPool(DateTimeOffset now)
+    {
+        if (_ownedFactory is null)
+            return;
+        if (_lastClientResetUtc != default &&
+            now - _lastClientResetUtc < TimeSpan.FromSeconds(60))
+            return;
+        _lastClientResetUtc = now;
+        _ownedFactory.Reset();
+        _log.Warn("Relay: соединения с relay пересозданы после молчания (сброс пула сокетов).");
     }
 
     private async Task DispatchLoopAsync(CancellationToken ct)
@@ -1246,4 +1300,7 @@ public sealed class RelayService : IDisposable
         _sendSignal.Dispose();
         _ownedFactory?.Dispose();
     }
+
+    /// <summary>Silent-poller restart bookkeeping for one session.</summary>
+    private readonly record struct WorkerRestart(int Attempts, DateTimeOffset RestartedAt);
 }

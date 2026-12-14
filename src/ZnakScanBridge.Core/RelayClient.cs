@@ -276,13 +276,37 @@ public sealed class RelayClient : IRelayClient
 
 public sealed class RelayClientFactory : IDisposable
 {
-    private readonly HttpClient _http = new()
+    private HttpClient? _http = NewClient();
+
+    private static HttpClient NewClient() => new()
     {
         Timeout = TimeSpan.FromSeconds(70),
     };
 
-    public IRelayClient Create(AppConfig config) =>
-        new RelayClient(_http, config.RelayUrl, config.RelayBridgeKey);
+    public IRelayClient Create(AppConfig config)
+    {
+        var http = Volatile.Read(ref _http)
+            ?? throw new ObjectDisposedException(nameof(RelayClientFactory));
+        return new RelayClient(http, config.RelayUrl, config.RelayBridgeKey);
+    }
 
-    public void Dispose() => _http.Dispose();
+    /// <summary>
+    /// Drops the pooled connections after a silent poll: a TLS/socket wedged by
+    /// sleep, a VPN change or a dead DNS entry does not recover inside the same
+    /// pool. In-flight requests of other sessions fail fast and retry — the
+    /// caller only calls this after 75 s of silence.
+    /// </summary>
+    public void Reset()
+    {
+        if (Volatile.Read(ref _http) is null)
+            return;
+        var old = Interlocked.Exchange(ref _http, NewClient());
+        try { old?.Dispose(); } catch { /* in-flight requests are already lost */ }
+    }
+
+    public void Dispose()
+    {
+        var current = Interlocked.Exchange(ref _http, null);
+        try { current?.Dispose(); } catch { /* best effort */ }
+    }
 }

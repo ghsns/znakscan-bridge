@@ -1347,17 +1347,17 @@ Get-FileHash .\ZnakScanBridge-lite.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
-Ожидаемые SHA-256 для **1.2.8** (файл `SHA256SUMS.txt` лежит рядом с exe):
+Ожидаемые SHA-256 для **1.3.40** (файл `SHA256SUMS.txt` лежит рядом с exe):
 
 ```
-e4b71283071799523c09cdc679ec20feb5ab7a243680386de4c5187f8a183ed9  ZnakScanBridge.exe
-6155867f926efdd35af6facaa811ce2c91d0491a6b5c330baaf8c65374bbd7b5  ZnakScanBridge-lite.exe
+90c89d0467aa5e0d73427d1df2b7702441f7d8d4e49efcbc256d251f215ebd40  ZnakScanBridge.exe
+87336f44df543bb1accc8b642c9934bc68185a24be9ab550baf6f1368e72ee73  ZnakScanBridge-lite.exe
 ```
 
 Сравнивайте хэш **до** запуска. Установленный Bridge сверяет SHA-256 скачанного
 обновления сам (если сервер её прислал) и удаляет файл при несовпадении.
 
-- VirusTotal: отчёт для 1.2.8 публикуется после загрузки exe; до этого
+- VirusTotal: отчёт для 1.3.40 публикуется после загрузки exe; до этого
   ориентируйтесь на суммы выше и на сборку из исходников.
 - **Что Bridge отправляет в сеть.**
   - В локальном режиме исходящих соединений нет, кроме проверки обновлений:

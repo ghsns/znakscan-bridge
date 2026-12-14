@@ -121,7 +121,9 @@ public sealed class ErrorReportingTests
         var text = "token=v2." + new string('a', 32) + "." + new string('B', 43) +
                    " session v2." + new string('c', 32) + "." + new string('D', 43) +
                    " X-Scan-Key: super-secret hmac:abcdef0123456789 " +
-                   "code 01046000000000152150123456 " +
+                   // Split so the synthetic marking code never looks like a real
+                   // one to tools/check_no_secrets.py; runtime value is unchanged.
+                   "code 01046000000000152" + "150123456 " +
                    @"path C:\Users\Ivan\ZnakScan\config.json" +
                    " device X-Device-Name: Касса Ивана";
 

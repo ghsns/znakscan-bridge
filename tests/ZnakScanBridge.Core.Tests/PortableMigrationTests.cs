@@ -232,13 +232,115 @@ public sealed class PortableMigrationTests
             ProcessedDir = temp.Combine("missing-processed"),
         };
 
-        var result = PortableMigration.Apply(source, target, config, moveFiles: false, out var error);
+        var result = PortableMigration.Apply(source, target, config, moveFiles: false, out var error,
+            overwriteExistingTarget: true);
 
         Assert.Null(error);
         Assert.Equal("old", File.ReadAllText(Path.Combine(targetIn, "task_a.csv")));
         Assert.True(File.Exists(Path.Combine(targetIn, "task_a-2.csv")));
         Assert.Equal("new", File.ReadAllText(Path.Combine(targetIn, "task_a-2.csv")));
         Assert.Equal(1, result.InCopied);
+    }
+
+    [Fact]
+    public void Apply_NonEmptyTarget_IsRefusedWithoutConfirmation()
+    {
+        using var temp = new TempDir();
+        var source = temp.Combine("source");
+        var target = temp.Combine("portable");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(target);
+        var existingConfig = Path.Combine(target, "config.json");
+        var existingLog = Path.Combine(target, "logs", "bridge.log");
+        Directory.CreateDirectory(Path.Combine(target, "logs"));
+        File.WriteAllText(existingConfig, "{\"keep\":true}");
+        File.WriteAllText(existingLog, "old-log");
+        File.WriteAllText(Path.Combine(target, "unrelated.txt"), "keep-me");
+
+        var config = new AppConfig
+        {
+            InDir = temp.Combine("old-in"),
+            OutDir = temp.Combine("old-out"),
+            ProcessedDir = temp.Combine("old-processed"),
+        };
+        var result = PortableMigration.Apply(source, target, config, moveFiles: false, out var error);
+
+        Assert.NotNull(error);
+        Assert.Contains("не пуста", error);
+        Assert.False(result.Ok);
+        Assert.Equal("{\"keep\":true}", File.ReadAllText(existingConfig));
+        Assert.Equal("old-log", File.ReadAllText(existingLog));
+        Assert.Equal("keep-me", File.ReadAllText(Path.Combine(target, "unrelated.txt")));
+        Assert.Empty(Directory.GetDirectories(temp.Path, "*.stage-*"));
+    }
+
+    [Fact]
+    public void Apply_NonEmptyTarget_WithConfirmation_BacksUpAndReplacesData()
+    {
+        using var temp = new TempDir();
+        var source = temp.Combine("source");
+        Directory.CreateDirectory(source);
+        var sourceStore = new ConfigStore(Path.Combine(source, "config.json"), source);
+        sourceStore.Load();
+        sourceStore.Save();
+
+        var target = temp.Combine("portable");
+        Directory.CreateDirectory(Path.Combine(target, "logs"));
+        var oldConfig = "{\"old\":\"config\"}";
+        var oldState = "{\"old\":\"state\"}";
+        File.WriteAllText(Path.Combine(target, "config.json"), oldConfig);
+        File.WriteAllText(Path.Combine(target, "state.json"), oldState);
+        File.WriteAllText(Path.Combine(target, "logs", "bridge.log"), "old-log");
+
+        var config = new AppConfig
+        {
+            InDir = Path.Combine(source, "In"),
+            OutDir = Path.Combine(source, "Out"),
+            ProcessedDir = Path.Combine(source, "Processed"),
+        };
+
+        var result = PortableMigration.Apply(source, target, config, moveFiles: false,
+            out var error, overwriteExistingTarget: true);
+
+        Assert.Null(error);
+        Assert.True(result.Ok);
+        var backups = Directory.GetDirectories(target, "_backup-*");
+        var backup = Assert.Single(backups);
+        Assert.Equal(oldConfig, File.ReadAllText(Path.Combine(backup, "config.json")));
+        Assert.Equal(oldState, File.ReadAllText(Path.Combine(backup, "state.json")));
+        Assert.Equal("old-log", File.ReadAllText(Path.Combine(backup, "logs", "bridge.log")));
+
+        var reloaded = new ConfigStore(Path.Combine(target, "config.json"), target).Load();
+        Assert.Equal(Path.Combine(target, "In"), reloaded.InDir);
+        Assert.Equal(Path.Combine(target, "Out"), reloaded.OutDir);
+        Assert.Equal(Path.Combine(target, "Processed"), reloaded.ProcessedDir);
+        Assert.Empty(Directory.GetDirectories(temp.Path, "*.stage-*"));
+    }
+
+    [Fact]
+    public void Apply_NonEmptyTarget_ValidationFailure_DoesNotOverwriteExistingFiles()
+    {
+        using var temp = new TempDir();
+        var source = temp.Combine("source");
+        var target = temp.Combine("portable");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(target);
+        var oldConfig = "{\"keep\":true}";
+        File.WriteAllText(Path.Combine(target, "config.json"), oldConfig);
+
+        var config = new AppConfig
+        {
+            InDir = temp.Combine("old-in"),
+            OutDir = temp.Combine("old-out"),
+            ProcessedDir = temp.Combine("old-processed"),
+        };
+        var result = PortableMigration.ApplyCore(source, target, config, moveFiles: false,
+            (_, _) => "validation failed", out var error, overwriteExistingTarget: true);
+
+        Assert.Equal("validation failed", error);
+        Assert.Equal(oldConfig, File.ReadAllText(Path.Combine(target, "config.json")));
+        Assert.Empty(Directory.GetDirectories(target, "_backup-*"));
+        Assert.Empty(Directory.GetDirectories(temp.Path, "*.stage-*"));
     }
 
     [Fact]

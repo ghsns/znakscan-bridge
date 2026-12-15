@@ -112,8 +112,25 @@ public static class PortableMigration
         string targetDir,
         AppConfig? currentConfig,
         bool moveFiles,
-        out string? error) =>
-        ApplyCore(sourceDataDir, targetDir, currentConfig, moveFiles, WriteTargetConfig, out error);
+        out string? error,
+        bool overwriteExistingTarget = false) =>
+        ApplyCore(sourceDataDir, targetDir, currentConfig, moveFiles, WriteTargetConfig, out error,
+            overwriteExistingTarget);
+
+    /// <summary>True when the target exists and contains any entries (files or folders).</summary>
+    public static bool TargetIsNonEmpty(string? targetDir)
+    {
+        try
+        {
+            var plan = Plan(targetDir ?? "");
+            return Directory.Exists(plan.TargetDir) &&
+                   Directory.EnumerateFileSystemEntries(plan.TargetDir).Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// <see cref="Apply"/> with an injectable target-config writer (returns an error text
@@ -126,7 +143,18 @@ public static class PortableMigration
         AppConfig? currentConfig,
         bool moveFiles,
         Func<PortableMigrationPlan, List<string>, string?> writeTargetConfig,
-        out string? error)
+        out string? error) =>
+        ApplyCore(sourceDataDir, targetDir, currentConfig, moveFiles, writeTargetConfig, out error,
+            overwriteExistingTarget: false);
+
+    internal static PortableMigrationResult ApplyCore(
+        string sourceDataDir,
+        string targetDir,
+        AppConfig? currentConfig,
+        bool moveFiles,
+        Func<PortableMigrationPlan, List<string>, string?> writeTargetConfig,
+        out string? error,
+        bool overwriteExistingTarget)
     {
         error = null;
         var warnings = new List<string>();
@@ -151,34 +179,102 @@ public static class PortableMigration
             return Build(plan, counts, warnings, error);
         }
 
+        if (TargetIsNonEmpty(plan.TargetDir) && !overwriteExistingTarget)
+        {
+            error = "Целевая папка не пуста: «" + plan.TargetDir +
+                    "». Выберите пустую папку или подтвердите перезапись (будет создана резервная копия).";
+            return Build(plan, counts, warnings, error);
+        }
+
+        // Stage all Bridge data (config/state/relay/error-queue/logs) in a sibling
+        // temp folder and validate the rewritten config there BEFORE touching any
+        // existing file in the target folder.
+        var staging = plan.TargetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                      ".stage-" + Guid.NewGuid().ToString("N")[..10];
         try
         {
             Directory.CreateDirectory(plan.TargetDir);
             Directory.CreateDirectory(plan.InDir);
             Directory.CreateDirectory(plan.OutDir);
             Directory.CreateDirectory(plan.ProcessedDir);
+
+            Directory.CreateDirectory(staging);
+            var stagedPlan = plan with { TargetDir = staging };
+            DataDirectory.CopyTo(sourceRoot, staging, out var copyError);
+            if (copyError is not null)
+            {
+                error = "Не удалось скопировать данные Bridge: " + copyError;
+                return Build(plan, counts, warnings, error);
+            }
+
+            // Write and verify the target config BEFORE overwriting the target or
+            // moving any task file.
+            error = writeTargetConfig(stagedPlan, warnings);
+            if (error is not null)
+                return Build(plan, counts, warnings, error);
+
+            if (TargetIsNonEmpty(plan.TargetDir))
+            {
+                var backup = Path.Combine(plan.TargetDir,
+                    "_backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                var suffix = 2;
+                while (Directory.Exists(backup))
+                    backup = Path.Combine(plan.TargetDir,
+                        "_backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + suffix++);
+                Directory.CreateDirectory(backup);
+                foreach (var name in DataDirectory.PortableFiles)
+                {
+                    var existing = Path.Combine(plan.TargetDir, name);
+                    if (File.Exists(existing))
+                        File.Copy(existing, Path.Combine(backup, name), overwrite: true);
+                }
+
+                var existingLogs = Path.Combine(plan.TargetDir, "logs");
+                if (Directory.Exists(existingLogs))
+                {
+                    var backupLogs = Path.Combine(backup, "logs");
+                    Directory.CreateDirectory(backupLogs);
+                    foreach (var file in Directory.EnumerateFiles(existingLogs, "*", SearchOption.TopDirectoryOnly))
+                        File.Copy(file, Path.Combine(backupLogs, Path.GetFileName(file)), overwrite: true);
+                }
+
+                warnings.Add("Прежние данные в целевой папке сохранены в резервной копии: " + backup);
+            }
+
+            Directory.CreateDirectory(plan.TargetDir);
+            Directory.CreateDirectory(plan.InDir);
+            Directory.CreateDirectory(plan.OutDir);
+            Directory.CreateDirectory(plan.ProcessedDir);
+
+            foreach (var file in Directory.EnumerateFiles(staging, "*", SearchOption.TopDirectoryOnly))
+            {
+                var name = Path.GetFileName(file);
+                File.Copy(file, Path.Combine(plan.TargetDir, name), overwrite: true);
+            }
+
+            var stagedLogs = Path.Combine(staging, "logs");
+            if (Directory.Exists(stagedLogs))
+            {
+                var targetLogs = Path.Combine(plan.TargetDir, "logs");
+                Directory.CreateDirectory(targetLogs);
+                foreach (var file in Directory.EnumerateFiles(stagedLogs, "*", SearchOption.TopDirectoryOnly))
+                    File.Copy(file, Path.Combine(targetLogs, Path.GetFileName(file)), overwrite: true);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            error = "Не удалось создать папки в «" + plan.TargetDir + "»: " + ex.Message;
+            error = "Не удалось подготовить данные в «" + plan.TargetDir + "»: " + ex.Message;
             return Build(plan, counts, warnings, error);
         }
-
-        // config/state/relay/error-queue/logs: the source stays intact, the target copy
-        // is the one we then reconfigure below.
-        DataDirectory.CopyTo(sourceRoot, plan.TargetDir, out var copyError);
-        if (copyError is not null)
+        finally
         {
-            error = "Не удалось скопировать данные Bridge: " + copyError;
-            return Build(plan, counts, warnings, error);
+            try
+            {
+                if (Directory.Exists(staging))
+                    Directory.Delete(staging, recursive: true);
+            }
+            catch { /* staging cleanup is best effort */ }
         }
-
-        // Write and verify the target config BEFORE moving any task file. The old order
-        // emptied In/Out/Processed first; a failed config write then left the source
-        // config pointing at empty folders (split-brain, looks like data loss).
-        error = writeTargetConfig(plan, warnings);
-        if (error is not null)
-            return Build(plan, counts, warnings, error);
 
         var inSource = SourceDir(currentConfig?.InDir, Path.Combine(sourceRoot, "In"));
         var outSource = SourceDir(currentConfig?.OutDir, Path.Combine(sourceRoot, "Out"));

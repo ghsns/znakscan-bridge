@@ -137,6 +137,7 @@ public sealed class ConfigSecretTests
         Assert.Equal(DpapiScope.LocalMachine, service.SecretScope);
 
         var created = service.Load();
+        Assert.True(service.Save());
         var raw = ReadRaw(path);
         Assert.DoesNotContain(created.ScanApiKey, raw);
         Assert.Contains(SecretProtector.Prefix, raw);
@@ -167,14 +168,16 @@ public sealed class ConfigSecretTests
 
         Assert.Equal(key, loaded.ScanApiKey);
 
-        // Load() saves the normalized config, so the key must now be encrypted on disk.
+        // Load() is read-only; explicit Save() encrypts the key on disk.
+        Assert.Contains(key, ReadRaw(path));
+        Assert.True(store.Save());
         var raw = ReadRaw(path);
         Assert.DoesNotContain(key, raw);
         Assert.Contains(SecretProtector.Prefix, raw);
     }
 
     [Fact]
-    public void ForeignScanKey_ProducesClearWarningAndNewKey()
+    public void ForeignScanKey_IsPreservedWithWarning_NotClearedOrRegenerated()
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -183,16 +186,70 @@ public sealed class ConfigSecretTests
         var path = temp.Combine("config.json");
         var cfg = AppConfig.CreateDefault(temp.Path);
         // Valid DPAPI structure of another user cannot be simulated, but a value that
-        // looks encrypted and fails to decrypt must not be silently accepted.
+        // looks encrypted and fails to decrypt must never be silently cleared.
         cfg.ScanApiKey = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("foreign-machine"));
         File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+        var before = File.ReadAllText(path);
 
         var store = new ConfigStore(path, temp.Path);
-        var loaded = store.Load();
+        var loaded = store.LoadReadOnly();
 
-        Assert.NotEqual(cfg.ScanApiKey, loaded.ScanApiKey);
-        Assert.True(TokenGenerator.IsWellFormed(loaded.ScanApiKey));
+        Assert.Equal(cfg.ScanApiKey, loaded.ScanApiKey);
         Assert.Contains(store.Warnings, w => w.Contains("другого пользователя или компьютера", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(before, File.ReadAllText(path));
+
+        // Even an explicit save keeps the original encrypted blob intact.
+        Assert.True(store.Save());
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.Equal(cfg.ScanApiKey, doc.RootElement.GetProperty("scanApiKey").GetString());
+    }
+
+    [Fact]
+    public void ReadOnlyLoad_DoesNotCreateOrModifyFiles()
+    {
+        using var temp = new TempDir();
+        var missing = temp.Combine("missing", "config.json");
+        var missingStore = new ConfigStore(missing, temp.Path);
+        var defaults = missingStore.LoadReadOnly();
+        Assert.True(TokenGenerator.IsWellFormed(defaults.ScanApiKey));
+        Assert.False(File.Exists(missing));
+        Assert.False(Directory.Exists(Path.Combine(temp.Path, "missing")));
+
+        var path = temp.Combine("config.json");
+        var original = "{\"version\":2,\"port\":9999,\"scanApiKey\":\"kept-raw\"}";
+        File.WriteAllText(path, original);
+        var store = new ConfigStore(path, temp.Path);
+        var loaded = store.LoadReadOnly();
+        Assert.Equal(9999, loaded.Port);
+        Assert.Equal(original, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void ConfigScope_ServicePathIsLocalMachine_AndFallbackDecryptsForeignScope()
+    {
+        Assert.Equal(DpapiScope.LocalMachine,
+            ConfigStore.ResolveScopeForPath(ServiceLayout.DefaultConfigPath));
+        Assert.Equal(DpapiScope.CurrentUser,
+            ConfigStore.ResolveScopeForPath(Path.Combine(Path.GetTempPath(), "config.json")));
+
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var path = temp.Combine("config.json");
+        var service = new ConfigStore(path, temp.Path, DpapiScope.LocalMachine);
+        service.Load();
+        service.Save();
+        var serviceKey = service.Current.ScanApiKey;
+        var before = File.ReadAllText(path);
+
+        // A CLI/user store created with the default CurrentUser scope still reads
+        // the LocalMachine-protected secrets, without rewriting the file.
+        var reader = new ConfigStore(path, temp.Path);
+        var loaded = reader.LoadReadOnly();
+        Assert.Equal(serviceKey, loaded.ScanApiKey);
+        Assert.Empty(reader.Warnings);
+        Assert.Equal(before, File.ReadAllText(path));
     }
 
     [Fact]
@@ -221,7 +278,7 @@ public sealed class ConfigSecretTests
     }
 
     [Fact]
-    public void ForeignRelaySessionKeys_ClearSessionWithWarning()
+    public void ForeignRelaySessionKeys_ArePreservedWithWarning_NotCleared()
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -230,19 +287,24 @@ public sealed class ConfigSecretTests
         var path = temp.Combine("config.json");
         var pair = RelayCrypto.CreateKeyPair();
         var cfg = AppConfig.CreateDefault(temp.Path);
+        var foreignToken = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("x"));
         cfg.RelaySessions.Add(new RelaySession
         {
             Sid = new string('a', 32),
-            Token = SecretProtector.Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes("x")),
+            Token = foreignToken,
             PublicKey = pair.PublicKey,
             PrivateKey = pair.PrivateKey,
         });
         File.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+        var before = File.ReadAllText(path);
 
         var store = new ConfigStore(path, temp.Path);
-        var loaded = store.Load();
+        var loaded = store.LoadReadOnly();
 
-        Assert.Empty(loaded.RelaySessions);
+        var session = Assert.Single(loaded.RelaySessions);
+        Assert.Equal(foreignToken, session.Token);
+        Assert.Equal(pair.PrivateKey, session.PrivateKey);
         Assert.Contains(store.Warnings, w => w.Contains("relay-сессии зашифрованы", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(before, File.ReadAllText(path));
     }
 }

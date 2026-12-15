@@ -56,6 +56,12 @@ public sealed class UpdateServiceOptions
     public Func<string, bool>? VerifyRunnable { get; init; }
     /// <summary>How often the idle predicate is polled (tests use a few milliseconds).</summary>
     public TimeSpan IdleCheckInterval { get; init; } = TimeSpan.FromSeconds(20);
+    /// <summary>
+    /// How long the new exe must stay alive before the previous exe backup is
+    /// deleted. A crash before this confirmation makes the next start roll back.
+    /// </summary>
+    public TimeSpan ConfirmGoodDelay { get; init; } = TimeSpan.FromSeconds(30);
+    public TimeProvider Time { get; init; } = TimeProvider.System;
     public bool Enabled { get; init; } = true;
     public IUpdateFeed? Feed { get; init; }
     public TransferActivity? Activity { get; init; }
@@ -79,16 +85,22 @@ public sealed class UpdateService : IDisposable
     private readonly IUpdateFeed _feed;
     private readonly bool _ownsFeed;
     private readonly BridgeLog? _log;
+    private readonly TimeProvider _time;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _checkGate = new(1, 1);
 
     private UpdateState _state = UpdateState.Idle;
     private UpdateManifest? _pendingManifest;
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _confirmCts;
     private Task? _loop;
+    private Task? _confirmTask;
     private Timer? _idleTimer;
     private DateTime _idleSinceUtc;
     private bool _idleRequested;
     private bool _started;
+    private bool _startupPrepared;
+    private bool _pendingConfirmation;
     private bool _applying;
     private bool _disposed;
 
@@ -98,6 +110,7 @@ public sealed class UpdateService : IDisposable
         _current = BridgeVersion.TryParse(options.CurrentVersion, out var parsed) ? parsed : new BridgeVersion(0, 0, 0);
         _activity = options.Activity ?? TransferActivity.Shared;
         _log = options.Log;
+        _time = options.Time ?? TimeProvider.System;
         if (options.Feed is not null)
         {
             _feed = options.Feed;
@@ -126,9 +139,187 @@ public sealed class UpdateService : IDisposable
     public BridgeVersion CurrentVersion => _current;
     public bool HasPendingUpdate => State.HasPending;
 
+    /// <summary>
+    /// True when an unconfirmed update was rolled back to the previous exe during
+    /// <see cref="PrepareStartup"/>/<see cref="Start"/>: the process must exit so
+    /// the restored exe can run.
+    /// </summary>
+    public bool StartupRollbackApplied { get; private set; }
+
+    internal string SwapMarkerPath => Path.Combine(_options.DownloadDirectory, UpdateDefaults.SwapMarkerFileName);
+
+    /// <summary>
+    /// Called as early as possible on process start: keeps <c>*.exe.old</c> while a
+    /// swapped build is unconfirmed, records the first start attempt of the new
+    /// version, or rolls back when that build crashed before confirming.
+    /// </summary>
+    public void PrepareStartup()
+    {
+        lock (_gate)
+        {
+            if (_startupPrepared || _disposed)
+                return;
+            _startupPrepared = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(_options.TargetExePath))
+            return;
+
+        var markerPath = SwapMarkerPath;
+        var marker = TryReadMarker(markerPath, out var corrupt);
+        if (corrupt)
+        {
+            _log?.Warn("Обновления: маркер обновления повреждён — восстанавливаю прежний exe.");
+            RollbackAfterUnconfirmed(markerPath, null);
+            return;
+        }
+
+        if (marker is null)
+        {
+            // No active swap marker: an old backup is a leftover from a confirmed
+            // update (or from a pre-rollback Bridge version) and can be removed.
+            CleanupBackup();
+            return;
+        }
+
+        if (!BridgeVersion.TryParse(marker.NewVersion, out var newVersion))
+        {
+            _log?.Warn("Обновления: маркер обновления без корректной версии — восстанавливаю прежний exe.");
+            RollbackAfterUnconfirmed(markerPath, null);
+            return;
+        }
+
+        if (newVersion.CompareTo(_current) == 0)
+        {
+            if (marker.ConfirmedAt is not null)
+            {
+                CleanupBackup();
+                TryDelete(markerPath);
+                return;
+            }
+
+            var now = _time.GetUtcNow();
+            var grace = _options.ConfirmGoodDelay < TimeSpan.Zero
+                ? TimeSpan.Zero
+                : _options.ConfirmGoodDelay;
+            if (marker.StartAttemptAt is null)
+            {
+                // The marker records when the swap was issued (BEFORE the exe was
+                // replaced). If the new exe crashed before even reaching this method
+                // (missing dependency/static init/AppBootstrap exception), the marker
+                // stays without StartAttemptAt; after the grace window it must be
+                // treated as a failed attempt instead of "first launch" forever.
+                var swappedAt = marker.SwappedAt ?? (marker.AppliedAt == default
+                    ? (DateTimeOffset?)null
+                    : marker.AppliedAt);
+                var age = swappedAt is { } at && at != default
+                    ? now - at
+                    : TimeSpan.MaxValue;
+                if (age > grace)
+                {
+                    _log?.Warn($"Обновления: версия {newVersion} не дошла до подтверждения запуска " +
+                               $"за {grace.TotalSeconds:0} с — откат.");
+                    RollbackAfterUnconfirmed(markerPath, marker);
+                    return;
+                }
+
+                marker.TargetExe = _options.TargetExePath;
+                marker.StartAttemptAt = now;
+                if (!TryWriteMarker(markerPath, marker))
+                    _log?.Warn("Обновления: не удалось записать маркер запуска новой версии.");
+                lock (_gate)
+                    _pendingConfirmation = true;
+                _log?.Info($"Обновления: новая версия {newVersion} запущена впервые; " +
+                           $"прежний exe хранится до подтверждения через {_options.ConfirmGoodDelay.TotalSeconds:0} с.");
+                return;
+            }
+
+            // The same new version already tried to start and never confirmed a
+            // healthy startup: likely a crash loop. Restore the previous exe.
+            _log?.Warn($"Обновления: версия {newVersion} не подтвердила запуск при прошлой попытке — откат.");
+            RollbackAfterUnconfirmed(markerPath, marker);
+            return;
+        }
+
+        if (newVersion.CompareTo(_current) > 0)
+        {
+            // Marker belongs to a newer version, but an older one is running:
+            // the swap never produced a working new process. Put the backup back.
+            _log?.Warn($"Обновления: найдена незавершённая установка {newVersion} (текущая {_current}) — откат.");
+            RollbackAfterUnconfirmed(markerPath, marker);
+        }
+        else
+        {
+            // Current build is newer than the marker (manual upgrade/replacement).
+            TryDelete(markerPath);
+            CleanupBackup();
+        }
+    }
+
+    /// <summary>
+    /// Confirms this startup is healthy and releases the previous exe backup.
+    /// Called automatically after <see cref="UpdateServiceOptions.ConfirmGoodDelay"/>
+    /// and on a clean application shutdown.
+    /// </summary>
+    internal bool ConfirmGoodStartup()
+    {
+        bool pending;
+        lock (_gate)
+        {
+            pending = _pendingConfirmation;
+            if (!pending)
+                return false;
+        }
+
+        var target = _options.TargetExePath;
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            lock (_gate) _pendingConfirmation = false;
+            return false;
+        }
+
+        var markerPath = SwapMarkerPath;
+        var marker = TryReadMarker(markerPath, out _);
+        if (marker is not null && marker.ConfirmedAt is null)
+        {
+            marker.ConfirmedAt = _time.GetUtcNow();
+            marker.TargetExe = target;
+            TryWriteMarker(markerPath, marker);
+        }
+
+        var cleanup = UpdateInstaller.CleanupBackup(target);
+        if (!string.IsNullOrWhiteSpace(cleanup))
+            _log?.Info(cleanup);
+
+        var backup = UpdateInstaller.BackupPathFor(target);
+        if (File.Exists(backup))
+        {
+            _log?.Warn("Обновления: резервная копия прежнего exe пока не удалилась; подтверждение сохранено.");
+            lock (_gate) _pendingConfirmation = false;
+            return true;
+        }
+
+        TryDelete(markerPath);
+        lock (_gate) _pendingConfirmation = false;
+        _log?.Info($"Обновления: запуск {marker?.NewVersion ?? _current.ToString()} подтверждён.");
+        return true;
+    }
+
+    /// <summary>Clean exit before the grace timer: the new build did work, keep it.</summary>
+    public void ConfirmCleanShutdown()
+    {
+        if (StartupRollbackApplied)
+            return;
+        ConfirmGoodStartup();
+    }
+
     /// <summary>Restores a previously downloaded update, cleans "*.exe.old" and starts the loop.</summary>
     public void Start()
     {
+        PrepareStartup();
+        if (StartupRollbackApplied)
+            return;
+
         lock (_gate)
         {
             if (_started || _disposed)
@@ -137,8 +328,8 @@ public sealed class UpdateService : IDisposable
         }
 
         // A downloaded update is shown even when automatic checks are disabled.
-        CleanupBackup();
         RestorePending();
+        ScheduleStartupConfirmation();
 
         if (_options.IsIdle is not null && _options.IdleApplyDelay > TimeSpan.Zero)
         {
@@ -258,6 +449,25 @@ public sealed class UpdateService : IDisposable
         {
             if (_disposed)
                 return _state;
+        }
+
+        await _checkGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await CheckNowCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _checkGate.Release();
+        }
+    }
+
+    private async Task<UpdateState> CheckNowCoreAsync(CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return _state;
             if (_state.Status is UpdateStatus.Ready or UpdateStatus.Downloading or UpdateStatus.Applying)
                 return _state;
         }
@@ -307,7 +517,10 @@ public sealed class UpdateService : IDisposable
         await WaitForIdleAsync(_options.WaitForIdleBeforeDownload, ct).ConfigureAwait(false);
 
         var target = Path.Combine(_options.DownloadDirectory, $"ZnakScanBridge-{manifest.Version}.exe");
-        var temp = target + ".part";
+        // Unique per attempt: a concurrent/earlier attempt can never delete or
+        // overwrite this attempt's partial file.
+        var temp = Path.Combine(_options.DownloadDirectory,
+            $".ZnakScanBridge-{manifest.Version}.{Guid.NewGuid():N}.part");
         try
         {
             Directory.CreateDirectory(_options.DownloadDirectory);
@@ -449,12 +662,33 @@ public sealed class UpdateService : IDisposable
             _applying = true;
         }
 
+        // Persist the rollback marker BEFORE touching the running exe. A crash in
+        // the middle of the swap must still lead to recovery on the next start.
+        var swappedAt = _time.GetUtcNow();
+        var swapMarker = new UpdateSwapMarker
+        {
+            NewVersion = state.Version,
+            OldVersion = _current.ToString(),
+            TargetExe = _options.TargetExePath,
+            BackupPath = UpdateInstaller.BackupPathFor(_options.TargetExePath),
+            AppliedAt = swappedAt,
+            SwappedAt = swappedAt,
+        };
+        if (!TryWriteMarker(SwapMarkerPath, swapMarker))
+        {
+            lock (_gate) _applying = false;
+            _log?.Warn("Обновления: не удалось записать маркер отката — установка отложена.");
+            return new UpdateApplyResult(UpdateApplyStatus.Failed, state.Version,
+                "Не удалось сохранить маркер отката обновления.");
+        }
+
         SetState(new UpdateState(UpdateStatus.Applying, state.Version, $"Устанавливаю {state.Version}…", state.FilePath));
         _log?.Info($"Обновления: применяю {state.Version} при выходе.");
 
         var result = UpdateInstaller.Apply(_options.TargetExePath, state.FilePath);
         if (!result.Ok)
         {
+            TryDelete(SwapMarkerPath);
             _log?.Warn($"Обновления: {state.Version} не установлено — {result.Message}; попробую при следующем выходе.");
             SetState(new UpdateState(UpdateStatus.Ready, state.Version,
                 "Обновление не установлено: " + result.Message, state.FilePath));
@@ -462,9 +696,128 @@ public sealed class UpdateService : IDisposable
         }
 
         DeletePending();
-        _log?.Info($"Обновления: {state.Version} установлено, прежний exe сохранён как {UpdateDefaults.BackupSuffix}.");
+        _log?.Info($"Обновления: {state.Version} установлено, прежний exe сохранён как {UpdateDefaults.BackupSuffix} " +
+                   "до подтверждения успешного запуска новой версии.");
         SetState(new UpdateState(UpdateStatus.Idle, state.Version, $"Обновление {state.Version} установлено", null));
         return new UpdateApplyResult(UpdateApplyStatus.Ok, state.Version, result.Message);
+    }
+
+    private void ScheduleStartupConfirmation()
+    {
+        lock (_gate)
+        {
+            if (!_pendingConfirmation || _confirmTask is not null)
+                return;
+        }
+
+        var delay = _options.ConfirmGoodDelay < TimeSpan.Zero ? TimeSpan.Zero : _options.ConfirmGoodDelay;
+        if (delay == TimeSpan.Zero)
+        {
+            ConfirmGoodStartup();
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _confirmCts = cts;
+        _confirmTask = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, cts.Token).ConfigureAwait(false);
+                ConfirmGoodStartup();
+            }
+            catch (OperationCanceledException)
+            {
+                // Process is exiting/shutting down.
+            }
+            catch (Exception ex)
+            {
+                _log?.Warn("Обновления: ошибка подтверждения запуска — " + ex.Message);
+            }
+        }, CancellationToken.None);
+    }
+
+    private void RollbackAfterUnconfirmed(string markerPath, UpdateSwapMarker? marker)
+    {
+        var target = _options.TargetExePath;
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            TryDelete(markerPath);
+            return;
+        }
+
+        var result = UpdateInstaller.RestoreBackup(target);
+        if (result.Ok)
+        {
+            lock (_gate)
+            {
+                StartupRollbackApplied = true;
+                _pendingConfirmation = false;
+            }
+
+            TryDelete(markerPath);
+            _log?.Warn($"Обновления: версия {marker?.NewVersion ?? "?"} не подтвердила запуск — " +
+                       "восстановлена предыдущая версия exe.");
+            return;
+        }
+
+        _log?.Warn("Обновления: " + result.Message);
+        if (!File.Exists(UpdateInstaller.BackupPathFor(target)))
+            TryDelete(markerPath);
+    }
+
+    private UpdateSwapMarker? TryReadMarker(string path, out bool corrupt)
+    {
+        corrupt = false;
+        if (!File.Exists(path))
+            return null;
+        try
+        {
+            var marker = JsonSerializer.Deserialize<UpdateSwapMarker>(File.ReadAllText(path), JsonDefaults.Config);
+            if (marker is null || string.IsNullOrWhiteSpace(marker.NewVersion))
+            {
+                corrupt = true;
+                return null;
+            }
+
+            return marker;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            corrupt = true;
+            return null;
+        }
+    }
+
+    private bool TryWriteMarker(string path, UpdateSwapMarker marker)
+    {
+        try
+        {
+            Directory.CreateDirectory(_options.DownloadDirectory);
+            var json = JsonSerializer.Serialize(marker, JsonDefaults.Config);
+            var tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, path, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log?.Warn($"Обновления: не удалось сохранить маркер обновления ({ex.Message}).");
+            return false;
+        }
+    }
+
+    private sealed class UpdateSwapMarker
+    {
+        public string? NewVersion { get; set; }
+        public string? OldVersion { get; set; }
+        public string? TargetExe { get; set; }
+        public string? BackupPath { get; set; }
+        public DateTimeOffset AppliedAt { get; set; }
+        /// <summary>Time the swap was issued (before replacing the exe).</summary>
+        public DateTimeOffset? SwappedAt { get; set; }
+        public DateTimeOffset? StartAttemptAt { get; set; }
+        public DateTimeOffset? ConfirmedAt { get; set; }
     }
 
     private async Task WaitForIdleAsync(TimeSpan timeout, CancellationToken ct)
@@ -751,8 +1104,12 @@ public sealed class UpdateService : IDisposable
         }
 
         try { _cts?.Cancel(); } catch { /* ignore */ }
+        try { _confirmCts?.Cancel(); } catch { /* ignore */ }
         try { _loop?.Wait(TimeSpan.FromSeconds(2)); } catch { /* best effort */ }
+        try { _confirmTask?.Wait(TimeSpan.FromMilliseconds(200)); } catch { /* best effort */ }
         _cts?.Dispose();
+        _confirmCts?.Dispose();
+        _checkGate.Dispose();
         try { _idleTimer?.Dispose(); } catch { /* ignore */ }
         if (_ownsFeed && _feed is IDisposable disposable)
             try { disposable.Dispose(); } catch { /* ignore */ }

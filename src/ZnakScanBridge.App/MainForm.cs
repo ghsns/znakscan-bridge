@@ -2491,6 +2491,19 @@ internal sealed class MainForm : DpiForm
         }
 
         var current = _app.Config.Current;
+        var targetNonEmpty = PortableMigration.TargetIsNonEmpty(plan.TargetDir);
+        if (targetNonEmpty)
+        {
+            var overwrite = MessageBox.Show(this,
+                $"Папка «{plan.TargetDir}» уже содержит файлы.\n\n" +
+                "Продолжить? Прежние config.json/state.json/relay-state.json/error-queue.json и logs " +
+                "будут сохранены в резервной копии внутри целевой папки (_backup-…), затем заменены.",
+                AppInfo.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (overwrite != DialogResult.Yes)
+                return;
+        }
+
         var fromOneC = PortableMigration.LooksLikeOneCBase(current.InDir) ||
                        PortableMigration.LooksLikeOneCBase(current.OutDir) ||
                        PortableMigration.LooksLikeOneCBase(current.ProcessedDir);
@@ -2512,7 +2525,8 @@ internal sealed class MainForm : DpiForm
 
         var result = PortableMigration.Apply(
             _app.DataLocation.DataDir, plan.TargetDir, current,
-            moveFiles: answer == DialogResult.Yes, out var error);
+            moveFiles: answer == DialogResult.Yes, out var error,
+            overwriteExistingTarget: targetNonEmpty);
 
         foreach (var warning in result.Warnings)
             _app.Log.Warn("Portable: " + warning);

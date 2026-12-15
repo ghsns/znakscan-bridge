@@ -240,4 +240,52 @@ public sealed class CollectTaskTests
         Assert.Equal("R-DUP", second.RequestId);
         Assert.NotEqual(view.Id, second.Id);
     }
+
+    [Fact]
+    public void TryReadFromStream_ShortReads_AreLoopedUntilFullJson()
+    {
+        var json = "{\"type\":\"collect\",\"request_id\":\"SHORT-1\",\"title\":\"Приёмка\"}";
+        var bytes = Encoding.UTF8.GetBytes(json);
+        using var shortStream = new ShortReadStream(bytes, maxChunk: 3);
+
+        var info = CollectTask.TryReadFromStream(shortStream, bytes.Length, isJsonFile: true);
+
+        Assert.True(info.IsValid, info.Error);
+        Assert.True(info.IsCollect);
+        Assert.Equal("SHORT-1", info.RequestId);
+        Assert.Equal("Приёмка", info.Title);
+    }
+
+    private sealed class ShortReadStream : Stream
+    {
+        private readonly byte[] _data;
+        private readonly int _maxChunk;
+        private int _position;
+
+        public ShortReadStream(byte[] data, int maxChunk)
+        {
+            _data = data;
+            _maxChunk = maxChunk;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _data.Length;
+        public override long Position { get => _position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_position >= _data.Length)
+                return 0;
+            var take = Math.Min(Math.Min(count, _maxChunk), _data.Length - _position);
+            Array.Copy(_data, _position, buffer, offset, take);
+            _position += take;
+            return take;
+        }
+    }
 }

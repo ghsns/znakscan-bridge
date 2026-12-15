@@ -104,6 +104,8 @@ public sealed class ScanQueueStore
         {
             PruneLocked(now);
 
+            var nextIdBefore = _nextId;
+            var removed = new List<ScanCode>();
             saved = new ScanCode
             {
                 Id = _nextId++,
@@ -114,9 +116,26 @@ public sealed class ScanQueueStore
             _codes.Add(saved);
 
             while (_codes.Count > _options.Capacity)
+            {
+                removed.Add(_codes[0]);
                 _codes.RemoveAt(0);
+            }
 
-            SaveLocked();
+            try
+            {
+                SaveLocked();
+            }
+            catch
+            {
+                // Roll back so a failed save returns an error without leaving a
+                // phantom scan in memory that a retry would duplicate.
+                if (_codes.Count > 0 && ReferenceEquals(_codes[^1], saved))
+                    _codes.RemoveAt(_codes.Count - 1);
+                if (removed.Count > 0)
+                    _codes.InsertRange(0, removed);
+                _nextId = nextIdBefore;
+                throw;
+            }
         }
 
         return saved.Clone();
@@ -281,8 +300,16 @@ public sealed class ScanQueueStore
         var file = new QueueFile { NextId = _nextId, Codes = _codes };
         var json = JsonSerializer.Serialize(file, JsonDefaults.Config);
         var tmp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, _path, overwrite: true);
+        try
+        {
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, _path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     private string CleanCode(string? code)

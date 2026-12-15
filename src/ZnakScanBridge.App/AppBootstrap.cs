@@ -45,6 +45,7 @@ internal sealed class AppBootstrap : IDisposable
             cli.Service ? DpapiScope.LocalMachine : DpapiScope.CurrentUser,
             defaultRelayEnabled: cli.Service);
         Config.Load();
+        Config.Save();
         if (DataLocation.CreatedFresh)
             DataDirectory.EnsureDataFiles(DataLocation.DataDir);
         PairingCode = new PairingCode();
@@ -123,7 +124,12 @@ internal sealed class AppBootstrap : IDisposable
             Tasks,
             Log,
             Operations,
-            new BridgeServerOptions { Version = AppInfo.Version, PairingPageToken = _pairingToken },
+            new BridgeServerOptions
+            {
+                Version = AppInfo.Version,
+                PairingPageToken = _pairingToken,
+                AdminToken = _pairingToken,
+            },
             Transfers,
             PairingCode,
             PairingTicket,
@@ -162,6 +168,7 @@ internal sealed class AppBootstrap : IDisposable
             IsIdle = HasNoActiveExchange,
             VerifyRunnable = UpdateProbe.CanRun,
         });
+        Updates.PrepareStartup();
         _watcher = new InboxWatcher(cfg.InDir);
 
         Config.Changed += OnConfigChanged;
@@ -263,6 +270,13 @@ internal sealed class AppBootstrap : IDisposable
             _started = true;
         }
 
+        if (Updates.StartupRollbackApplied)
+        {
+            Log.Warn("Обновления: новая версия не подтвердила запуск; восстановлена предыдущая версия exe. " +
+                     "Требуется перезапуск.");
+            return;
+        }
+
         _watcher.Changed += OnInboxChanged;
         _watcher.Start();
 
@@ -327,6 +341,12 @@ internal sealed class AppBootstrap : IDisposable
     /// </summary>
     internal int RunService(Func<bool> stopRequested, Action? started = null)
     {
+        if (Updates.StartupRollbackApplied)
+        {
+            Log.Warn("Обновления: восстановлена предыдущая версия exe после неудачного запуска новой.");
+            return 3;
+        }
+
         Start();
         Log.Info("Режим службы Windows: без окна, трея и консоли.");
         started?.Invoke();
@@ -795,12 +815,14 @@ internal sealed class AppBootstrap : IDisposable
         _rescanTimer = null;
         _archiveTimer?.Dispose();
         _archiveTimer = null;
+        try { Updates.ConfirmCleanShutdown(); } catch { /* ignore */ }
         try { Updates.Dispose(); } catch { /* ignore */ }
         try { Errors.Dispose(); } catch { /* ignore */ }
         try { _discovery.Dispose(); } catch { /* ignore */ }
         try { _watcher.Dispose(); } catch { /* ignore */ }
         try { Relay.Dispose(); } catch { /* ignore */ }
         try { Server.Dispose(); } catch { /* ignore */ }
+        try { Tasks.Dispose(); } catch { /* ignore */ }
         try { PairingCode.Dispose(); } catch { /* ignore */ }
         try { PairingTicket.Dispose(); } catch { /* ignore */ }
         // Не оставлять на диске устаревший код сопряжения остановленной службы.

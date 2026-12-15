@@ -72,6 +72,12 @@ public sealed class RelayService : IDisposable
             _clientFactory = clientFactory;
         }
 
+        // A crash between claiming a package and a confirmed relay POST leaves a
+        // short send lease in state.json. Release those before dispatch; packages
+        // already in relay `sent` are re-claimed permanently by MigrateDeliveredClaims.
+        var interrupted = _tasks.ReconcileInterruptedRelaySends();
+        if (interrupted > 0)
+            _log.Info($"Relay: восстановлено прерванных отправок после перезапуска: {interrupted}.");
         SyncSessionsLocked();
         // ≤1.3.1 kept `sent` only in relay-state and never marked the package as
         // delivered. Restore those claims before any dispatch, otherwise a restart
@@ -497,19 +503,22 @@ public sealed class RelayService : IDisposable
                     string.Equals(task.ClaimedBy, worker.OwnerId, StringComparison.Ordinal))
                     continue;
 
-                // Atomic claim: another session (or a local phone) can never take it.
-                if (!_tasks.TryClaimForRelay(task.Id, worker.OwnerId, worker.ClaimName))
+                // Atomic send-in-progress lease: another session (or a local phone)
+                // can never take it, and a crash expires/releases the lease on restart.
+                if (!_tasks.TryClaimForRelay(task.Id, worker.OwnerId, worker.ClaimName, _tasks.RelaySendLeaseTtl))
                     continue;
 
                 var ok = false;
                 try
                 {
                     ok = await worker.SendTaskAsync(task, ct).ConfigureAwait(false);
+                    if (ok && !_tasks.ConfirmRelaySend(task.Id, worker.OwnerId))
+                        _log.Warn($"Relay: задание {task.File} отправлено, но подтверждение заявки не найдено.");
                 }
                 finally
                 {
                     if (!ok)
-                        _tasks.Release(task.Id);
+                        _tasks.Release(task.Id, worker.OwnerId);
                 }
 
                 if (ok)

@@ -98,6 +98,65 @@ public sealed class PrintScanSettingsTests
     }
 
     [Fact]
+    public void PrintScanSettings_ServiceConfig_IsReadOnlyAndUsesLocalMachineScope()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var configPath = temp.Combine("config.json");
+        var output = temp.Combine("settings.json");
+        var service = new ConfigStore(configPath, temp.Path, DpapiScope.LocalMachine);
+        service.Load();
+        Assert.True(service.Save());
+        var key = service.Current.ScanApiKey;
+        var before = File.ReadAllBytes(configPath);
+
+        var cli = CliOptions.Parse(new[] { "--config", configPath, "--print-scan-settings", output });
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+
+        var code = Program.PrintScanSettings(cli, stdout, stderr);
+
+        Assert.Equal(0, code);
+        Assert.Equal("", stderr.ToString());
+        Assert.Equal(before, File.ReadAllBytes(configPath));
+        using var doc = JsonDocument.Parse(File.ReadAllText(output));
+        Assert.Equal(key, doc.RootElement.GetProperty("key").GetString());
+
+        // The service-scope config is still readable by LocalMachine afterwards.
+        var reloaded = new ConfigStore(configPath, temp.Path, DpapiScope.LocalMachine);
+        Assert.Equal(key, reloaded.LoadReadOnly().ScanApiKey);
+    }
+
+    [Fact]
+    public void PrintScanSettings_ForeignProtectedKey_FailsWithoutModifyingConfig()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var temp = new TempDir();
+        var configPath = temp.Combine("config.json");
+        var output = temp.Combine("settings.json");
+        var cfg = AppConfig.CreateDefault(temp.Path);
+        cfg.ScanApiKey = SecretProtector.Prefix + Convert.ToBase64String(
+            System.Text.Encoding.UTF8.GetBytes("foreign-machine"));
+        File.WriteAllText(configPath, JsonSerializer.Serialize(cfg, JsonDefaults.Config));
+        var before = File.ReadAllBytes(configPath);
+
+        var cli = CliOptions.Parse(new[] { "--config", configPath, "--print-scan-settings", output });
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+
+        var code = Program.PrintScanSettings(cli, stdout, stderr);
+
+        Assert.Equal(2, code);
+        Assert.False(File.Exists(output));
+        Assert.Equal(before, File.ReadAllBytes(configPath));
+        Assert.DoesNotContain(cfg.ScanApiKey, stderr.ToString());
+    }
+
+    [Fact]
     public void PrintScanSettings_WithoutPathFailsWithExitCode2()
     {
         var cli = CliOptions.Parse(new[] { "--print-scan-settings" });

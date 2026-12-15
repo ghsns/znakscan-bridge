@@ -41,6 +41,7 @@ public sealed class ScanTaskApiTests : IDisposable
         {
             ListenerPrefixes = new[] { _baseUrl },
             Version = "1.3.15",
+            AdminToken = "admin-test-token",
         });
         Assert.True(_server.Start(), _server.LastError);
 
@@ -153,9 +154,64 @@ public sealed class ScanTaskApiTests : IDisposable
     // ---------- GET /scan/settings ----------
 
     [Fact]
-    public async Task Settings_ReturnTheScanKeyAndFoldersOnLoopbackWithoutAKey()
+    public async Task Settings_LegacyOneCRequest_WithoutBrowserHeaders_ReturnsTheKey()
     {
-        using var doc = await JsonAsync(await _anon.GetAsync("scan/settings"));
+        // Existing 1С extension sends GET /scan/settings with Accept: application/json
+        // and no Origin/Sec-Fetch-*. It must keep working (known local-process tradeoff).
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings"))
+        {
+            request.Headers.TryAddWithoutValidation("Accept", "application/json");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal(_config.Current.ScanApiKey, doc.RootElement.GetProperty("scan_key").GetString());
+        }
+
+        // A plain loopback request without any browser headers is the same legacy path.
+        var bare = await _anon.GetAsync("scan/settings");
+        Assert.Equal(HttpStatusCode.OK, bare.StatusCode);
+        using var bareDoc = await JsonAsync(bare);
+        Assert.Equal(_config.Current.ScanApiKey, bareDoc.RootElement.GetProperty("scan_key").GetString());
+    }
+
+    [Fact]
+    public async Task Settings_BrowserHeadersWithoutKey_AreForbiddenAndDoNotLeakTheKey()
+    {
+        var port = new Uri(_baseUrl).Port;
+        var cases = new[]
+        {
+            new KeyValuePair<string, string>("Origin", $"http://127.0.0.1:{port}"),
+            new KeyValuePair<string, string>("Sec-Fetch-Site", "same-origin"),
+            new KeyValuePair<string, string>("Sec-Fetch-Mode", "navigate"),
+            new KeyValuePair<string, string>("Referer", $"http://127.0.0.1:{port}/"),
+            new KeyValuePair<string, string>("User-Agent", "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36"),
+            new KeyValuePair<string, string>("Accept", "text/html,application/xhtml+xml"),
+        };
+
+        foreach (var header in cases)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings");
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            var text = await response.Content.ReadAsStringAsync();
+            Assert.DoesNotContain(_config.Current.ScanApiKey, text);
+        }
+
+        // Explicitly wrong key is 401 and also never falls back to legacy mode.
+        using (var wrong = new HttpRequestMessage(HttpMethod.Get, "scan/settings"))
+        {
+            wrong.Headers.Add("X-Scan-Key", "wrong-key-1234567890");
+            var response = await _anon.SendAsync(wrong);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            Assert.DoesNotContain(_config.Current.ScanApiKey, await response.Content.ReadAsStringAsync());
+        }
+    }
+
+    [Fact]
+    public async Task Settings_ReturnTheScanKeyAndFoldersOnLoopbackWithKey()
+    {
+        using var doc = await JsonAsync(await _client.GetAsync("scan/settings"));
         var root = doc.RootElement;
 
         Assert.True(root.GetProperty("ok").GetBoolean());
@@ -164,6 +220,17 @@ public sealed class ScanTaskApiTests : IDisposable
         Assert.Equal(_tasks.InDir, root.GetProperty("in_dir").GetString());
         Assert.Equal(_tasks.OutDir, root.GetProperty("out_dir").GetString());
         Assert.Equal(_tasks.ProcessedDir, root.GetProperty("processed_dir").GetString());
+    }
+
+    [Fact]
+    public async Task Settings_AdminTokenIsAlsoAccepted()
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings");
+        request.Headers.Add("X-Admin-Token", "admin-test-token");
+        var response = await _anon.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = await JsonAsync(response);
+        Assert.Equal(_config.Current.ScanApiKey, doc.RootElement.GetProperty("scan_key").GetString());
     }
 
     [Fact]
@@ -181,6 +248,52 @@ public sealed class ScanTaskApiTests : IDisposable
         finally
         {
             _server.TreatAsNonLoopbackForTests = false;
+        }
+    }
+
+    [Fact]
+    public async Task Settings_RejectsForeignHostOriginAndCrossSiteFetch()
+    {
+        var port = new Uri(_baseUrl).Port;
+
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings"))
+        {
+            request.Headers.Host = "evil.example";
+            request.Headers.Add("X-Scan-Key", _config.Current.ScanApiKey);
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("bad_host", doc.RootElement.GetProperty("error").GetString());
+            Assert.DoesNotContain(_config.Current.ScanApiKey, await response.Content.ReadAsStringAsync());
+        }
+
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings"))
+        {
+            request.Headers.Add("X-Scan-Key", _config.Current.ScanApiKey);
+            request.Headers.Add("Origin", "https://evil.example");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("bad_origin", doc.RootElement.GetProperty("error").GetString());
+        }
+
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings"))
+        {
+            request.Headers.Add("X-Scan-Key", _config.Current.ScanApiKey);
+            request.Headers.Add("Sec-Fetch-Site", "cross-site");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("cross_origin", doc.RootElement.GetProperty("error").GetString());
+        }
+
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "scan/settings"))
+        {
+            request.Headers.Add("X-Scan-Key", _config.Current.ScanApiKey);
+            request.Headers.Add("Origin", $"http://127.0.0.1:{port}");
+            request.Headers.Add("Sec-Fetch-Site", "same-origin");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         }
     }
 

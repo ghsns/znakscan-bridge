@@ -10,7 +10,7 @@ namespace ZnakScanBridge.Core;
 /// enforces claim TTL and moves acked files to Processed (or deletes them).
 /// Thread-safe; long-polling uses a change signal with a version guard.
 /// </summary>
-public sealed class TaskStore
+public sealed class TaskStore : IDisposable
 {
     private sealed record HashCacheEntry(long Length, long LastWriteTicks, string Sha256);
 
@@ -76,6 +76,8 @@ public sealed class TaskStore
     public string ProcessedDir { get { lock (_gate) return _processedDir; } }
     public bool DeleteAfterProcess { get { lock (_gate) return _deleteAfterProcess; } }
     public TimeSpan ClaimTtl => _options.ClaimTtl;
+    public TimeSpan RelaySendLeaseTtl =>
+        _options.RelaySendLeaseTtl > TimeSpan.Zero ? _options.RelaySendLeaseTtl : TimeSpan.FromMinutes(2);
 
     public void Configure(string inDir, string outDir, string processedDir, bool deleteAfterProcess)
     {
@@ -230,9 +232,16 @@ public sealed class TaskStore
                         // delete of a package written before ConsumedAt existed).
                         state.ConsumedAt = now;
                         _states.Put(state);
-                        _states.SaveIfDirty();
-                        notify = true;
-                        outcome = new ConsumeOutcome(ConsumeStatus.Already, state.RequestId ?? id, state.ResultName, state.Status);
+                        if (TrySaveLocked("consume collect"))
+                        {
+                            notify = true;
+                            outcome = new ConsumeOutcome(ConsumeStatus.Already, state.RequestId ?? id, state.ResultName, state.Status);
+                        }
+                        else
+                        {
+                            outcome = new ConsumeOutcome(ConsumeStatus.Failed, state.RequestId ?? id, state.ResultName,
+                                state.Status, _states.LastSaveError ?? "state save failed");
+                        }
                     }
                     else
                     {
@@ -255,10 +264,17 @@ public sealed class TaskStore
                             File.Delete(path!);
                             state.ConsumedAt = now;
                             _states.Put(state);
-                            _states.SaveIfDirty();
-                            notify = true;
-                            _log?.Info($"Результат сбора «{state.RequestId ?? id}» забран 1С и удалён: {name}.");
-                            outcome = new ConsumeOutcome(ConsumeStatus.Deleted, state.RequestId ?? id, name, state.Status);
+                            if (TrySaveLocked("consume collect"))
+                            {
+                                notify = true;
+                                _log?.Info($"Результат сбора «{state.RequestId ?? id}» забран 1С и удалён: {name}.");
+                                outcome = new ConsumeOutcome(ConsumeStatus.Deleted, state.RequestId ?? id, name, state.Status);
+                            }
+                            else
+                            {
+                                outcome = new ConsumeOutcome(ConsumeStatus.Failed, state.RequestId ?? id, name, state.Status,
+                                    _states.LastSaveError ?? "state save failed");
+                            }
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         {
@@ -379,7 +395,8 @@ public sealed class TaskStore
                     Status = PackageStatus.Pending,
                 };
                 _states.Put(state);
-                _states.SaveIfDirty();
+                if (!TrySaveLocked("register collect"))
+                    return null;
                 _log?.Info($"Запрос сбора «{requestId}» создан по HTTP: {fi.Name}.");
             }
             else if (state.Status == PackageStatus.Missing)
@@ -388,8 +405,10 @@ public sealed class TaskStore
                 state.ClaimedAt = null;
                 state.ClaimExpiresAt = null;
                 state.ClaimedByName = null;
+                state.RelaySendStartedAt = null;
                 _states.Put(state);
-                _states.SaveIfDirty();
+                if (!TrySaveLocked("register collect"))
+                    return null;
             }
 
             view = ToView(state);
@@ -489,11 +508,19 @@ public sealed class TaskStore
                     state.ClaimedByName = null;
                 state.ClaimedAt = now;
                 state.ClaimExpiresAt = state.ResultReceivedAt is null ? now + _options.ClaimTtl : null;
+                state.RelaySendStartedAt = null;
                 _states.Put(state);
-                _states.SaveIfDirty();
-                outcome = new ClaimOutcome(ClaimStatus.Ok, ToView(state));
-                var who = state.ClaimedByName is { Length: > 0 } ? $"{state.ClaimedByName} / {state.ClaimedBy}" : state.ClaimedBy;
-                _log?.Info($"Задание {state.FileName} взято в работу ({who}).");
+                if (!TrySaveLocked("claim task"))
+                {
+                    outcome = new ClaimOutcome(ClaimStatus.Error, _states.Get(id) is { } rolledBack ? ToView(rolledBack) : null,
+                        _states.LastSaveError ?? "state save failed");
+                }
+                else
+                {
+                    outcome = new ClaimOutcome(ClaimStatus.Ok, ToView(state));
+                    var who = state.ClaimedByName is { Length: > 0 } ? $"{state.ClaimedByName} / {state.ClaimedBy}" : state.ClaimedBy;
+                    _log?.Info($"Задание {state.FileName} взято в работу ({who}).");
+                }
             }
 
             var views = BuildWaitingViewsLocked();
@@ -533,9 +560,16 @@ public sealed class TaskStore
                     : deviceName.Trim();
                 state.ClaimedAt = now;
                 state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
                 _states.Put(state);
-                _states.SaveIfDirty();
-                _log?.Info($"Задание {state.FileName} отправлено в интернет: ожидание результата.");
+                if (!TrySaveLocked("mark sent"))
+                {
+                    marked = false;
+                }
+                else
+                {
+                    _log?.Info($"Задание {state.FileName} отправлено в интернет: ожидание результата.");
+                }
             }
 
             var views = BuildWaitingViewsLocked();
@@ -557,7 +591,17 @@ public sealed class TaskStore
     /// when the package is no longer free (another session or a local phone took it),
     /// so the same file can never be sent to two phones.
     /// </summary>
-    public bool TryClaimForRelay(string id, string ownerId, string? ownerName)
+    public bool TryClaimForRelay(string id, string ownerId, string? ownerName) =>
+        TryClaimForRelay(id, ownerId, ownerName, sendLeaseTtl: null);
+
+    /// <summary>
+    /// Atomically hands a pending package to a relay session. With a non-null
+    /// <paramref name="sendLeaseTtl"/> the claim is a short-lived send-in-progress
+    /// lease (released on failure, expiry or restart); after a successful POST the
+    /// caller promotes it with <see cref="ConfirmRelaySend"/>. Without a lease the
+    /// claim is permanent (migration/already-delivered path).
+    /// </summary>
+    public bool TryClaimForRelay(string id, string ownerId, string? ownerName, TimeSpan? sendLeaseTtl)
     {
         PackageChange change;
         bool claimed;
@@ -578,10 +622,28 @@ public sealed class TaskStore
                     ? RelayDeviceName
                     : ownerName.Trim();
                 state.ClaimedAt = now;
-                state.ClaimExpiresAt = null;
+                if (sendLeaseTtl is { } ttl)
+                {
+                    var lease = ttl > TimeSpan.Zero ? ttl : TimeSpan.FromMinutes(2);
+                    state.ClaimExpiresAt = now + lease;
+                    state.RelaySendStartedAt = now;
+                }
+                else
+                {
+                    state.ClaimExpiresAt = null;
+                    state.RelaySendStartedAt = null;
+                }
                 _states.Put(state);
-                _states.SaveIfDirty();
-                _log?.Info($"Задание {state.FileName} отправлено в интернет ({state.ClaimedByName}).");
+                if (!TrySaveLocked("claim relay send"))
+                {
+                    claimed = false;
+                }
+                else
+                {
+                    _log?.Info(sendLeaseTtl is null
+                        ? $"Задание {state.FileName} отправлено в интернет ({state.ClaimedByName})."
+                        : $"Задание {state.FileName} готовится к отправке в интернет ({state.ClaimedByName}).");
+                }
             }
 
             var views = BuildWaitingViewsLocked();
@@ -597,6 +659,103 @@ public sealed class TaskStore
             RaiseChanged(change);
         return claimed;
     }
+
+    /// <summary>
+    /// The relay POST succeeded: turn the short send lease into a permanent claim
+    /// (no TTL) so the package is never sent twice after an overlap/restart.
+    /// </summary>
+    public bool ConfirmRelaySend(string id, string ownerId)
+    {
+        PackageChange change;
+        bool confirmed;
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            var state = _states.Get(id);
+            confirmed = state is not null &&
+                        state.Status == PackageStatus.Claimed &&
+                        state.ResultReceivedAt is null &&
+                        SameDevice(state.ClaimedBy, string.IsNullOrWhiteSpace(ownerId) ? RelayDevice : ownerId.Trim());
+            if (confirmed && state is not null)
+            {
+                state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
+                _states.Put(state);
+                if (!TrySaveLocked("confirm relay send"))
+                    confirmed = false;
+            }
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: confirmed);
+            if (confirmed)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (confirmed)
+            RaiseChanged(change);
+        return confirmed;
+    }
+
+    /// <summary>
+    /// Startup reconciliation: a relay claim that still carries a send lease or
+    /// finite TTL was interrupted before a confirmed POST. Return it to Pending so
+    /// the dispatcher can resend it; packages already in relay <c>sent</c> are
+    /// re-claimed permanently afterwards by <c>RelayService.MigrateDeliveredClaims</c>.
+    /// </summary>
+    public int ReconcileInterruptedRelaySends()
+    {
+        var released = new List<string>();
+        PackageChange change;
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            foreach (var state in _states.All())
+            {
+                if (state.Status != PackageStatus.Claimed || state.ResultReceivedAt is not null)
+                    continue;
+                var relayOwner = IsRelayOwner(state.ClaimedBy);
+                var unconfirmedLease = state.RelaySendStartedAt is not null ||
+                                       (relayOwner && state.ClaimExpiresAt is not null);
+                if (!unconfirmedLease || !relayOwner)
+                    continue;
+
+                state.Status = PackageStatus.Pending;
+                state.ClaimedBy = null;
+                state.ClaimedByName = null;
+                state.ClaimedAt = null;
+                state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
+                _states.Put(state);
+                released.Add(state.Id);
+            }
+
+            if (released.Count > 0 && !TrySaveLocked("reconcile relay leases"))
+                released.Clear();
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: released.Count > 0);
+            if (released.Count > 0)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (released.Count > 0)
+        {
+            RaiseChanged(change);
+            RaiseReleased(released);
+        }
+        return released.Count;
+    }
+
+    private static bool IsRelayOwner(string? owner) =>
+        !string.IsNullOrWhiteSpace(owner) &&
+        (string.Equals(owner.Trim(), RelayDevice, StringComparison.OrdinalIgnoreCase) ||
+         owner.Trim().StartsWith(RelayDevice + ":", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Manual release: clears the claim regardless of TTL. Idempotent for an already
@@ -653,10 +812,19 @@ public sealed class TaskStore
                 state.ClaimedByName = null;
                 state.ClaimedAt = null;
                 state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
                 _states.Put(state);
-                _states.SaveIfDirty();
-                outcome = new ReleaseOutcome(ReleaseStatus.Ok, ToView(state), previous);
-                _log?.Info($"Задание {state.FileName} освобождено вручную (было: {previous ?? "—"}).");
+                if (!TrySaveLocked("release task"))
+                {
+                    outcome = new ReleaseOutcome(ReleaseStatus.Error,
+                        _states.Get(id) is { } rolledBack ? ToView(rolledBack) : null,
+                        Message: _states.LastSaveError ?? "state save failed");
+                }
+                else
+                {
+                    outcome = new ReleaseOutcome(ReleaseStatus.Ok, ToView(state), previous);
+                    _log?.Info($"Задание {state.FileName} освобождено вручную (было: {previous ?? "—"}).");
+                }
             }
 
             var views = BuildWaitingViewsLocked();
@@ -709,14 +877,18 @@ public sealed class TaskStore
                 state.ClaimedByName = null;
                 state.ClaimedAt = null;
                 state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
                 _states.Put(state);
                 _log?.Info($"Задание {state.FileName} освобождено: устройство отозвано (было: {previous ?? "—"}).");
                 releasedIds.Add(state.Id);
                 released++;
             }
 
-            if (released > 0)
-                _states.SaveIfDirty();
+            if (released > 0 && !TrySaveLocked("release claims by device"))
+            {
+                released = 0;
+                releasedIds.Clear();
+            }
 
             var views = BuildWaitingViewsLocked();
             change = BuildChangeLocked(views, force: released > 0);
@@ -754,13 +926,17 @@ public sealed class TaskStore
                 state.ClaimedByName = null;
                 state.ClaimedAt = null;
                 state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
                 _states.Put(state);
                 releasedIds.Add(state.Id);
                 released++;
             }
 
-            if (released > 0)
-                _states.SaveIfDirty();
+            if (released > 0 && !TrySaveLocked("release all claims"))
+            {
+                released = 0;
+                releasedIds.Clear();
+            }
 
             var views = BuildWaitingViewsLocked();
             change = BuildChangeLocked(views, force: released > 0);
@@ -823,11 +999,20 @@ public sealed class TaskStore
                 var source = SafePath(_inDir, state.FileName);
                 string? processedPath = null;
                 var deleted = false;
+                DateTime sourceWriteUtc = default;
+                var hasSourceWrite = false;
 
                 try
                 {
                     if (source is not null && File.Exists(source))
                     {
+                        try
+                        {
+                            sourceWriteUtc = File.GetLastWriteTimeUtc(source);
+                            hasSourceWrite = true;
+                        }
+                        catch { /* keep id based on existing mtime */ }
+
                         if (delete)
                         {
                             File.Delete(source);
@@ -848,11 +1033,32 @@ public sealed class TaskStore
                     state.ProcessedPath = processedPath;
                     state.DeletedAfterProcess = deleted;
                     state.ClaimExpiresAt = null;
+                    state.RelaySendStartedAt = null;
                     _states.Put(state);
-                    _states.SaveIfDirty();
-                    _hashCache.Remove(source ?? "");
-                    outcome = new AckOutcome(AckStatus.Ok, ToView(state), processedPath, deleted);
-                    _log?.Info($"Задание {state.FileName} обработано ({(deleted ? "удалено" : "перемещено в Processed")}).");
+                    if (!TrySaveLocked("ack task"))
+                    {
+                        if (!string.IsNullOrEmpty(processedPath) && source is not null &&
+                            File.Exists(processedPath) && !File.Exists(source))
+                        {
+                            try
+                            {
+                                File.Move(processedPath, source);
+                                if (hasSourceWrite)
+                                    File.SetLastWriteTimeUtc(source, sourceWriteUtc);
+                            }
+                            catch { /* best effort rollback */ }
+                        }
+
+                        outcome = new AckOutcome(AckStatus.Error,
+                            _states.Get(id) is { } rolledBack ? ToView(rolledBack) : null,
+                            Message: _states.LastSaveError ?? "state save failed");
+                    }
+                    else
+                    {
+                        _hashCache.Remove(source ?? "");
+                        outcome = new AckOutcome(AckStatus.Ok, ToView(state), processedPath, deleted);
+                        _log?.Info($"Задание {state.FileName} обработано ({(deleted ? "удалено" : "перемещено в Processed")}).");
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -930,7 +1136,14 @@ public sealed class TaskStore
                 if (identityDirty)
                 {
                     _states.Put(state);
-                    _states.SaveIfDirty();
+                    if (!TrySaveLocked("save result identity"))
+                    {
+                        outcome = new ResultOutcome(ResultStatus.Error, null,
+                            _states.LastSaveError ?? "state save failed");
+                        var vErr = BuildWaitingViewsLocked();
+                        change = BuildChangeLocked(vErr, force: false);
+                        return outcome;
+                    }
                 }
 
                 outcome = new ResultOutcome(ResultStatus.Ok, new SavedResult(
@@ -1019,20 +1232,28 @@ public sealed class TaskStore
                     state.ClaimedByName = deviceName.Trim();
                 }
                 state.ClaimExpiresAt = null;
+                state.RelaySendStartedAt = null;
 
                 _states.Put(state);
-                _states.SaveIfDirty();
-
-                outcome = new ResultOutcome(ResultStatus.Ok, new SavedResult(
-                    state.Id,
-                    state.FileName,
-                    state.ResultName,
-                    finalPath,
-                    payload.LongLength,
-                    sha,
-                    now));
-                _log?.Info($"Результат сохранён: {state.ResultName} ({payload.LongLength} Б)." +
-                           (state.Doc is { Length: > 0 } doc ? $" Документ: {doc}." : ""));
+                if (!TrySaveLocked("save result"))
+                {
+                    try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { /* ignore */ }
+                    outcome = new ResultOutcome(ResultStatus.Error, null,
+                        _states.LastSaveError ?? "state save failed");
+                }
+                else
+                {
+                    outcome = new ResultOutcome(ResultStatus.Ok, new SavedResult(
+                        state.Id,
+                        state.FileName,
+                        state.ResultName,
+                        finalPath,
+                        payload.LongLength,
+                        sha,
+                        now));
+                    _log?.Info($"Результат сохранён: {state.ResultName} ({payload.LongLength} Б)." +
+                               (state.Doc is { Length: > 0 } doc ? $" Документ: {doc}." : ""));
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -1272,6 +1493,7 @@ public sealed class TaskStore
                         state.ClaimedAt = null;
                         state.ClaimExpiresAt = null;
                         state.ClaimedByName = null;
+                        state.RelaySendStartedAt = null;
                         dirty = true;
                     }
 
@@ -1330,6 +1552,7 @@ public sealed class TaskStore
                     state.ClaimedByName = null;
                     state.ClaimedAt = null;
                     state.ClaimExpiresAt = null;
+                    state.RelaySendStartedAt = null;
                     _states.Put(state);
                 }
             }
@@ -1369,17 +1592,25 @@ public sealed class TaskStore
                     state.ClaimedByName = null;
                     state.ClaimedAt = null;
                     state.ClaimExpiresAt = null;
+                    state.RelaySendStartedAt = null;
                     _states.Put(state);
                 }
             }
         }
 
-        _states.SaveIfDirty();
+        TrySaveLocked("scan queue");
 
         if (now - _lastPrune > TimeSpan.FromHours(1))
         {
             _lastPrune = now;
-            _states.Prune(now);
+            try
+            {
+                _states.Prune(now);
+            }
+            catch (PackageStateSaveException ex)
+            {
+                _log?.Error("Не удалось сохранить очищенное состояние очереди", ex);
+            }
         }
     }
 
@@ -1714,6 +1945,47 @@ public sealed class TaskStore
         if (ids.Count == 0)
             return;
         try { Released?.Invoke(ids); } catch { /* subscriber must not break the queue */ }
+    }
+
+    /// <summary>
+    /// Persists pending state mutations; on failure the store rolls its in-memory
+    /// snapshot back and this method logs the error and returns false. Callers must
+    /// report a failed outcome/false instead of success.
+    /// </summary>
+    private bool TrySaveLocked(string operation)
+    {
+        try
+        {
+            _states.SaveIfDirty();
+            return true;
+        }
+        catch (PackageStateSaveException ex)
+        {
+            _log?.Error($"Не удалось сохранить состояние очереди ({operation})", ex);
+            return false;
+        }
+    }
+
+    /// <summary>Explicit final flush for shutdown.</summary>
+    public void Flush()
+    {
+        lock (_gate)
+        {
+            if (!TrySaveLocked("flush"))
+                throw new PackageStateSaveException(
+                    _states.LastSaveError ?? "Не удалось сохранить state.json.",
+                    new IOException(_states.LastSaveError ?? "state save failed"));
+        }
+    }
+
+    public void Dispose()
+    {
+        try { Flush(); }
+        catch (Exception ex)
+        {
+            _log?.Error("Не удалось сохранить состояние очереди при закрытии", ex);
+        }
+        _states.Dispose();
     }
 }
 

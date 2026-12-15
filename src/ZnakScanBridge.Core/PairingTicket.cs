@@ -144,7 +144,10 @@ public sealed class PairingTicket : IDisposable
             status = ClassifyLocked(hash);
             if (status == PairingTicketStatus.Ok)
             {
+                // Burn AND rotate in the same critical section: otherwise a racing
+                // request still sees the old _currentHash and redeems the same ticket.
                 RetireLocked(used: true);
+                RotateLocked();
                 accepted = true;
                 rotate = true;
             }
@@ -156,17 +159,14 @@ public sealed class PairingTicket : IDisposable
                 if (status == PairingTicketStatus.Expired && SameHash(_currentHash, hash))
                 {
                     RetireLocked(used: false);
+                    RotateLocked();
                     rotate = true;
                 }
             }
         }
 
         if (rotate)
-        {
-            lock (_gate)
-                RotateLocked();
             RaiseChanged();
-        }
 
         return accepted;
     }

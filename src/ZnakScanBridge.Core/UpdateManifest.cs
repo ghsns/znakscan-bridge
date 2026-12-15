@@ -26,6 +26,8 @@ public static class UpdateDefaults
     public const string UserAgent = "ZnakScanBridge-Updater/1";
     public const string BackupSuffix = ".old";
     public const string PendingFileName = "pending.json";
+    /// <summary>Records an unconfirmed exe swap until the new build proves it starts.</summary>
+    public const string SwapMarkerFileName = "swap.json";
 
     public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(1);
     public static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);

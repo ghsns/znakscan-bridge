@@ -28,6 +28,12 @@ public sealed class BridgeServerOptions
     /// токена страница недоступна.
     /// </summary>
     public string? PairingPageToken { get; init; }
+    /// <summary>
+    /// Secret for state-changing loopback admin routes (<c>/admin/relay/*</c>),
+    /// sent in <c>X-Admin-Token</c>. Falls back to <see cref="PairingPageToken"/>
+    /// so a service installation can use the token from pairing-url.txt.
+    /// </summary>
+    public string? AdminToken { get; init; }
     public string Version { get; init; } = BridgeInfo.DefaultVersion;
 }
 
@@ -394,6 +400,9 @@ public sealed class BridgeServer : IDisposable
                 return;
             }
 
+            if (!await ValidateBrowserBoundaryAsync(context, path, method, ip).ConfigureAwait(false))
+                return;
+
             if (path == "/favicon.ico")
             {
                 context.Response.StatusCode = 204;
@@ -424,6 +433,9 @@ public sealed class BridgeServer : IDisposable
                     await MethodNotAllowedAsync(context, "GET").ConfigureAwait(false);
                     return;
                 }
+
+                if (!await AuthorizeScanSettingsAsync(context, ip).ConfigureAwait(false))
+                    return;
 
                 await HandleScanSettingsAsync(context).ConfigureAwait(false);
                 return;
@@ -547,6 +559,34 @@ public sealed class BridgeServer : IDisposable
                         detail = "relay admin API is available only on 127.0.0.1/::1",
                     }).ConfigureAwait(false);
                     return;
+                }
+
+                if (method != "GET")
+                {
+                    if (!HasValidAdminToken(context))
+                    {
+                        _ops.Add("relay.admin", "admin API без токена", ip, false);
+                        _log.Warn($"Отклонён запрос к admin API без токена ({ip}, {method} {path}).");
+                        await WriteJsonAsync(context, 403, new
+                        {
+                            ok = false,
+                            error = "admin_token_required",
+                            detail = "state-changing admin requests require X-Admin-Token",
+                        }).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (method == "POST" && context.Request.HasEntityBody &&
+                        !IsJsonContentType(context.Request.ContentType))
+                    {
+                        await WriteJsonAsync(context, 415, new
+                        {
+                            ok = false,
+                            error = "unsupported_media_type",
+                            detail = "admin POST body must be application/json",
+                        }).ConfigureAwait(false);
+                        return;
+                    }
                 }
 
                 await HandleAdminRelayAsync(context, ip, method, path).ConfigureAwait(false);
@@ -795,6 +835,336 @@ public sealed class BridgeServer : IDisposable
     {
         var normalized = NormalizeAddress(address);
         return normalized is not null && IPAddress.IsLoopback(normalized);
+    }
+
+    /// <summary>
+    /// Loopback-only routes must be addressed to a loopback Host name (DNS
+    /// rebinding sends Host: attacker.example to 127.0.0.1). Browser requests with
+    /// a foreign Origin or Sec-Fetch-Site are rejected on every route.
+    /// </summary>
+    private async Task<bool> ValidateBrowserBoundaryAsync(
+        HttpListenerContext context, string path, string method, string ip)
+    {
+        var hostHeader = context.Request.Headers["Host"];
+        var loopbackOnly = IsLoopbackOnlyPath(path);
+        if (!TryParseHostHeader(hostHeader, out var host, out _) ||
+            !IsAllowedHost(host, loopbackOnly, context))
+        {
+            _ops.Add("http.deny", $"недопустимый Host ({method} {path})", ip, false);
+            _log.Warn($"Отклонён запрос с недопустимым Host «{hostHeader}» ({ip}, {method} {path}).");
+            await WriteJsonAsync(context, 403, new
+            {
+                ok = false,
+                error = "bad_host",
+                detail = loopbackOnly
+                    ? "loopback routes accept only 127.0.0.1, localhost or [::1]"
+                    : "host header is not a local address of this Bridge",
+            }).ConfigureAwait(false);
+            return false;
+        }
+
+        var origin = context.Request.Headers["Origin"];
+        if (!string.IsNullOrWhiteSpace(origin) && !IsSameOrigin(origin, hostHeader))
+        {
+            _ops.Add("http.deny", $"чужой Origin ({method} {path})", ip, false);
+            _log.Warn($"Отклонён запрос с чужим Origin ({ip}, {method} {path}).");
+            await WriteJsonAsync(context, 403, new
+            {
+                ok = false,
+                error = "bad_origin",
+                detail = "cross-origin browser requests are not allowed",
+            }).ConfigureAwait(false);
+            return false;
+        }
+
+        var fetchSite = context.Request.Headers["Sec-Fetch-Site"];
+        if (!string.IsNullOrWhiteSpace(fetchSite))
+        {
+            var value = fetchSite.Trim().ToLowerInvariant();
+            if (value is not ("same-origin" or "none"))
+            {
+                _ops.Add("http.deny", $"cross-site запрос ({method} {path})", ip, false);
+                _log.Warn($"Отклонён cross-site запрос ({ip}, {method} {path}, Sec-Fetch-Site={value}).");
+                await WriteJsonAsync(context, 403, new
+                {
+                    ok = false,
+                    error = "cross_origin",
+                    detail = "cross-site browser requests are not allowed",
+                }).ConfigureAwait(false);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsLoopbackOnlyPath(string path) =>
+        path == "/scan/settings" ||
+        path == "/scan" ||
+        path.StartsWith("/scan/", StringComparison.Ordinal) ||
+        path == "/admin/relay/phones" ||
+        path.StartsWith("/admin/relay/phones/", StringComparison.Ordinal) ||
+        path == "/pairing" ||
+        path == "/devices/revoke-all";
+
+    internal static bool TryParseHostHeader(string? value, out string host, out int port)
+    {
+        host = "";
+        port = 80;
+        if (string.IsNullOrWhiteSpace(value))
+            return false;
+
+        var text = value.Trim();
+        if (text.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) ||
+                          c is '/' or '\\' or '?' or '#' or '@'))
+            return false;
+
+        string portText;
+        if (text.StartsWith('['))
+        {
+            var end = text.IndexOf(']');
+            if (end <= 1)
+                return false;
+            host = text[1..end].ToLowerInvariant();
+            if (!IPAddress.TryParse(host, out var address) ||
+                address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                return false;
+            if (end + 1 < text.Length)
+            {
+                if (text[end + 1] != ':')
+                    return false;
+                portText = text[(end + 2)..];
+            }
+            else
+            {
+                portText = "";
+            }
+        }
+        else
+        {
+            if (text.Count(c => c == ':') > 1)
+                return false;
+            var colon = text.LastIndexOf(':');
+            if (colon >= 0)
+            {
+                host = text[..colon];
+                portText = text[(colon + 1)..];
+            }
+            else
+            {
+                host = text;
+                portText = "";
+            }
+
+            host = host.ToLowerInvariant();
+            if (host.Length == 0 || host.Any(c => c is '[' or ']'))
+                return false;
+        }
+
+        if (portText.Length > 0)
+        {
+            if (!int.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture, out port) ||
+                port is < 1 or > 65535)
+                return false;
+        }
+
+        return host.Length > 0;
+    }
+
+    private static bool IsLoopbackHostName(string host) =>
+        host is "localhost" or "127.0.0.1" or "::1";
+
+    private static bool IsAllowedHost(string host, bool loopbackOnly, HttpListenerContext context)
+    {
+        if (IsLoopbackHostName(host))
+            return true;
+        if (loopbackOnly)
+            return false;
+
+        if (string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        try
+        {
+            var dns = System.Net.Dns.GetHostName();
+            if (string.Equals(host, dns, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, dns + ".local", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch
+        {
+            // DNS name is best effort.
+        }
+
+        if (IPAddress.TryParse(host, out var parsed))
+        {
+            var normalized = NormalizeAddress(parsed);
+            var local = NormalizeAddress(context.Request.LocalEndPoint?.Address);
+            if (normalized is not null && local is not null &&
+                !local.Equals(IPAddress.Any) && !local.Equals(IPAddress.IPv6Any) &&
+                normalized.Equals(local))
+                return true;
+
+            try
+            {
+                if (LanAddresses.GetLanAddresses().Any(a =>
+                        string.Equals(a.Address, host, StringComparison.OrdinalIgnoreCase)))
+                    return true;
+            }
+            catch
+            {
+                // Adapter enumeration is best effort.
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSameOrigin(string origin, string? hostHeader)
+    {
+        var text = origin.Trim();
+        if (text.Length == 0 || string.Equals(text, "null", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!TryParseHostHeader(hostHeader, out var host, out var port))
+            return false;
+
+        var originHost = uri.Host;
+        if (originHost.StartsWith('[') && originHost.EndsWith(']'))
+            originHost = originHost[1..^1];
+        originHost = originHost.ToLowerInvariant();
+        if (!HostsEqual(originHost, host))
+            return false;
+
+        return uri.Port == port;
+    }
+
+    private static bool HostsEqual(string left, string right)
+    {
+        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return IPAddress.TryParse(left, out var a) &&
+               IPAddress.TryParse(right, out var b) &&
+               Equals(NormalizeAddress(a), NormalizeAddress(b));
+    }
+
+    private string? EffectiveAdminToken =>
+        !string.IsNullOrWhiteSpace(_options.AdminToken) ? _options.AdminToken : _options.PairingPageToken;
+
+    private bool HasValidAdminToken(HttpListenerContext context)
+    {
+        var expected = EffectiveAdminToken;
+        if (string.IsNullOrWhiteSpace(expected))
+            return false;
+        var presented = context.Request.Headers["X-Admin-Token"];
+        return TokenGenerator.FixedTimeEquals(expected, presented);
+    }
+
+    private static bool IsJsonContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+            return false;
+        var media = contentType.Split(';', 2)[0].Trim();
+        return string.Equals(media, "application/json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// True when the request carries headers typical for a browser (and never for
+    /// the 1С HTTP client). Such requests must present X-Scan-Key/admin token.
+    /// </summary>
+    private static bool HasBrowserHeaders(HttpListenerContext context)
+    {
+        var headers = context.Request.Headers;
+        if (!string.IsNullOrEmpty(headers["Origin"]) ||
+            !string.IsNullOrEmpty(headers["Referer"]) ||
+            !string.IsNullOrEmpty(headers["Upgrade-Insecure-Requests"]) ||
+            !string.IsNullOrEmpty(headers["X-Requested-With"]) ||
+            !string.IsNullOrEmpty(headers["Accept-Language"]))
+            return true;
+
+        var keys = headers.AllKeys;
+        if (keys is not null)
+        {
+            foreach (var key in keys)
+            {
+                if (!string.IsNullOrEmpty(key) &&
+                    key.StartsWith("Sec-", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        var ua = headers["User-Agent"];
+        if (!string.IsNullOrWhiteSpace(ua) &&
+            (ua.Contains("Mozilla/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("Chrome/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("Safari/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("Firefox/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("AppleWebKit/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("Edg/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("OPR/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("Trident/", StringComparison.OrdinalIgnoreCase) ||
+             ua.Contains("MSIE ", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        var accept = headers["Accept"];
+        if (!string.IsNullOrWhiteSpace(accept) &&
+            (accept.Contains("text/html", StringComparison.OrdinalIgnoreCase) ||
+             accept.Contains("application/xhtml", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Legacy 1С compatibility for GET /scan/settings: the existing 1С extension
+    /// calls this endpoint on loopback without X-Scan-Key and sends neither Origin
+    /// nor Sec-Fetch-* headers. Known tradeoff: any local non-browser process on
+    /// this PC can still read the scan key this way (shared/RDS PCs should use the
+    /// ACL-protected 1c_scan_settings.txt); browser/DNS-rebinding requests are
+    /// blocked by the loopback Host check and browser-header rejection.
+    /// </summary>
+    private static bool IsLegacyOneCRequest(HttpListenerContext context) =>
+        !HasBrowserHeaders(context);
+
+    private async Task<bool> AuthorizeScanSettingsAsync(HttpListenerContext context, string ip)
+    {
+        var expected = _config.Current.ScanApiKey;
+        var presented = context.Request.Headers["X-Scan-Key"];
+        var hasScanKey = !string.IsNullOrEmpty(presented);
+        var hasAdminToken = !string.IsNullOrEmpty(context.Request.Headers["X-Admin-Token"]);
+
+        if (TokenGenerator.FixedTimeEquals(expected, presented) || HasValidAdminToken(context))
+            return true;
+
+        // An explicitly presented but wrong credential must not fall back to the
+        // legacy unauthenticated 1С path.
+        if (hasScanKey || hasAdminToken)
+        {
+            _ops.Add("scan", "запрос настроек с неверным ключом", ip, false);
+            _log.Warn($"Отклонён запрос /scan/settings с неверным ключом ({ip}).");
+            await WriteJsonAsync(context, 401, new
+            {
+                ok = false,
+                error = "unauthorized",
+                detail = "X-Scan-Key or admin token is required",
+            }).ConfigureAwait(false);
+            return false;
+        }
+
+        if (IsLegacyOneCRequest(context))
+            return true;
+
+        _ops.Add("scan", "браузерный запрос настроек без ключа", ip, false);
+        _log.Warn($"Отклонён браузерный запрос /scan/settings без X-Scan-Key ({ip}).");
+        await WriteJsonAsync(context, 403, new
+        {
+            ok = false,
+            error = "browser_request_forbidden",
+            detail = "browser requests to /scan/settings require X-Scan-Key or admin token",
+        }).ConfigureAwait(false);
+        return false;
     }
 
     /// <summary>Test seam: pretend the request came from the LAN (shared-PC/RDS scenario).</summary>
@@ -1457,6 +1827,7 @@ public sealed class BridgeServer : IDisposable
         }
 
         var ids = new List<string>();
+        var numericIds = new List<long>();
         var waitSeconds = 0.0;
         try
         {
@@ -1491,7 +1862,9 @@ public sealed class BridgeServer : IDisposable
                 }
                 else if (idElement.ValueKind == JsonValueKind.Number)
                 {
-                    ids.Add(idElement.GetRawText());
+                    // Explicit JSON number: the protocol's separate internal-row-id form.
+                    if (idElement.TryGetInt64(out var numericId))
+                        numericIds.Add(numericId);
                 }
             }
 
@@ -1513,7 +1886,7 @@ public sealed class BridgeServer : IDisposable
             return;
         }
 
-        if (ids.Count == 0)
+        if (ids.Count == 0 && numericIds.Count == 0)
         {
             await WriteJsonAsync(context, 400, new { ok = false, error = "ids_required" }).ConfigureAwait(false);
             return;
@@ -1523,6 +1896,7 @@ public sealed class BridgeServer : IDisposable
         var cancellation = _shutdown?.Token ?? CancellationToken.None;
         var outcome = await _lookup.WaitForResultsAsync(
             ids,
+            numericIds,
             TimeSpan.FromSeconds(waitSeconds),
             cancellation).ConfigureAwait(false);
 
@@ -1595,11 +1969,12 @@ public sealed class BridgeServer : IDisposable
     /// <summary>
     /// Everything the local 1С integration needs: port, scan key and folders.
     ///
-    /// Loopback only and <b>without</b> <c>X-Scan-Key</c>: the caller has no key
-    /// yet. This is a deliberate convenience for the 1С service account; any
-    /// local process on this PC can read the key, so a shared/RDS PC should
-    /// keep using <c>1c_scan_settings.txt</c> (which is ACL-protected). The key
-    /// is never written to the log or to an error body.
+    /// Loopback only. Accepts X-Scan-Key/X-Admin-Token, or the legacy 1С request
+    /// without a key ONLY when no browser headers are present (Origin/Referer/
+    /// Sec-Fetch-*/browser UA/Accept: text/html). Known compromise: a local
+    /// non-browser process on this PC can still read the key; a shared/RDS PC
+    /// should keep using the ACL-protected <c>1c_scan_settings.txt</c>. The key is
+    /// never written to the log or to an error body.
     /// </summary>
     private async Task HandleScanSettingsAsync(HttpListenerContext context)
     {
@@ -2866,6 +3241,11 @@ public sealed class BridgeServer : IDisposable
                 await WriteJsonAsync(context, 410, new { ok = false, error = "file_missing", task_id = id }).ConfigureAwait(false);
                 return;
 
+            case ClaimStatus.Error:
+                _log.Error($"Не удалось сохранить заявку задания {task?.File ?? id}: {outcome.Message}");
+                await WriteJsonAsync(context, 500, new { ok = false, error = "state_save_failed", detail = outcome.Message }).ConfigureAwait(false);
+                return;
+
             default:
                 await WriteJsonAsync(context, 404, new { ok = false, error = "not_found", task_id = id }).ConfigureAwait(false);
                 return;
@@ -3025,6 +3405,11 @@ public sealed class BridgeServer : IDisposable
 
             case ReleaseStatus.Missing:
                 await WriteJsonAsync(context, 410, new { ok = false, error = "file_missing", task_id = id }).ConfigureAwait(false);
+                return;
+
+            case ReleaseStatus.Error:
+                _log.Error($"Не удалось освободить задание {task?.File ?? id}: {outcome.Message}");
+                await WriteJsonAsync(context, 500, new { ok = false, error = "state_save_failed", detail = outcome.Message }).ConfigureAwait(false);
                 return;
 
             default:

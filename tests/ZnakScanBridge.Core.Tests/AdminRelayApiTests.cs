@@ -17,12 +17,14 @@ public sealed class AdminRelayApiTests : IDisposable
     private readonly RelayService _relay;
     private readonly BridgeServer _server;
     private readonly HttpClient _anon;
+    private readonly string _baseUrl;
     private readonly FakeRelayClient _fake = new();
 
     public AdminRelayApiTests()
     {
         var port = TestFiles.FreeTcpPort();
         var baseUrl = $"http://127.0.0.1:{port}/";
+        _baseUrl = baseUrl;
         _config = new ConfigStore(_temp.Combine("config.json"), _temp.Path);
         _config.Load();
         _config.Update(c => c.RelayUrl = "https://relay.test");
@@ -41,10 +43,12 @@ public sealed class AdminRelayApiTests : IDisposable
                 ListenerPrefixes = new[] { baseUrl },
                 Version = "test",
                 PairingPageToken = "pairing-test-token",
+                AdminToken = "admin-test-token",
             },
             relay: _relay);
         Assert.True(_server.Start(), _server.LastError);
         _anon = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(20) };
+        _anon.DefaultRequestHeaders.Add("X-Admin-Token", "admin-test-token");
     }
 
     public void Dispose()
@@ -404,6 +408,94 @@ public sealed class AdminRelayApiTests : IDisposable
         });
         var response = await _anon.PostAsync("pairing", content);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Empty(_relay.Phones);
+    }
+
+    [Fact]
+    public async Task Admin_StateChangingRequiresToken()
+    {
+        using var bare = new HttpClient { BaseAddress = new Uri(_baseUrl), Timeout = TimeSpan.FromSeconds(20) };
+
+        using var content = new StringContent("{\"name\":\"Чужой\"}", Encoding.UTF8, "application/json");
+        var post = await bare.PostAsync("admin/relay/phones", content);
+        Assert.Equal(HttpStatusCode.Forbidden, post.StatusCode);
+        using (var doc = await JsonAsync(post))
+            Assert.Equal("admin_token_required", doc.RootElement.GetProperty("error").GetString());
+        Assert.Empty(_relay.Phones);
+
+        var delete = await bare.DeleteAsync("admin/relay/phones/" + new string('a', 32));
+        Assert.Equal(HttpStatusCode.Forbidden, delete.StatusCode);
+
+        // Loopback GET remains available (no state change), protected by Host/Origin checks.
+        Assert.Equal(HttpStatusCode.OK, (await bare.GetAsync("admin/relay/phones")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Admin_RejectsCrossSiteOriginAndFetchSite()
+    {
+        var port = new Uri(_baseUrl).Port;
+
+        using (var content = new StringContent("{\"name\":\"CSRF\"}", Encoding.UTF8, "application/json"))
+        using (var request = new HttpRequestMessage(HttpMethod.Post, "admin/relay/phones") { Content = content })
+        {
+            request.Headers.Add("Origin", "https://evil.example");
+            request.Headers.Add("Sec-Fetch-Site", "cross-site");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("bad_origin", doc.RootElement.GetProperty("error").GetString());
+            Assert.Empty(_relay.Phones);
+        }
+
+        using (var content = new StringContent("{\"name\":\"CSRF\"}", Encoding.UTF8, "application/json"))
+        using (var request = new HttpRequestMessage(HttpMethod.Post, "admin/relay/phones") { Content = content })
+        {
+            request.Headers.Add("Sec-Fetch-Site", "same-site");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("cross_origin", doc.RootElement.GetProperty("error").GetString());
+            Assert.Empty(_relay.Phones);
+        }
+
+        // Same-origin browser request is allowed.
+        using (var content = new StringContent("{\"name\":\"Склад\"}", Encoding.UTF8, "application/json"))
+        using (var request = new HttpRequestMessage(HttpMethod.Post, "admin/relay/phones") { Content = content })
+        {
+            request.Headers.Add("Origin", $"http://127.0.0.1:{port}");
+            request.Headers.Add("Sec-Fetch-Site", "same-origin");
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Single(_relay.Phones);
+        }
+    }
+
+    [Fact]
+    public async Task Admin_RejectsForeignHostHeader()
+    {
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "admin/relay/phones"))
+        {
+            request.Headers.Host = "evil.example";
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            using var doc = await JsonAsync(response);
+            Assert.Equal("bad_host", doc.RootElement.GetProperty("error").GetString());
+        }
+
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "admin/relay/phones"))
+        {
+            request.Headers.Host = $"localhost:{new Uri(_baseUrl).Port}";
+            var response = await _anon.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task Admin_PostRejectsNonJsonBody()
+    {
+        using var content = new StringContent("{\"name\":\"Plain\"}", Encoding.UTF8, "text/plain");
+        var response = await _anon.PostAsync("admin/relay/phones", content);
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
         Assert.Empty(_relay.Phones);
     }
 

@@ -130,6 +130,41 @@ public sealed class ScanQueueStoreTests
     }
 
     [Fact]
+    public void Append_SaveFailure_RollsBackMemoryAndNextId_WithoutTempLeftovers()
+    {
+        using var temp = new TempDir();
+        var path = temp.Combine("scan-queue.json");
+        var store = new ScanQueueStore(path, new ScanQueueOptions { Capacity = 2 });
+        store.Append("code-1");
+        store.Append("code-2");
+        var before = store.GetState();
+
+        Exception? failure;
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            failure = Record.Exception(() => store.Append("code-3"));
+        }
+        Assert.NotNull(failure);
+        Assert.True(failure is IOException or UnauthorizedAccessException, failure!.ToString());
+        Assert.Empty(Directory.GetFiles(temp.Path, "scan-queue.json.tmp-*"));
+
+        var after = store.GetState();
+        Assert.Equal(before.Count, after.Count);
+        Assert.Equal(before.NextId, after.NextId);
+        Assert.Equal(new[] { "code-1", "code-2" },
+            store.ReadAfter(0, 10).Codes.Select(c => c.Code));
+
+        // Retry after the failure gets the next id once and does not duplicate.
+        var retried = store.Append("code-3");
+        Assert.Equal(before.NextId, retried.Id);
+        Assert.Equal(new[] { "code-2", "code-3" },
+            store.ReadAfter(0, 10).Codes.Select(c => c.Code));
+        var reloaded = new ScanQueueStore(path);
+        Assert.Equal(new[] { "code-2", "code-3" },
+            reloaded.ReadAfter(0, 10).Codes.Select(c => c.Code));
+    }
+
+    [Fact]
     public void CorruptedFile_IsBackedUpAndQueueStartsEmpty()
     {
         using var temp = new TempDir();

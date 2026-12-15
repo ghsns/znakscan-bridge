@@ -23,6 +23,9 @@ public sealed class ConfigStoreTests
         Assert.Equal(Path.Combine(temp.Path, "In"), cfg.InDir);
         Assert.Equal(Path.Combine(temp.Path, "Out"), cfg.OutDir);
         Assert.Equal(Path.Combine(temp.Path, "Processed"), cfg.ProcessedDir);
+        // Load itself is read-only; the app persists explicitly.
+        Assert.False(File.Exists(store.ConfigPath));
+        Assert.True(store.Save());
         Assert.True(File.Exists(store.ConfigPath));
     }
 
@@ -55,6 +58,7 @@ public sealed class ConfigStoreTests
         var path = temp.Combine("config.json");
         var first = new ConfigStore(path, temp.Path);
         first.Load();
+        first.Save();
         Assert.False(first.Current.RelayEnabled);
 
         // A service start must not rewrite an existing tray config.
@@ -267,7 +271,8 @@ public sealed class ConfigStoreTests
         Assert.Null(loaded.RelaySession);
         Assert.Contains(store.Warnings, w => w.Contains("список телефонов", StringComparison.OrdinalIgnoreCase));
 
-        // The migrated config is written back in the new shape.
+        // The migrated config is written back in the new shape on explicit Save.
+        Assert.True(store.Save());
         var raw = File.ReadAllText(path);
         Assert.Contains("relaySessions", raw);
         Assert.DoesNotContain("\"relaySession\"", raw);

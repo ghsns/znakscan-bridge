@@ -57,7 +57,6 @@ public static class CollectTask
     public static CollectInfo TryRead(string path)
     {
         long length;
-        string text;
         var isJsonFile = string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase);
         try
         {
@@ -68,17 +67,42 @@ public static class CollectTask
 
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete, 8 * 1024, FileOptions.SequentialScan);
-            var buffer = new byte[MaxReadBytes];
-            var read = stream.Read(buffer, 0, buffer.Length);
-            if (read <= 0)
-                return CollectInfo.NotCollect;
-            text = Encoding.UTF8.GetString(buffer, 0, read).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+            return TryReadFromStream(stream, length, isJsonFile);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return CollectInfo.NotCollect;
+        }
+    }
+
+    /// <summary>
+    /// Reads the head of an already opened stream. Loops until the buffer is full
+    /// or EOF: a single Stream.Read may legally return a short chunk (large or
+    /// slow files), which used to truncate valid JSON and quarantine the task.
+    /// </summary>
+    internal static CollectInfo TryReadFromStream(Stream stream, long length, bool isJsonFile)
+    {
+        var buffer = new byte[MaxReadBytes];
+        var read = 0;
+        try
+        {
+            while (read < buffer.Length)
+            {
+                var chunk = stream.Read(buffer, read, buffer.Length - read);
+                if (chunk <= 0)
+                    break;
+                read += chunk;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return CollectInfo.NotCollect;
         }
 
+        if (read <= 0)
+            return CollectInfo.NotCollect;
+
+        var text = Encoding.UTF8.GetString(buffer, 0, read).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
         if (text.Length == 0)
             return CollectInfo.NotCollect;
 

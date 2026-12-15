@@ -253,6 +253,38 @@ public sealed class LookupStoreTests
     }
 
     [Fact]
+    public void Poll_NumericStringRequestId_MatchesRequestIdNotInternalRowId()
+    {
+        using var temp = new TempDir();
+        var store = NewStore(temp);
+        // Entry Id=1 with request_id "1" and entry Id=2 with request_id "2".
+        store.Append(new[] { Req("1") }, owner: "local:1");
+        store.Append(new[] { Req("2") }, owner: "local:1");
+        store.AcceptResults(new[]
+        {
+            new LookupResultInput("2", LookupStatus.Ready, true, Title: "Second"),
+            new LookupResultInput("1", LookupStatus.Ready, true, Title: "First"),
+        });
+
+        var first = Assert.Single(store.Poll(new[] { "1" }).Results);
+        Assert.Equal("1", first.RequestId);
+        Assert.Equal("First", first.Title);
+        var second = Assert.Single(store.Poll(new[] { "2" }).Results);
+        Assert.Equal("2", second.RequestId);
+        Assert.Equal("Second", second.Title);
+
+        // A numeric string must not hit a different row whose internal Id matches.
+        var other = NewStore(new TempDir());
+        other.Append(new[] { Req("abc") }, owner: "local:1"); // internal Id = 1
+        other.AcceptResults(new[] { new LookupResultInput("abc", LookupStatus.Ready, true, Title: "ABC") });
+        Assert.Empty(other.Poll(new[] { "1" }).Results);
+
+        // Only an explicit JSON number (separate protocol form) looks up by row Id.
+        var explicitNumber = other.PollTargets(Array.Empty<string>(), new[] { 1L });
+        Assert.Equal("abc", Assert.Single(explicitNumber.Results).RequestId);
+    }
+
+    [Fact]
     public void ExpiredCard_IsRemoved_AndPollStopsReturningIt()
     {
         using var temp = new TempDir();

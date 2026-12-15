@@ -21,6 +21,8 @@ public sealed class PackageState
     public string? ClaimedByName { get; set; }
     public DateTimeOffset? ClaimedAt { get; set; }
     public DateTimeOffset? ClaimExpiresAt { get; set; }
+    /// <summary>Relay send-in-progress marker: cleared/confirmed after a successful POST.</summary>
+    public DateTimeOffset? RelaySendStartedAt { get; set; }
     public DateTimeOffset? ResultReceivedAt { get; set; }
     public string? ResultName { get; set; }
     public string? ResultPath { get; set; }
@@ -59,11 +61,18 @@ public sealed class PackageStateFile
     public Dictionary<string, PackageState> Tasks { get; set; } = new(StringComparer.Ordinal);
 }
 
-public sealed class PackageStateStore
+/// <summary>Thrown when state.json cannot be persisted; the in-memory state has been rolled back.</summary>
+public sealed class PackageStateSaveException : IOException
+{
+    public PackageStateSaveException(string message, Exception inner) : base(message, inner) { }
+}
+
+public sealed class PackageStateStore : IDisposable
 {
     private readonly object _gate = new();
     private readonly string _path;
     private PackageStateFile _data = new();
+    private PackageStateFile _persisted = new();
     private bool _dirty;
     private bool _loaded;
 
@@ -73,6 +82,7 @@ public sealed class PackageStateStore
     }
 
     public string? LoadWarning { get; private set; }
+    public string? LastSaveError { get; private set; }
 
     public PackageState? Get(string id)
     {
@@ -137,8 +147,11 @@ public sealed class PackageStateStore
         }
     }
 
+    public void Flush() => SaveIfDirty();
+
     private void SaveLocked()
     {
+        var tmp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
             var dir = Path.GetDirectoryName(_path);
@@ -146,15 +159,30 @@ public sealed class PackageStateStore
                 Directory.CreateDirectory(dir);
 
             var json = System.Text.Json.JsonSerializer.Serialize(_data, JsonDefaults.Config);
-            var tmp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
             File.WriteAllText(tmp, json);
             File.Move(tmp, _path, overwrite: true);
+            _persisted = CloneFile(_data);
             _dirty = false;
+            LastSaveError = null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            LoadWarning = $"Не удалось сохранить state.json: {ex.Message}";
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best effort */ }
+            // Roll back all in-memory mutations since the last successful save so
+            // callers never report success for a state that was not persisted.
+            _data = CloneFile(_persisted);
+            _dirty = false;
+            LastSaveError = $"Не удалось сохранить state.json: {ex.Message}";
+            throw new PackageStateSaveException(LastSaveError, ex);
         }
+    }
+
+    private static PackageStateFile CloneFile(PackageStateFile source)
+    {
+        var clone = new PackageStateFile { Version = source.Version };
+        foreach (var pair in source.Tasks)
+            clone.Tasks[pair.Key] = pair.Value.Clone();
+        return clone;
     }
 
     private void EnsureLoaded()
@@ -164,7 +192,10 @@ public sealed class PackageStateStore
         _loaded = true;
 
         if (!File.Exists(_path))
+        {
+            _persisted = CloneFile(_data);
             return;
+        }
 
         try
         {
@@ -185,6 +216,13 @@ public sealed class PackageStateStore
             }
             catch { /* ignore */ }
         }
+
+        _persisted = CloneFile(_data);
+    }
+
+    public void Dispose()
+    {
+        try { SaveIfDirty(); } catch { /* owner logs on Flush; dispose must not throw */ }
     }
 
     public void Prune(DateTimeOffset now, int doneRetentionDays = 30, int maxEntries = 2000)

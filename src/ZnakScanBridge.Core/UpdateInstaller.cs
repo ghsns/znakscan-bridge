@@ -70,11 +70,60 @@ public static class UpdateInstaller
         }
     }
 
-    /// <summary>Deletes "*.exe.old" left by a previous update. Returns a log line or null.</summary>
+    /// <summary>
+    /// Restores the backup over the current exe after an unconfirmed new build.
+    /// The running image is renamed aside (Windows allows it) and removed on a
+    /// later start when it is no longer locked.
+    /// </summary>
+    public static UpdateInstallResult RestoreBackup(string targetExe)
+    {
+        var backup = BackupPathFor(targetExe);
+        if (string.IsNullOrWhiteSpace(targetExe) || !File.Exists(backup))
+            return new UpdateInstallResult(false, false, "Резервная копия прежнего exe не найдена.", null);
+
+        string? parked = null;
+        try
+        {
+            if (File.Exists(targetExe))
+            {
+                parked = targetExe + ".failed-" + Guid.NewGuid().ToString("N")[..8];
+                File.Move(targetExe, parked);
+            }
+
+            File.Move(backup, targetExe);
+            if (parked is not null)
+            {
+                try { File.Delete(parked); } catch { /* running image: deleted on next start */ }
+            }
+
+            return new UpdateInstallResult(
+                true,
+                true,
+                $"Восстановлен прежний exe {Path.GetFileName(targetExe)}.",
+                backup);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (parked is not null && !File.Exists(targetExe))
+            {
+                try { File.Move(parked, targetExe); } catch { /* best effort rollback */ }
+            }
+
+            return new UpdateInstallResult(false, false,
+                $"Не удалось восстановить прежний exe: {ex.Message}", backup);
+        }
+    }
+
+    /// <summary>
+    /// Deletes "*.exe.old" left by a previous update. Returns a log line or null.
+    /// The caller must delete it only after the swapped build confirmed a good start.
+    /// </summary>
     public static string? CleanupBackup(string exePath)
     {
         if (string.IsNullOrWhiteSpace(exePath))
             return null;
+
+        CleanupFailedImages(exePath);
 
         var backup = BackupPathFor(exePath);
         try
@@ -87,6 +136,25 @@ public static class UpdateInstaller
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return $"Обновление: не удалось удалить {Path.GetFileName(backup)} ({ex.Message}).";
+        }
+    }
+
+    private static void CleanupFailedImages(string exePath)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(exePath));
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                return;
+            var pattern = Path.GetFileName(exePath) + ".failed-*";
+            foreach (var file in Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+            {
+                try { File.Delete(file); } catch { /* still running or locked */ }
+            }
+        }
+        catch
+        {
+            // Best effort cleanup only.
         }
     }
 

@@ -681,44 +681,56 @@ public sealed class LookupStore
         }
     }
 
-    /// <summary>Опрос телефоном: готовые карточки + ещё ожидающие request_id.</summary>
-    public LookupPollOutcome Poll(IReadOnlyList<string> ids, int maxResults = 20)
+    /// <summary>
+    /// Опрос телефоном: готовые карточки + ещё ожидающие request_id. Строковые id
+    /// ВСЕГДА сравниваются с RequestId (даже если это число): internal row id —
+    /// только через явный числовой элемент протокола (<see cref="PollTargets"/>).
+    /// </summary>
+    public LookupPollOutcome Poll(IReadOnlyList<string> ids, int maxResults = 20) =>
+        PollTargets(ids ?? Array.Empty<string>(), Array.Empty<long>(), maxResults);
+
+    internal LookupPollOutcome PollTargets(
+        IReadOnlyList<string> requestIds, IReadOnlyList<long> numericIds, int maxResults = 20)
     {
         var results = new List<LookupResult>();
         var pending = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
 
+        void Handle(LookupEntry? entry)
+        {
+            if (entry is null)
+                return;
+
+            if (entry.Status == LookupStatus.Pending || entry.Result is null)
+            {
+                if (entry.Status == LookupStatus.Pending)
+                    pending.Add(entry.RequestId);
+                return;
+            }
+
+            if (results.Count < Math.Max(1, maxResults) && seen.Add(entry.RequestId))
+                results.Add(entry.Result.Clone());
+            else
+                pending.Add(entry.RequestId);
+        }
+
         lock (_gate)
         {
             PruneLocked(_time.GetUtcNow());
-            foreach (var raw in ids ?? Array.Empty<string>())
+            foreach (var raw in requestIds ?? Array.Empty<string>())
             {
                 var key = LookupValidation.CleanRequestId(raw);
                 if (key.Length == 0)
                     continue;
+                Handle(_entries.FirstOrDefault(e =>
+                    string.Equals(e.RequestId, key, StringComparison.Ordinal)));
+            }
 
-                LookupEntry? entry;
-                if (long.TryParse(key, System.Globalization.NumberStyles.Integer,
-                        System.Globalization.CultureInfo.InvariantCulture, out var numeric))
-                    entry = _entries.FirstOrDefault(e => e.Id == numeric);
-                else
-                    entry = _entries.FirstOrDefault(e =>
-                        string.Equals(e.RequestId, key, StringComparison.Ordinal));
-
-                if (entry is null)
+            foreach (var numeric in numericIds ?? Array.Empty<long>())
+            {
+                if (numeric <= 0)
                     continue;
-
-                if (entry.Status == LookupStatus.Pending || entry.Result is null)
-                {
-                    if (entry.Status == LookupStatus.Pending)
-                        pending.Add(entry.RequestId);
-                    continue;
-                }
-
-                if (results.Count < Math.Max(1, maxResults) && seen.Add(entry.RequestId))
-                    results.Add(entry.Result.Clone());
-                else
-                    pending.Add(entry.RequestId);
+                Handle(_entries.FirstOrDefault(e => e.Id == numeric));
             }
         }
 
@@ -726,12 +738,19 @@ public sealed class LookupStore
     }
 
     /// <summary>Long-poll результата для телефона (LAN).</summary>
-    public async Task<LookupPollOutcome> WaitForResultsAsync(
+    public Task<LookupPollOutcome> WaitForResultsAsync(
         IReadOnlyList<string> ids,
+        TimeSpan wait,
+        CancellationToken cancellationToken = default) =>
+        WaitForResultsAsync(ids, Array.Empty<long>(), wait, cancellationToken);
+
+    internal async Task<LookupPollOutcome> WaitForResultsAsync(
+        IReadOnlyList<string> requestIds,
+        IReadOnlyList<long> numericIds,
         TimeSpan wait,
         CancellationToken cancellationToken = default)
     {
-        var outcome = Poll(ids);
+        var outcome = PollTargets(requestIds, numericIds);
         if (outcome.Results.Count > 0 || wait <= TimeSpan.Zero)
             return outcome;
 
@@ -746,7 +765,7 @@ public sealed class LookupStore
             var step = remaining < _options.PollStep ? remaining : _options.PollStep;
             await Task.Delay(step, cancellationToken).ConfigureAwait(false);
 
-            outcome = Poll(ids);
+            outcome = PollTargets(requestIds, numericIds);
             if (outcome.Results.Count > 0)
                 return outcome;
         }

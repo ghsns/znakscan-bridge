@@ -322,6 +322,216 @@ public sealed class UpdateInstallerTests
     }
 }
 
+public sealed class UpdateRollbackTests
+{
+    private const string UpdateUrl = "https://example.test/ZnakScanBridge.exe";
+
+    private sealed class FakeFeed : IUpdateFeed
+    {
+        public string Manifest { get; set; } = "";
+        public byte[] Payload { get; set; } = Array.Empty<byte>();
+
+        public Task<string> GetManifestAsync(CancellationToken ct) => Task.FromResult(Manifest);
+
+        public Task DownloadToAsync(string url, string destinationPath, CancellationToken ct)
+        {
+            File.WriteAllBytes(destinationPath, Payload);
+            return Task.CompletedTask;
+        }
+    }
+
+    private static UpdateServiceOptions Options(
+        TempDir dir,
+        FakeFeed feed,
+        string current,
+        TestClock? clock = null,
+        TimeSpan? confirmDelay = null) => new()
+        {
+            CurrentVersion = current,
+            TargetExePath = dir.Combine("ZnakScanBridge.exe"),
+            DownloadDirectory = dir.Combine("update"),
+            Feed = feed,
+            Activity = new TransferActivity(),
+            Enabled = false,
+            UpdatePublicKeyHex = TestUpdateSigning.PublicKeyHex,
+            Time = clock ?? TimeProvider.System,
+            ConfirmGoodDelay = confirmDelay ?? TimeSpan.FromSeconds(30),
+        };
+
+    private static async Task<(TempDir Dir, byte[] Payload, FakeFeed Feed)> ApplyUpdateAsync(string name)
+    {
+        var dir = new TempDir(name);
+        var payload = System.Text.Encoding.UTF8.GetBytes("new-bridge-binary-1.2.2");
+        var sha = TestFiles.Sha256Hex(payload);
+        var feed = new FakeFeed
+        {
+            Manifest = TestUpdateSigning.Manifest("1.2.2", UpdateUrl, sha),
+            Payload = payload,
+        };
+        File.WriteAllText(dir.Combine("ZnakScanBridge.exe"), "old-binary");
+
+        var clock = new TestClock();
+        var options = Options(dir, feed, "1.2.1", clock);
+        options = new UpdateServiceOptions
+        {
+            CurrentVersion = options.CurrentVersion,
+            TargetExePath = options.TargetExePath,
+            DownloadDirectory = options.DownloadDirectory,
+            Feed = options.Feed,
+            Activity = options.Activity,
+            Enabled = true,
+            UpdatePublicKeyHex = options.UpdatePublicKeyHex,
+            Time = options.Time,
+            ConfirmGoodDelay = options.ConfirmGoodDelay,
+        };
+
+        using var oldVersion = new UpdateService(options);
+        var state = await oldVersion.CheckNowAsync();
+        Assert.Equal(UpdateStatus.Ready, state.Status);
+        var applied = oldVersion.TryApplyOnExit(TimeSpan.Zero);
+        Assert.Equal(UpdateApplyStatus.Ok, applied.Status);
+        return (dir, payload, feed);
+    }
+
+    [Fact]
+    public async Task ApplyKeepsBackupAndMarkerUntilNewVersionConfirms()
+    {
+        var (dir, payload, feed) = await ApplyUpdateAsync("update-rollback-confirm");
+        using var _ = dir;
+
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        var backup = exe + ".old";
+        var marker = Path.Combine(dir.Combine("update"), UpdateDefaults.SwapMarkerFileName);
+
+        Assert.Equal(payload, File.ReadAllBytes(exe));
+        Assert.Equal("old-binary", File.ReadAllText(backup));
+        Assert.True(File.Exists(marker));
+
+        var clock = new TestClock();
+        var newOptions = Options(dir, feed, "1.2.2", clock);
+        using var newVersion = new UpdateService(newOptions);
+        newVersion.PrepareStartup();
+
+        Assert.False(newVersion.StartupRollbackApplied);
+        Assert.True(File.Exists(backup), "backup must survive until confirmation");
+        using (var doc = JsonDocument.Parse(File.ReadAllText(marker)))
+        {
+            Assert.True(doc.RootElement.TryGetProperty("startAttemptAt", out var started));
+            Assert.Equal(clock.UtcNow, started.GetDateTimeOffset());
+        }
+
+        Assert.True(newVersion.ConfirmGoodStartup());
+        Assert.False(File.Exists(backup));
+        Assert.False(File.Exists(marker));
+        Assert.Equal(payload, File.ReadAllBytes(exe));
+    }
+
+    [Fact]
+    public async Task UnconfirmedNewVersionIsRolledBackOnNextStart()
+    {
+        var (dir, _, feed) = await ApplyUpdateAsync("update-rollback-crash");
+        using var _ = dir;
+
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        var backup = exe + ".old";
+        var marker = Path.Combine(dir.Combine("update"), UpdateDefaults.SwapMarkerFileName);
+
+        // First start of the new version: records the attempt, not yet confirmed.
+        var clock = new TestClock();
+        using (var firstNew = new UpdateService(Options(dir, feed, "1.2.2", clock)))
+        {
+            firstNew.PrepareStartup();
+            Assert.False(firstNew.StartupRollbackApplied);
+            Assert.True(File.Exists(backup));
+            Assert.True(File.Exists(marker));
+        }
+
+        // Simulated crash before confirmation: the marker still has startAttemptAt.
+        clock.Advance(TimeSpan.FromSeconds(10));
+        using var secondNew = new UpdateService(Options(dir, feed, "1.2.2", clock));
+        secondNew.PrepareStartup();
+
+        Assert.True(secondNew.StartupRollbackApplied);
+        Assert.Equal("old-binary", File.ReadAllText(exe));
+        Assert.False(File.Exists(backup));
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public async Task MarkerWithoutStartAttempt_OlderThanGrace_RollsBack()
+    {
+        var (dir, _, feed) = await ApplyUpdateAsync("update-rollback-stale-marker");
+        using var dirScope = dir;
+
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        var backup = exe + ".old";
+        var marker = Path.Combine(dir.Combine("update"), UpdateDefaults.SwapMarkerFileName);
+        DateTimeOffset swappedAt;
+        using (var doc = JsonDocument.Parse(File.ReadAllText(marker)))
+        {
+            Assert.True(!doc.RootElement.TryGetProperty("startAttemptAt", out var started) ||
+                        started.ValueKind == JsonValueKind.Null);
+            swappedAt = doc.RootElement.GetProperty("appliedAt").GetDateTimeOffset();
+        }
+
+        var clock = new TestClock { UtcNow = swappedAt.AddSeconds(31) };
+        using var brokenNew = new UpdateService(Options(dir, feed, "1.2.2", clock));
+        brokenNew.PrepareStartup();
+
+        Assert.True(brokenNew.StartupRollbackApplied);
+        Assert.Equal("old-binary", File.ReadAllText(exe));
+        Assert.False(File.Exists(backup));
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public async Task MarkerWithoutStartAttempt_Fresh_IsFirstAttempt()
+    {
+        var (dir, payload, feed) = await ApplyUpdateAsync("update-rollback-fresh-marker");
+        using var dirScope = dir;
+
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        var backup = exe + ".old";
+        var marker = Path.Combine(dir.Combine("update"), UpdateDefaults.SwapMarkerFileName);
+        DateTimeOffset swappedAt;
+        using (var doc = JsonDocument.Parse(File.ReadAllText(marker)))
+        {
+            Assert.True(!doc.RootElement.TryGetProperty("startAttemptAt", out var started) ||
+                        started.ValueKind == JsonValueKind.Null);
+            swappedAt = doc.RootElement.GetProperty("appliedAt").GetDateTimeOffset();
+        }
+
+        var clock = new TestClock { UtcNow = swappedAt.AddSeconds(5) };
+        using var newVersion = new UpdateService(Options(dir, feed, "1.2.2", clock));
+        newVersion.PrepareStartup();
+
+        Assert.False(newVersion.StartupRollbackApplied);
+        Assert.Equal(payload, File.ReadAllBytes(exe));
+        Assert.True(File.Exists(backup));
+        using (var doc = JsonDocument.Parse(File.ReadAllText(marker)))
+        {
+            Assert.True(doc.RootElement.TryGetProperty("startAttemptAt", out var started));
+            Assert.Equal(clock.UtcNow, started.GetDateTimeOffset());
+        }
+    }
+
+    [Fact]
+    public void RestoreBackupWorksDirectly()
+    {
+        using var dir = new TempDir("update-restore-backup");
+        var exe = dir.Combine("ZnakScanBridge.exe");
+        File.WriteAllText(exe, "new-broken");
+        File.WriteAllText(exe + ".old", "old-good");
+
+        var result = UpdateInstaller.RestoreBackup(exe);
+
+        Assert.True(result.Ok, result.Message);
+        Assert.True(result.Restored);
+        Assert.Equal("old-good", File.ReadAllText(exe));
+        Assert.False(File.Exists(exe + ".old"));
+    }
+}
+
 public sealed class TransferActivityTests
 {
     [Fact]
@@ -358,18 +568,36 @@ public sealed class UpdateServiceTests
         public byte[] Payload { get; set; } = Array.Empty<byte>();
         public Exception? ManifestError { get; set; }
         public Exception? DownloadError { get; set; }
+        public int DownloadFailuresRemaining { get; set; }
+        public int ManifestCalls { get; private set; }
         public int DownloadCalls { get; private set; }
+        public TimeSpan ManifestDelay { get; set; } = TimeSpan.Zero;
+        public TimeSpan DownloadDelay { get; set; } = TimeSpan.Zero;
 
-        public Task<string> GetManifestAsync(CancellationToken ct) =>
-            ManifestError is null ? Task.FromResult(Manifest) : Task.FromException<string>(ManifestError);
+        public async Task<string> GetManifestAsync(CancellationToken ct)
+        {
+            ManifestCalls++;
+            if (ManifestDelay > TimeSpan.Zero)
+                await Task.Delay(ManifestDelay, ct);
+            if (ManifestError is not null)
+                throw ManifestError;
+            return Manifest;
+        }
 
-        public Task DownloadToAsync(string url, string destinationPath, CancellationToken ct)
+        public async Task DownloadToAsync(string url, string destinationPath, CancellationToken ct)
         {
             DownloadCalls++;
+            if (DownloadDelay > TimeSpan.Zero)
+                await Task.Delay(DownloadDelay, ct);
             if (DownloadError is not null)
-                return Task.FromException(DownloadError);
+                throw DownloadError;
+            if (DownloadFailuresRemaining > 0)
+            {
+                DownloadFailuresRemaining--;
+                File.WriteAllBytes(destinationPath, new byte[] { 1, 2, 3 });
+                throw new IOException("temporary download failure");
+            }
             File.WriteAllBytes(destinationPath, Payload);
-            return Task.CompletedTask;
         }
     }
 
@@ -442,6 +670,59 @@ public sealed class UpdateServiceTests
         var pending = File.ReadAllText(Path.Combine(dir.Combine("update"), "pending.json"));
         Assert.Contains("\"signature\"", pending);
         Assert.Contains("\"url\"", pending);
+    }
+
+    [Fact]
+    public async Task ConcurrentChecks_AreSerialized_AndOnlyOneDownloadHappens()
+    {
+        using var dir = new TempDir("update-service-concurrent");
+        var (payload, _) = BuildPayload();
+        var feed = new FakeFeed
+        {
+            Manifest = SignedManifest("1.2.2", payload),
+            Payload = payload,
+            ManifestDelay = TimeSpan.FromMilliseconds(50),
+            DownloadDelay = TimeSpan.FromMilliseconds(50),
+        };
+        var activity = new TransferActivity();
+        using var service = new UpdateService(Options(dir, feed, activity));
+
+        var tasks = Enumerable.Range(0, 4).Select(_ => service.CheckNowAsync()).ToArray();
+        var states = await Task.WhenAll(tasks);
+
+        Assert.All(states, s => Assert.Equal(UpdateStatus.Ready, s.Status));
+        Assert.Equal(1, feed.ManifestCalls);
+        Assert.Equal(1, feed.DownloadCalls);
+        var updateDir = dir.Combine("update");
+        Assert.Empty(Directory.GetFiles(updateDir, "*.part"));
+        Assert.Single(Directory.GetFiles(updateDir, "ZnakScanBridge-1.2.2.exe"));
+    }
+
+    [Fact]
+    public async Task ConcurrentCheck_AfterFailedAttempt_RetriesWithFreshTemp()
+    {
+        using var dir = new TempDir("update-service-concurrent-retry");
+        var (payload, _) = BuildPayload();
+        var feed = new FakeFeed
+        {
+            Manifest = SignedManifest("1.2.2", payload),
+            Payload = payload,
+            DownloadFailuresRemaining = 1,
+            DownloadDelay = TimeSpan.FromMilliseconds(40),
+        };
+        var activity = new TransferActivity();
+        using var service = new UpdateService(Options(dir, feed, activity));
+
+        var first = service.CheckNowAsync();
+        var second = service.CheckNowAsync();
+        var states = await Task.WhenAll(first, second);
+
+        Assert.Equal(UpdateStatus.Failed, states[0].Status);
+        Assert.Equal(UpdateStatus.Ready, states[1].Status);
+        Assert.Equal(2, feed.ManifestCalls);
+        Assert.Equal(2, feed.DownloadCalls);
+        Assert.Empty(Directory.GetFiles(dir.Combine("update"), "*.part"));
+        Assert.Equal(payload, File.ReadAllBytes(states[1].FilePath!));
     }
 
     [Fact]

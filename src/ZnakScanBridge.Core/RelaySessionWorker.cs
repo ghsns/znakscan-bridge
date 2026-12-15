@@ -238,10 +238,10 @@ public sealed class RelaySessionWorker : IDisposable
 
             var result = await PollWithTrafficAsync(client, session!, state.After, waitSeconds, ct)
                 .ConfigureAwait(false);
-            lock (_statusGate) _lastSuccessUtc = _time.GetUtcNow();
 
             if (result.Lost)
             {
+                lock (_statusGate) _lastSuccessUtc = _time.GetUtcNow();
                 _log.Warn($"Relay: часть сообщений сессии {ShortSid(Sid)} потеряна по TTL; курсор сброшен.");
                 _state.Update(st => st.After = null);
                 return false;
@@ -250,7 +250,7 @@ public sealed class RelaySessionWorker : IDisposable
             if (result.NoContent)
             {
                 var gotPeer = false;
-                if (!string.IsNullOrWhiteSpace(result.PeerPublicKey) &&
+                if (IsValidPeerKey(result.PeerPublicKey) &&
                     !string.Equals(state.PhonePublicKey, result.PeerPublicKey, StringComparison.Ordinal))
                 {
                     _state.Update(st =>
@@ -276,11 +276,12 @@ public sealed class RelaySessionWorker : IDisposable
                     SetStatus(RelayState.Connected, ConnectedDetail());
                 else
                     RefreshStatus();
+                lock (_statusGate) _lastSuccessUtc = _time.GetUtcNow();
                 return gotPeer;
             }
 
             var peerChanged = false;
-            if (!string.IsNullOrWhiteSpace(result.PeerPublicKey) &&
+            if (IsValidPeerKey(result.PeerPublicKey) &&
                 !string.Equals(state.PhonePublicKey, result.PeerPublicKey, StringComparison.Ordinal))
             {
                 _state.Update(st =>
@@ -370,6 +371,7 @@ public sealed class RelaySessionWorker : IDisposable
             else
                 RefreshStatus();
 
+            lock (_statusGate) _lastSuccessUtc = _time.GetUtcNow();
             if (processedAny || peerChanged || result.Messages.Count > 0)
                 TouchActivity();
             return processedAny || peerChanged || result.Messages.Count > 0;
@@ -379,6 +381,10 @@ public sealed class RelaySessionWorker : IDisposable
             _pollGate.Release();
         }
     }
+
+    private static bool IsValidPeerKey(string? peerPublicKey) =>
+        !string.IsNullOrWhiteSpace(peerPublicKey) &&
+        RelayCrypto.TryDecodePublicKey(peerPublicKey, out _);
 
     /// <summary>
     /// Encrypts and posts one package to this phone. Returns false on any recoverable
@@ -1002,7 +1008,13 @@ public sealed class RelaySessionWorker : IDisposable
         using var transfer = _activity.Track("relay-receive");
         var state = _state.Current;
         if (!RelayCrypto.TryDecodePublicKey(state.PhonePublicKey, out _))
-            return false;
+        {
+            // Permanently malformed peer identity: acknowledge and skip instead of
+            // aborting the poll forever on the same message.
+            _log.Warn($"Relay: нет корректного ключа телефона для результата {ShortId(message.Id)}; пропущен.");
+            _ops.Add("relay.error", "Некорректный ключ телефона", ok: false);
+            return true;
+        }
 
         if (message.Size > RelayCrypto.MaxPlainBytes)
         {
@@ -1018,17 +1030,16 @@ public sealed class RelaySessionWorker : IDisposable
             return true;
         }
 
-        var keys = DeriveKeys(session, state.PhonePublicKey!);
-        var aad = RelayCrypto.BuildAad(
-            message.V, message.Sid, message.Id, message.Type, message.From,
-            message.Ts, message.Size, message.AckOf);
-
         byte[] plain;
         try
         {
+            var keys = DeriveKeys(session, state.PhonePublicKey!);
+            var aad = RelayCrypto.BuildAad(
+                message.V, message.Sid, message.Id, message.Type, message.From,
+                message.Ts, message.Size, message.AckOf);
             plain = RelayCrypto.Decrypt(keys.PhoneToBridge, message.Nonce, message.Ct, aad);
         }
-        catch (CryptographicException)
+        catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException)
         {
             _log.Warn($"Relay: не удалось расшифровать результат {ShortId(message.Id)}; пропущен.");
             _ops.Add("relay.error", "Не удалось расшифровать результат", ok: false);
@@ -1040,7 +1051,7 @@ public sealed class RelaySessionWorker : IDisposable
         {
             payload = JsonSerializer.Deserialize<RelayResultPayload>(plain, JsonDefaults.Api);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
             _log.Warn($"Relay: результат {ShortId(message.Id)} не является JSON; пропущен.");
             _ops.Add("relay.error", "Некорректный результат из интернета", ok: false);
@@ -1059,7 +1070,7 @@ public sealed class RelaySessionWorker : IDisposable
         {
             data = DecodePayload(payload);
         }
-        catch (FormatException)
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
         {
             _log.Warn($"Relay: результат {ShortId(message.Id)} содержит некорректный base64; пропущен.");
             _ops.Add("relay.error", "Некорректный файл в результате", ok: false);

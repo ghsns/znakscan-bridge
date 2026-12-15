@@ -92,6 +92,7 @@ public enum ClaimStatus
     ClaimedByOther,
     Done,
     Missing,
+    Error,
 }
 
 public sealed record ClaimOutcome(ClaimStatus Status, PackageView? Task, string? Message = null);
@@ -105,6 +106,7 @@ public enum ReleaseStatus
     Missing,
     ResultReceived,
     NotOwner,
+    Error,
 }
 
 public sealed record ReleaseOutcome(
@@ -169,6 +171,8 @@ public sealed class TaskStoreOptions
 {
     public TimeSpan StableAge { get; init; } = TimeSpan.FromMilliseconds(1500);
     public TimeSpan ClaimTtl { get; init; } = TimeSpan.FromMinutes(10);
+    /// <summary>Short lease on a relay claim while the POST is in flight; released if the Bridge crashes.</summary>
+    public TimeSpan RelaySendLeaseTtl { get; init; } = TimeSpan.FromMinutes(2);
     public int MaxListed { get; init; } = 200;
     public int HashCacheLimit { get; init; } = 2000;
     /// <summary>Hard cap for any In file; larger files are moved to In\rejected without reading.</summary>

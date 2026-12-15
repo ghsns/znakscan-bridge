@@ -111,6 +111,39 @@ public sealed class PairingTicketTests
     }
 
     [Fact]
+    public async Task ConcurrentRedeem_OfTheSameTicket_AcceptsOnlyOne()
+    {
+        for (var round = 0; round < 100; round++)
+        {
+            using var ticket = new PairingTicket(autoRotate: false);
+            var value = ticket.Current;
+            using var barrier = new Barrier(2);
+            var results = new bool[2];
+            var statuses = new PairingTicketStatus[2];
+
+            var tasks = new[]
+            {
+                Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    results[0] = ticket.Redeem(value, out statuses[0]);
+                }),
+                Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    results[1] = ticket.Redeem(value, out statuses[1]);
+                }),
+            };
+            await Task.WhenAll(tasks);
+
+            Assert.Equal(1, results.Count(r => r));
+            var loser = results[0] ? 1 : 0;
+            Assert.Equal(PairingTicketStatus.Used, statuses[loser]);
+            Assert.NotEqual(value, ticket.Current);
+        }
+    }
+
+    [Fact]
     public void Timer_RotatesWithinLifetime()
     {
         using var ticket = new PairingTicket(TimeSpan.FromMilliseconds(150));

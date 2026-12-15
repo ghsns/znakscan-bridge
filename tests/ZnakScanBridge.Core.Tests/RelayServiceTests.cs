@@ -392,6 +392,49 @@ public sealed class RelayServiceTests
     }
 
     [Fact]
+    public async Task CrashDuringSendLease_IsReleasedOnRestart_AndPackageIsResent()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_crash_lease.json");
+        var session = f.Config.Current.RelaySessions[0];
+
+        // Simulate a crash after claiming the send lease but before the relay POST.
+        Assert.True(f.Tasks.TryClaimForRelay(task.Id, "relay:" + session.Sid,
+            "Телефон 1 (интернет)", TimeSpan.FromMinutes(2)));
+        Assert.Equal(PackageStatus.Claimed, f.Tasks.GetTaskView(task.Id)!.Status);
+        f.Relay.Dispose();
+
+        using var restarted = new RelayService(
+            f.Config, f.Tasks, f.Log, new OperationLog(),
+            f.Temp.Combine("relay-state.json"), _ => f.Fake);
+        Assert.Equal(PackageStatus.Pending, f.Tasks.GetTaskView(task.Id)!.Status);
+
+        restarted.QueuePendingTasks();
+        Assert.True(await restarted.SendNextTaskAsync(CancellationToken.None));
+        var posted = Assert.Single(f.Fake.Posted, e => e.Type == "task");
+        var view = f.Tasks.GetTaskView(task.Id)!;
+        Assert.Equal(PackageStatus.Claimed, view.Status);
+        Assert.Null(view.ClaimExpiresAt);
+        _ = posted;
+    }
+
+    [Fact]
+    public async Task SendFailure_ReleasesSendLeaseBackToPending()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_post_fail.json");
+        f.Fake.FailPost = true;
+
+        Assert.False(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+
+        var view = f.Tasks.GetTaskView(task.Id)!;
+        Assert.Equal(PackageStatus.Pending, view.Status);
+        Assert.Null(view.ClaimedBy);
+        Assert.Null(view.ClaimExpiresAt);
+        Assert.Empty(f.Fake.Posted);
+    }
+
+    [Fact]
     public async Task Release_AfterRelaySend_ReturnsPackageToPhone()
     {
         using var f = new Fixture();
@@ -596,6 +639,63 @@ public sealed class RelayServiceTests
         Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == id);
     }
 
+    [Fact]
+    public async Task MalformedResult_NonBase64_IsSkippedAckedAndCursorAdvances()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var session = f.Config.Current.RelaySessions[0];
+        var badId = RelayCrypto.NewUlid();
+        var ts = RelayCrypto.Timestamp(DateTimeOffset.UtcNow);
+        var malformed = new RelayMessage(2, badId, session.Sid, "result", "phone", ts,
+            "!!!not-base64!!!", "!!!not-base64!!!", 100, null);
+        f.Fake.Inbox.Enqueue(malformed);
+        // A valid progress message after the malformed one must still be handled.
+        var progress = f.PhoneMessage(RelayLicense.ProgressType,
+            Encoding.UTF8.GetBytes("{\"kind\":\"sync\"}"));
+        f.Fake.Inbox.Enqueue(progress);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Contains(badId, f.Relay.State.Processed);
+        Assert.Contains(progress.Id, f.Relay.State.Processed);
+        Assert.Equal(progress.Id, f.Relay.State.After);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == badId);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == progress.Id);
+    }
+
+    [Fact]
+    public async Task MalformedResult_InvalidJson_IsSkippedAcked()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var message = f.PhoneMessage("result", Encoding.UTF8.GetBytes("definitely not json"));
+        f.Fake.Inbox.Enqueue(message);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Contains(message.Id, f.Relay.State.Processed);
+        Assert.Equal(message.Id, f.Relay.State.After);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == message.Id);
+        Assert.Empty(Directory.GetFiles(f.OutDir));
+    }
+
+    [Fact]
+    public async Task InvalidPeerPublicKey_IsIgnoredAndDoesNotWedgePoll()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var original = f.Relay.State.PhonePublicKey;
+        f.Fake.PeerPublicKey = "not-a-valid-p256-key";
+
+        Assert.False(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Equal(original, f.Relay.State.PhonePublicKey);
+        Assert.NotEqual(default, f.Relay.State.PhonePublicKey);
+        var lastSuccess = f.Relay.Phones.Single().Status;
+        Assert.Equal(RelayState.Connected, lastSuccess.State);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -721,6 +821,7 @@ public sealed class RelayServiceTests
     {
         public string? PeerPublicKey { get; set; }
         public bool NoContentWithPeer { get; set; }
+        public bool FailPost { get; set; }
         public List<RelayEnvelope> Posted { get; } = new();
         public Queue<RelayMessage> Inbox { get; } = new();
         public RelayCreatedSession? Created { get; private set; }
@@ -763,6 +864,8 @@ public sealed class RelayServiceTests
 
         public Task PostMessageAsync(string sid, string token, RelayEnvelope envelope, CancellationToken ct)
         {
+            if (FailPost)
+                return Task.FromException(new IOException("send failed"));
             Posted.Add(envelope);
             return Task.CompletedTask;
         }

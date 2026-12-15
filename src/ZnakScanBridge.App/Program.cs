@@ -94,7 +94,17 @@ internal static class Program
         try
         {
             var location = AppBootstrap.ResolveDataLocation(cli);
-            var config = new ConfigStore(location.ConfigPath).Load();
+            var (store, config) = LoadConfigForCli(location);
+            if (SecretProtector.IsProtected(config.ScanApiKey) ||
+                !TokenGenerator.IsWellFormed(config.ScanApiKey))
+            {
+                var detail = store.Warnings.Count > 0 ? " " + string.Join(" ", store.Warnings) : "";
+                var message = "1С: ключ скана недоступен для этого профиля Windows." + detail;
+                stderr.WriteLine(message);
+                LogLifecycle(message);
+                return 2;
+            }
+
             var port = cli.Port ?? config.Port;
 
             var result = ScanSettingsExport.Write(
@@ -119,11 +129,45 @@ internal static class Program
         }
     }
 
+    /// <summary>
+    /// One-shot CLI config access: an existing config is loaded strictly read-only
+    /// with automatic DPAPI scope detection (CurrentUser vs LocalMachine), so a
+    /// service config is never re-encrypted/wiped by a user-scoped CLI process.
+    /// Only a missing config is initialized and saved once with the right scope.
+    /// </summary>
+    private static (ConfigStore Store, AppConfig Config) LoadConfigForCli(DataDirectoryLocation location)
+    {
+        var scope = ConfigStore.ResolveScopeForPath(location.ConfigPath);
+        var store = new ConfigStore(location.ConfigPath, null, scope);
+        if (File.Exists(location.ConfigPath))
+        {
+            var config = store.LoadReadOnly();
+            return (store, config);
+        }
+
+        var fresh = store.Load();
+        store.Save();
+        return (store, fresh);
+    }
+
     private static int ShowScanKey(CliOptions cli)
-    {        try
+    {
+        try
         {
             var location = AppBootstrap.ResolveDataLocation(cli);
-            var config = new ConfigStore(location.ConfigPath).Load();
+            var (store, config) = LoadConfigForCli(location);
+            if (SecretProtector.IsProtected(config.ScanApiKey) ||
+                !TokenGenerator.IsWellFormed(config.ScanApiKey))
+            {
+                var detail = store.Warnings.Count > 0 ? "\n\n" + string.Join("\n", store.Warnings) : "";
+                MessageBox.Show(
+                    "Ключ скана недоступен для этого профиля Windows." + detail,
+                    AppInfo.Title + " — ключ скана",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return 2;
+            }
+
             MessageBox.Show(
                 "Ключ для обработки 1С (заголовок X-Scan-Key):\n\n" + config.ScanApiKey +
                 "\n\nАдрес: http://127.0.0.1:" + config.Port +
@@ -158,7 +202,8 @@ internal static class Program
         {
             try
             {
-                config = new ConfigStore(location.ConfigPath).Load();
+                var (_, loaded) = LoadConfigForCli(location);
+                config = loaded;
             }
             catch (Exception ex)
             {
@@ -289,6 +334,12 @@ internal static class Program
 
             Console.WriteLine($"{AppInfo.Title} {AppInfo.Version} — headless");
             using var app = new AppBootstrap(cli);
+            if (app.Updates.StartupRollbackApplied)
+            {
+                Console.WriteLine("Обновления: восстановлена предыдущая версия exe; перезапустите программу.");
+                return 3;
+            }
+
             Console.WriteLine($"In: {app.Config.Current.InDir}");
             Console.WriteLine($"Out: {app.Config.Current.OutDir}");
             Console.WriteLine($"Port: {app.Config.Current.Port}");
@@ -336,6 +387,12 @@ internal static class Program
             using var showEvent = new EventWaitHandle(
                 false, EventResetMode.AutoReset, SingleInstanceGuard.ShowEventName(location.DataDir));
             using var app = new AppBootstrap(cli);
+            if (app.Updates.StartupRollbackApplied)
+            {
+                LogLifecycle("Обновления: новая версия не подтвердила запуск; восстановлена предыдущая версия, перезапуск.");
+                RestartAfterUpdate(RestartArguments(), app.Errors, afterUpdate: false);
+                return 0;
+            }
 
             TaskScheduler.UnobservedTaskException += (_, e) =>
             {

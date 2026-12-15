@@ -13,6 +13,7 @@ public sealed class ConfigStore
     private readonly string? _defaultRoot;
     private readonly bool _defaultRelayEnabled;
     private readonly DpapiScope _secretScope;
+    private DpapiScope _effectiveScope;
     private AppConfig _config = new();
     private bool _loaded;
 
@@ -32,6 +33,7 @@ public sealed class ConfigStore
     {
         _defaultRoot = string.IsNullOrWhiteSpace(defaultRoot) ? null : Path.GetFullPath(defaultRoot);
         _secretScope = secretScope;
+        _effectiveScope = secretScope;
         _defaultRelayEnabled = defaultRelayEnabled;
         ConfigPath = string.IsNullOrWhiteSpace(configPath)
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZnakScanBridge", "config.json")
@@ -55,14 +57,28 @@ public sealed class ConfigStore
 
     public event Action<AppConfig>? Changed;
 
-    public AppConfig Load()
+    /// <summary>
+    /// Loads the config WITHOUT writing anything to disk. Use this to persist an
+    /// explicit change (mutations already call <see cref="Update"/>). A fresh or
+    /// migrated config is written explicitly with <see cref="Save"/> by the app.
+    /// </summary>
+    public AppConfig Load() => LoadCore(readOnly: false);
+
+    /// <summary>
+    /// Strictly read-only load for one-shot CLI commands: never creates folders or
+    /// config files, never renames a corrupt config and never re-encrypts secrets.
+    /// </summary>
+    public AppConfig LoadReadOnly() => LoadCore(readOnly: true);
+
+    private AppConfig LoadCore(bool readOnly)
     {
         lock (_gate)
         {
             if (_loaded)
                 return _config.Clone();
 
-            Directory.CreateDirectory(BaseDir);
+            if (!readOnly)
+                Directory.CreateDirectory(BaseDir);
             _warnings.Clear();
 
             var config = AppConfig.CreateDefault(_defaultRoot, _defaultRelayEnabled);
@@ -82,31 +98,77 @@ public sealed class ConfigStore
                 }
                 catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
                 {
-                    var backup = Path.Combine(
-                        BaseDir,
-                        $"config.bad-{DateTime.Now:yyyyMMdd-HHmmss}.json");
-                    TryMove(ConfigPath, backup);
-                    _warnings.Add($"Файл настроек повреждён ({ex.Message}). Создан новый; старый сохранён как {Path.GetFileName(backup)}.");
+                    if (readOnly)
+                    {
+                        _warnings.Add($"Файл настроек повреждён ({ex.Message}); используется конфигурация по умолчанию без записи на диск.");
+                    }
+                    else
+                    {
+                        var backup = Path.Combine(
+                            BaseDir,
+                            $"config.bad-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+                        TryMove(ConfigPath, backup);
+                        _warnings.Add($"Файл настроек повреждён ({ex.Message}). Создан новый; старый сохранён как {Path.GetFileName(backup)}.");
+                    }
                 }
             }
 
             UnprotectSecrets(config, _secretScope);
-            Normalize(config);
+            Normalize(config, createDirectories: !readOnly);
             _config = config;
             _loaded = true;
             CreatedNew = created;
+            return _config.Clone();
+        }
+    }
 
+    /// <summary>
+    /// Explicit persist of the in-memory config (used on app startup for a fresh or
+    /// normalized config). Failures are reported through <see cref="Warnings"/>.
+    /// </summary>
+    public bool Save()
+    {
+        lock (_gate)
+        {
+            EnsureLoadedLocked();
             try
             {
                 SaveLocked();
+                return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 _warnings.Add($"Не удалось сохранить настройки: {ex.Message}");
+                return false;
             }
-
-            return _config.Clone();
         }
+    }
+
+    /// <summary>
+    /// Initial DPAPI scope from the config location: the service's ProgramData
+    /// folder is LocalMachine, everything else starts as CurrentUser. A blob protected
+    /// with the other scope is still recognized and decrypted by trial on load.
+    /// </summary>
+    public static DpapiScope ResolveScopeForPath(string? configPath)
+    {
+        if (string.IsNullOrWhiteSpace(configPath))
+            return DpapiScope.CurrentUser;
+        try
+        {
+            var full = Path.GetFullPath(configPath);
+            var serviceDir = Path.GetFullPath(ServiceLayout.DefaultDataDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (full.Equals(serviceDir, StringComparison.OrdinalIgnoreCase) ||
+                full.StartsWith(serviceDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                full.StartsWith(serviceDir + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return DpapiScope.LocalMachine;
+        }
+        catch
+        {
+            // fall through
+        }
+
+        return DpapiScope.CurrentUser;
     }
 
     public AppConfig Update(Action<AppConfig> mutate)
@@ -370,7 +432,7 @@ public sealed class ConfigStore
         // Secrets are encrypted on disk (DPAPI; the service uses LocalMachine) but
         // stay plain in memory.
         var stored = _config.Clone();
-        ProtectSecrets(stored, _secretScope);
+        ProtectSecrets(stored, _effectiveScope);
         var json = JsonSerializer.Serialize(stored, JsonDefaults.Config);
         var tmp = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
         File.WriteAllText(tmp, json);
@@ -401,98 +463,125 @@ public sealed class ConfigStore
     }
 
     /// <summary>
-    /// Decrypts DPAPI values. Plain legacy values pass through, so an old config is
-    /// read as is and encrypted on the next save. A secret from another machine or
-    /// user cannot be decrypted: it is cleared with a clear warning and regenerated.
+    /// Decrypts DPAPI values, trying the opposite DPAPI scope once if the first
+    /// fails (a service config read by a user process is LocalMachine-protected).
+    /// Plain legacy values pass through. A value that still cannot be decrypted is
+    /// KEPT unchanged (protected) with a warning: the config is never silently
+    /// cleared or regenerated, so another process/scope can still read it later.
     /// </summary>
     private void UnprotectSecrets(AppConfig c, DpapiScope scope)
     {
+        _ = scope;
         if (SecretProtector.IsProtected(c.ScanApiKey))
         {
-            if (SecretProtector.TryUnprotect(c.ScanApiKey, out var scanKey, out var error, scope))
+            if (TryUnprotectWithFallback(c.ScanApiKey, out var scanKey, out var error))
             {
                 c.ScanApiKey = scanKey;
             }
             else
             {
-                c.ScanApiKey = "";
                 _warnings.Add($"Ключ скана зашифрован для другого пользователя или компьютера ({error}). " +
-                              "Сгенерирован новый — обработку 1С нужно настроить заново.");
+                              "Сохранён без изменений; для этого профиля ключ недоступен.");
             }
         }
 
         if (SecretProtector.IsProtected(c.RelayDeviceSecret))
         {
-            if (SecretProtector.TryUnprotect(c.RelayDeviceSecret, out var secret, out var error, scope))
+            if (TryUnprotectWithFallback(c.RelayDeviceSecret, out var secret, out var error))
             {
                 c.RelayDeviceSecret = secret;
             }
             else
             {
-                c.RelayDeviceSecret = "";
                 _warnings.Add($"Секрет relay зашифрован для другого пользователя или компьютера ({error}). " +
-                              "Будет создан новый при включении интернет-режима.");
+                              "Сохранён без изменений.");
             }
         }
 
         if (!string.IsNullOrWhiteSpace(c.ErrorReportKey) &&
             SecretProtector.IsProtected(c.ErrorReportKey))
         {
-            if (SecretProtector.TryUnprotect(c.ErrorReportKey, out var errorKey, out _, scope))
+            if (TryUnprotectWithFallback(c.ErrorReportKey, out var errorKey, out var error))
                 c.ErrorReportKey = errorKey;
             else
-                c.ErrorReportKey = "";
+                _warnings.Add("Ключ отчётов об ошибках не расшифрован (" + error + "); сохранён без изменений.");
         }
 
         if (!string.IsNullOrWhiteSpace(c.SupportReportKey) &&
             SecretProtector.IsProtected(c.SupportReportKey))
         {
-            if (SecretProtector.TryUnprotect(c.SupportReportKey, out var supportKey, out _, scope))
+            if (TryUnprotectWithFallback(c.SupportReportKey, out var supportKey, out var error))
                 c.SupportReportKey = supportKey;
             else
-                c.SupportReportKey = "";
+                _warnings.Add("Ключ ручных отчётов не расшифрован (" + error + "); сохранён без изменений.");
         }
 
         c.RelaySessions ??= new List<RelaySession>();
         foreach (var session in c.RelaySessions)
         {
             if (session is not null)
-                UnprotectRelaySession(session, scope);
+                UnprotectRelaySession(session);
         }
 
         if (c.RelaySession is { } legacy)
-            UnprotectRelaySession(legacy, scope);
+            UnprotectRelaySession(legacy);
     }
 
-    private void UnprotectRelaySession(RelaySession session, DpapiScope scope)
+    private bool TryUnprotectWithFallback(string stored, out string plain, out string? error)
+    {
+        if (SecretProtector.TryUnprotect(stored, out plain, out error, _effectiveScope))
+            return true;
+
+        var alternate = _effectiveScope == DpapiScope.CurrentUser
+            ? DpapiScope.LocalMachine
+            : DpapiScope.CurrentUser;
+        if (SecretProtector.TryUnprotect(stored, out var alternatePlain, out _, alternate))
+        {
+            _effectiveScope = alternate;
+            plain = alternatePlain;
+            return true;
+        }
+
+        plain = stored;
+        return false;
+    }
+
+    private void UnprotectRelaySession(RelaySession session)
     {
         var broken = false;
+        var error = "";
         if (SecretProtector.IsProtected(session.Token))
         {
-            if (SecretProtector.TryUnprotect(session.Token, out var token, out _, scope))
+            if (TryUnprotectWithFallback(session.Token, out var token, out var tokenError))
                 session.Token = token;
             else
+            {
                 broken = true;
+                error = tokenError ?? "";
+            }
         }
 
         if (SecretProtector.IsProtected(session.PrivateKey))
         {
-            if (SecretProtector.TryUnprotect(session.PrivateKey, out var key, out _, scope))
+            if (TryUnprotectWithFallback(session.PrivateKey, out var key, out var keyError))
                 session.PrivateKey = key;
             else
+            {
                 broken = true;
+                error = keyError ?? "";
+            }
         }
 
         if (broken)
         {
-            session.Token = "";
-            session.PrivateKey = "";
-            _warnings.Add("Ключи relay-сессии зашифрованы для другого пользователя или компьютера; " +
-                          "сессия будет создана новая (нужно сопряжение телефона).");
+            // Leave the protected strings in place: a save must not destroy them
+            // and a later run with the right Windows account/scope can still read.
+            _warnings.Add("Ключи relay-сессии зашифрованы для другого пользователя или компьютера" +
+                          (error.Length > 0 ? $" ({error})" : "") + "; сохранены без изменений.");
         }
     }
 
-    private void Normalize(AppConfig c)
+    private void Normalize(AppConfig c, bool createDirectories = true)
     {
         // v1 -> v2: relay/internet-mode settings. Unknown JSON fields are ignored,
         // so an old config simply keeps the defaults below.
@@ -520,9 +609,12 @@ public sealed class ConfigStore
         if (string.Equals(c.OutDir, c.ProcessedDir, StringComparison.OrdinalIgnoreCase))
             c.ProcessedDir = Path.Combine(Path.GetDirectoryName(c.OutDir) ?? fallbackRoot, "Processed");
 
-        EnsureDir(c.InDir, "In");
-        EnsureDir(c.OutDir, "Out");
-        EnsureDir(c.ProcessedDir, "Processed");
+        if (createDirectories)
+        {
+            EnsureDir(c.InDir, "In");
+            EnsureDir(c.OutDir, "Out");
+            EnsureDir(c.ProcessedDir, "Processed");
+        }
 
         if (c.Port is < 1024 or > 65535)
         {
@@ -545,7 +637,7 @@ public sealed class ConfigStore
             .Take(16)
             .ToList();
 
-        if (!TokenGenerator.IsWellFormed(c.ScanApiKey))
+        if (!SecretProtector.IsProtected(c.ScanApiKey) && !TokenGenerator.IsWellFormed(c.ScanApiKey))
         {
             c.ScanApiKey = TokenGenerator.Create();
             _warnings.Add("Ключ локальной очереди сканов создан/обновлён (X-Scan-Key для 1С).");
@@ -572,6 +664,7 @@ public sealed class ConfigStore
         // mode actually starts (it only feeds the relay pseudonym). Keeping it
         // empty until then lets /scan/info tell a configured Bridge from a fresh one.
         if (!string.IsNullOrWhiteSpace(c.RelayDeviceSecret) &&
+            !SecretProtector.IsProtected(c.RelayDeviceSecret) &&
             !RelayCrypto.TryDecodeSecret(c.RelayDeviceSecret, out _))
             c.RelayDeviceSecret = "";
 
@@ -604,9 +697,11 @@ public sealed class ConfigStore
             s.Sas ??= "";
             s.Name ??= "";
             var sidOk = s.Sid.Length == 32 && s.Sid.All(Uri.IsHexDigit);
-            var tokenOk = !string.IsNullOrWhiteSpace(s.Token) && s.Token.StartsWith("v2.", StringComparison.Ordinal);
+            var tokenOk = SecretProtector.IsProtected(s.Token) ||
+                          (!string.IsNullOrWhiteSpace(s.Token) && s.Token.StartsWith("v2.", StringComparison.Ordinal));
             var pubOk = RelayCrypto.TryDecodePublicKey(s.PublicKey, out _);
-            var privOk = RelayCrypto.TryDecodePrivateKey(s.PrivateKey, out _);
+            var privOk = SecretProtector.IsProtected(s.PrivateKey) ||
+                         RelayCrypto.TryDecodePrivateKey(s.PrivateKey, out _);
             if (!sidOk || !tokenOk || !pubOk || !privOk)
             {
                 dropped++;

@@ -179,6 +179,56 @@ public sealed class TaskStoreTests
     }
 
     [Fact]
+    public void RelaySendLease_IsShortLived_ReleasedOnStartup_AndConfirmedAfterSend()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task011.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+
+        Assert.True(f.Store.TryClaimForRelay(id, "relay:sid1", "Телефон 1 (интернет)",
+            TimeSpan.FromMinutes(2)));
+        var leased = f.Store.GetTaskView(id)!;
+        Assert.Equal(PackageStatus.Claimed, leased.Status);
+        Assert.NotNull(leased.ClaimExpiresAt);
+        Assert.Contains("relaySendStartedAt", File.ReadAllText(f.Temp.Combine("state.json")));
+
+        // Simulate a crash/restart while the lease is still in the future.
+        var restarted = new TaskStore(f.In, f.Out, f.Processed, f.Temp.Combine("state.json"),
+            new TaskStoreOptions { StableAge = TimeSpan.Zero }, f.Clock);
+        Assert.Equal(PackageStatus.Claimed, restarted.GetTaskView(id)!.Status);
+        Assert.Equal(1, restarted.ReconcileInterruptedRelaySends());
+        var pending = restarted.GetTaskView(id)!;
+        Assert.Equal(PackageStatus.Pending, pending.Status);
+        Assert.Null(pending.ClaimedBy);
+        Assert.Null(pending.ClaimExpiresAt);
+
+        // A confirmed send becomes a permanent claim: no TTL, never reconciled.
+        Assert.True(restarted.TryClaimForRelay(id, "relay:sid1", "Телефон 1 (интернет)",
+            TimeSpan.FromMinutes(2)));
+        Assert.True(restarted.ConfirmRelaySend(id, "relay:sid1"));
+        Assert.Null(restarted.GetTaskView(id)!.ClaimExpiresAt);
+        f.Clock.Advance(TimeSpan.FromHours(3));
+        Assert.Equal(0, restarted.ReconcileInterruptedRelaySends());
+        Assert.Equal(PackageStatus.Claimed, restarted.GetTaskView(id)!.Status);
+    }
+
+    [Fact]
+    public void RelaySendLease_ExpiresByTtl_WhenNotReconciled()
+    {
+        using var f = new Fixture();
+        f.WriteTask("task012.csv");
+        var id = f.Store.GetTasks(PackageStatus.Pending).Single().Id;
+        Assert.True(f.Store.TryClaimForRelay(id, "relay:sid2", "Телефон 2 (интернет)",
+            TimeSpan.FromMinutes(2)));
+
+        f.Clock.Advance(TimeSpan.FromMinutes(3));
+
+        var view = f.Store.GetTaskView(id)!;
+        Assert.Equal(PackageStatus.Pending, view.Status);
+        Assert.Null(view.ClaimedBy);
+    }
+
+    [Fact]
     public void Release_RemovesClaim_AndAllowsAnotherDevice()
     {
         using var f = new Fixture();

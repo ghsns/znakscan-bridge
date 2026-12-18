@@ -449,7 +449,7 @@ public sealed class ScanTaskApiTests : IDisposable
     [Fact]
     public async Task Task_UnsupportedType_Returns400()
     {
-        var response = await PostTaskAsync(new { type = "task", request_id = "УПД-1" });
+        var response = await PostTaskAsync(new { type = "other", request_id = "УПД-1" });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         using var doc = await JsonAsync(response);
         Assert.Equal("unsupported_type", doc.RootElement.GetProperty("error").GetString());

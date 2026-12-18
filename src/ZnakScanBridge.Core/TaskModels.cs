@@ -23,7 +23,8 @@ public sealed record PackageView(
     DateTimeOffset? ConsumedAt = null,
     string? ResultById = null,
     string? ResultByName = null,
-    DateTimeOffset? ResultAt = null);
+    DateTimeOffset? ResultAt = null,
+    string? Scenario = null);
 
 /// <summary>
 /// Status of a collect request as seen by 1С through <c>GET /scan/task?request_id=…</c>.
@@ -53,7 +54,9 @@ public sealed record CollectSnapshot(
     long ResultSize,
     string? ResultSha256,
     /// <summary>Absolute path in Out; the HTTP layer does not expose it, it only reads the file.</summary>
-    string? ResultPath);
+    string? ResultPath,
+    string? Kind = null,
+    string? Scenario = null);
 
 /// <summary>Who took the request or sent the result: id, human name, when. No tokens.</summary>
 public sealed record PhoneRef(string? Id, string? Name, DateTimeOffset? At);

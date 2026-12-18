@@ -143,6 +143,37 @@ public sealed class MultiPhoneRelayTests
     }
 
     [Fact]
+    public async Task HttpTask_IsSentWithContentMetadataAndScenario()
+    {
+        using var f = new Fixture();
+        var a = await f.Relay.AddPhoneAsync("Приёмка");
+        var phone = f.Join(a.Sid);
+        await f.Relay.PollOnceAsync(a.Sid, CancellationToken.None);
+
+        const string content = "doc;code;qty\nDOC-HTTP;0104;1\n";
+        const string file = "accept_http_1.csv";
+        await File.WriteAllTextAsync(Path.Combine(f.InDir, file), content, new UTF8Encoding(false));
+        var view = f.Tasks.TryRegisterHttpTaskFile(file, "REQ-HTTP-1", "Приёмка по УПД", "receiving");
+        Assert.NotNull(view);
+
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        var post = Assert.Single(f.Fake.AllTaskPosts());
+        var payload = f.DecryptTask(post.Sid, phone, post.Envelope);
+
+        Assert.Null(payload.Kind);
+        Assert.Equal("REQ-HTTP-1", payload.RequestId);
+        Assert.Equal("Приёмка по УПД", payload.Title);
+        Assert.Equal("receiving", payload.Scenario);
+        Assert.Equal(file, payload.TaskName);
+        Assert.Equal("text/csv; charset=utf-8", payload.ContentType);
+
+        var bytes = Convert.FromBase64String(payload.DataBase64);
+        Assert.Equal(Encoding.UTF8.GetBytes(content), bytes);
+        Assert.Equal(bytes.Length, payload.Size);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), payload.Sha256);
+    }
+
+    [Fact]
     public async Task ReleaseAfterClaim_ReturnsPackageToThePool()
     {
         using var f = new Fixture();

@@ -433,8 +433,11 @@ public sealed class RelaySessionWorker : IDisposable
             Sha256 = isCollect ? "" : Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant(),
             DataBase64 = isCollect ? "" : Convert.ToBase64String(data),
             Kind = isCollect ? TaskKind.Collect : null,
-            RequestId = isCollect ? task.RequestId : null,
-            Title = isCollect ? task.Title : null,
+            // HTTP type=task carries request_id/title/scenario alongside the file
+            // content; ordinary file tasks have them null and keep the old shape.
+            RequestId = task.RequestId,
+            Title = task.Title,
+            Scenario = task.Scenario,
         };
         var plain = JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api);
 

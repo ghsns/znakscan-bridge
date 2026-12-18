@@ -23,6 +23,8 @@ public sealed class FileNamesTests
     [InlineData("инвентаризация_8.json", true)]
     [InlineData("returns_2.json", true)]
     [InlineData("возвраты_9.csv", true)]
+    [InlineData("pick_10.csv", true)]
+    [InlineData("PICK_11.json", true)]
     [InlineData("other.csv", false)]
     [InlineData("УПД-123.csv", false)]
     [InlineData("result.csv", false)]

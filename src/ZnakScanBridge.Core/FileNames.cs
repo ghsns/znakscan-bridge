@@ -14,6 +14,7 @@ public static class FileNames
         "ship_", "отгрузка_",
         "invent_", "инвентаризация_",
         "returns_", "возвраты_",
+        "pick_",
     };
 
     /// <summary>

@@ -2178,19 +2178,22 @@ public sealed class BridgeServer : IDisposable
         !string.IsNullOrWhiteSpace(uri.Host);
 
     /// <summary>
-    /// Creates a collect task over HTTP for a remote phone: writes exactly the same
-    /// JSON file into In that 1С can drop by hand, so the file channel and the relay
-    /// see one and the same package.
+    /// Creates a task over HTTP for a remote phone. <c>type=collect</c> (or no type)
+    /// writes the meta-only collect JSON; <c>type=task</c> writes the received file
+    /// into the internal In, so the file channel and the relay see the same package.
     /// </summary>
     private async Task HandleScanTaskPostAsync(HttpListenerContext context, string ip)
     {
+        // A type=task body is JSON: escaping quotes/newlines doubles the size, so
+        // the HTTP limit is larger than the decoded content limit (checked below).
+        var maxBody = _options.MaxUploadBytes * 2 + 256 * 1024;
         byte[] body;
         try
         {
             body = await MultipartFormParser.ReadBodyAsync(
                 context.Request.InputStream,
                 context.Request.ContentLength64,
-                CollectTask.MaxBytes).ConfigureAwait(false);
+                maxBody).ConfigureAwait(false);
         }
         catch (MultipartLimitException)
         {
@@ -2198,8 +2201,8 @@ public sealed class BridgeServer : IDisposable
             {
                 ok = false,
                 error = "payload_too_large",
-                limit_bytes = CollectTask.MaxBytes,
-                detail = "a collect request must be <= 64 KB",
+                limit_bytes = _options.MaxUploadBytes,
+                detail = "a task request is too large",
             }).ConfigureAwait(false);
             return;
         }
@@ -2213,6 +2216,11 @@ public sealed class BridgeServer : IDisposable
         string? type = null;
         string? rawRequestId = null;
         string? rawTitle = null;
+        string? rawScenario = null;
+        string? rawFileName = null;
+        string? rawContent = null;
+        string? rawContentType = null;
+        var isTask = false;
         try
         {
             using var doc = JsonDocument.Parse(TrimBom(body));
@@ -2232,12 +2240,35 @@ public sealed class BridgeServer : IDisposable
                     {
                         ok = false,
                         error = "unsupported_type",
-                        detail = "type must be \"collect\"",
+                        detail = "type must be \"collect\" or \"task\"",
                     }).ConfigureAwait(false);
                     return;
                 }
 
                 type = typeElement.GetString();
+            }
+
+            if (type is not null)
+            {
+                var trimmedType = type.Trim();
+                if (string.Equals(trimmedType, CollectTask.TypeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    isTask = false;
+                }
+                else if (string.Equals(trimmedType, TaskKind.Task, StringComparison.OrdinalIgnoreCase))
+                {
+                    isTask = true;
+                }
+                else
+                {
+                    await WriteJsonAsync(context, 400, new
+                    {
+                        ok = false,
+                        error = "unsupported_type",
+                        detail = "type must be \"collect\" or \"task\"",
+                    }).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (root.TryGetProperty("request_id", out var idElement) &&
@@ -2277,6 +2308,77 @@ public sealed class BridgeServer : IDisposable
 
                 rawTitle = titleElement.GetString();
             }
+
+            if (isTask)
+            {
+                if (root.TryGetProperty("scenario", out var scenarioElement) &&
+                    scenarioElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                {
+                    if (scenarioElement.ValueKind != JsonValueKind.String)
+                    {
+                        await WriteJsonAsync(context, 400, new
+                        {
+                            ok = false,
+                            error = "bad_scenario",
+                            detail = "scenario must be a string",
+                        }).ConfigureAwait(false);
+                        return;
+                    }
+
+                    rawScenario = scenarioElement.GetString();
+                }
+
+                if (root.TryGetProperty("file_name", out var fileNameElement) &&
+                    fileNameElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                {
+                    if (fileNameElement.ValueKind != JsonValueKind.String)
+                    {
+                        await WriteJsonAsync(context, 400, new
+                        {
+                            ok = false,
+                            error = "bad_file_name",
+                            detail = "file_name must be a string",
+                        }).ConfigureAwait(false);
+                        return;
+                    }
+
+                    rawFileName = fileNameElement.GetString();
+                }
+
+                if (root.TryGetProperty("content_type", out var contentTypeElement) &&
+                    contentTypeElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                {
+                    if (contentTypeElement.ValueKind != JsonValueKind.String)
+                    {
+                        await WriteJsonAsync(context, 400, new
+                        {
+                            ok = false,
+                            error = "bad_content_type",
+                            detail = "content_type must be a string",
+                        }).ConfigureAwait(false);
+                        return;
+                    }
+
+                    rawContentType = contentTypeElement.GetString();
+                }
+
+                if (root.TryGetProperty("content", out var contentElement) &&
+                    contentElement.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                {
+                    if (contentElement.ValueKind != JsonValueKind.String)
+                    {
+                        await WriteJsonAsync(context, 400, new
+                        {
+                            ok = false,
+                            error = "bad_content",
+                            detail = "content must be a string",
+                        }).ConfigureAwait(false);
+                        return;
+                    }
+
+                    rawContent = contentElement.GetString();
+                }
+            }
         }
         catch (JsonException)
         {
@@ -2284,14 +2386,14 @@ public sealed class BridgeServer : IDisposable
             return;
         }
 
-        if (type is not null &&
-            !string.Equals(type.Trim(), CollectTask.TypeName, StringComparison.OrdinalIgnoreCase))
+        if (!isTask && body.Length > CollectTask.MaxBytes)
         {
-            await WriteJsonAsync(context, 400, new
+            await WriteJsonAsync(context, 413, new
             {
                 ok = false,
-                error = "unsupported_type",
-                detail = "only \"collect\" is supported",
+                error = "payload_too_large",
+                limit_bytes = CollectTask.MaxBytes,
+                detail = "a collect request must be <= 64 KB",
             }).ConfigureAwait(false);
             return;
         }
@@ -2343,8 +2445,15 @@ public sealed class BridgeServer : IDisposable
             title = full;
         }
 
+        if (isTask)
+        {
+            await HandleHttpTaskCreateAsync(context, ip, requestId, title,
+                rawScenario, rawFileName, rawContent, rawContentType).ConfigureAwait(false);
+            return;
+        }
+
         // Duplicate before writing: the answer carries the package 1С should poll.
-        var active = _tasks.FindActiveCollect(requestId);
+        var active = _tasks.FindActiveRequest(requestId);
         if (active is not null)
         {
             await WriteJsonAsync(context, 409, RequestActivePayload(requestId, active.Id)).ConfigureAwait(false);
@@ -2375,7 +2484,7 @@ public sealed class BridgeServer : IDisposable
         if (registered is null)
         {
             try { File.Delete(Path.Combine(_tasks.InDir, fileName)); } catch { /* ignore */ }
-            var winner = _tasks.FindActiveCollect(requestId);
+            var winner = _tasks.FindActiveRequest(requestId);
             if (winner is not null)
             {
                 await WriteJsonAsync(context, 409, RequestActivePayload(requestId, winner.Id)).ConfigureAwait(false);
@@ -2404,6 +2513,213 @@ public sealed class BridgeServer : IDisposable
         {
             ["ok"] = true,
             ["request_id"] = requestId,
+            ["file"] = view.File,
+            ["package_id"] = view.Id,
+            ["created_at"] = view.CreatedAt,
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <c>type=task</c>: validates scenario/file name/content type/size, writes the
+    /// content as a normal task file into In and registers the package at once.
+    /// </summary>
+    private async Task HandleHttpTaskCreateAsync(
+        HttpListenerContext context,
+        string ip,
+        string requestId,
+        string? title,
+        string? rawScenario,
+        string? rawFileName,
+        string? rawContent,
+        string? rawContentType)
+    {
+        if (string.IsNullOrWhiteSpace(rawScenario))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "scenario_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (!TaskScenario.TryNormalize(rawScenario, out var scenario, out var scenarioError) ||
+            scenario is null)
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "bad_scenario",
+                detail = scenarioError,
+                allowed = TaskScenario.All,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawFileName))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "file_name_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (!TaskScenario.TryNormalizeFileName(rawFileName, scenario, out var fileName, out var fileNameError) ||
+            fileName is null)
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "bad_file_name",
+                detail = fileNameError,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawContentType))
+        {
+            await WriteJsonAsync(context, 400, new { ok = false, error = "content_type_required" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (!TaskScenario.IsAllowedContentType(fileName, rawContentType))
+        {
+            await WriteJsonAsync(context, 415, new
+            {
+                ok = false,
+                error = "unsupported_media_type",
+                detail = "content_type must be text/csv for .csv or application/json for .json",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (rawContent is null || rawContent.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "content_required",
+                detail = rawContent is null ? null : "content must not be empty",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (!TaskScenario.TryEncodeUtf8(rawContent, out var contentBytes, out var encodingError))
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "bad_content",
+                detail = encodingError,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (contentBytes.Length == 0)
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "content_required",
+                detail = "content must not be empty",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (contentBytes.LongLength > _options.MaxUploadBytes)
+        {
+            await WriteJsonAsync(context, 413, new
+            {
+                ok = false,
+                error = "payload_too_large",
+                limit_bytes = _options.MaxUploadBytes,
+                detail = "task content exceeds the size limit",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        var ext = Path.GetExtension(fileName);
+        if (string.Equals(ext, ".json", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!TaskScenario.TryValidateJsonContent(rawContent, out var contentError))
+            {
+                await WriteJsonAsync(context, 400, new
+                {
+                    ok = false,
+                    error = "bad_content",
+                    detail = contentError,
+                }).ConfigureAwait(false);
+                return;
+            }
+        }
+        else if (TaskScenario.LooksLikeCollectCsv(rawContent))
+        {
+            await WriteJsonAsync(context, 400, new
+            {
+                ok = false,
+                error = "bad_content",
+                detail = "content is a collect request; use type=collect for it",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // Duplicate before writing: the answer carries the package 1С should poll.
+        var active = _tasks.FindActiveRequest(requestId);
+        if (active is not null)
+        {
+            await WriteJsonAsync(context, 409, RequestActivePayload(requestId, active.Id)).ConfigureAwait(false);
+            return;
+        }
+
+        string writtenName;
+        try
+        {
+            writtenName = WriteTaskFile(fileName, contentBytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Error($"Не удалось записать задание «{requestId}» в In", ex);
+            await WriteJsonAsync(context, 500, new
+            {
+                ok = false,
+                error = "write_failed",
+                detail = ex.Message,
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        // Register at once instead of waiting for the watcher's stable-age window.
+        // A duplicate that appeared between the check and the write loses here and
+        // removes its own file.
+        var registered = _tasks.TryRegisterHttpTaskFile(writtenName, requestId, title, scenario);
+        if (registered is null)
+        {
+            try { File.Delete(Path.Combine(_tasks.InDir, writtenName)); } catch { /* ignore */ }
+            var winner = _tasks.FindActiveRequest(requestId);
+            if (winner is not null)
+            {
+                await WriteJsonAsync(context, 409, RequestActivePayload(requestId, winner.Id)).ConfigureAwait(false);
+                return;
+            }
+
+            await WriteJsonAsync(context, 500, new
+            {
+                ok = false,
+                error = "write_failed",
+                detail = "the task file was written but not registered",
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        _tasks.Refresh();
+        var view = _tasks.GetTasks()
+                       .FirstOrDefault(v => string.Equals(v.File, writtenName, StringComparison.OrdinalIgnoreCase))
+                   ?? _tasks.GetTaskView(registered.Id)
+                   ?? registered;
+
+        _ops.Add("scan.task", $"задание «{requestId}» ({scenario})", ip, true, path: view.File);
+        _log.Info($"Задание «{requestId}» ({scenario}) создано по HTTP: {view.File} ({view.Id}).");
+
+        await WriteJsonAsync(context, 201, new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["type"] = TaskKind.Task,
+            ["request_id"] = requestId,
+            ["scenario"] = scenario,
             ["file"] = view.File,
             ["package_id"] = view.Id,
             ["created_at"] = view.CreatedAt,
@@ -2440,7 +2756,7 @@ public sealed class BridgeServer : IDisposable
             return;
         }
 
-        var snapshot = _tasks.GetCollect(requestId!);
+        var snapshot = _tasks.GetRequest(requestId!);
         Dictionary<string, object?>? result = null;
         if (snapshot.Status == CollectStatus.Done && snapshot.ResultPath is { } resultPath)
         {
@@ -2464,6 +2780,8 @@ public sealed class BridgeServer : IDisposable
             ["package_id"] = snapshot.PackageId,
             ["file"] = snapshot.File,
             ["title"] = snapshot.Title,
+            ["kind"] = snapshot.Kind,
+            ["scenario"] = snapshot.Scenario,
             ["claimed"] = PhoneRefDto(snapshot.Claimed),
             ["result_by"] = PhoneRefDto(snapshot.ResultBy),
             ["result"] = result,
@@ -2502,11 +2820,11 @@ public sealed class BridgeServer : IDisposable
             return;
         }
 
-        var outcome = _tasks.ConsumeCollect(requestId!);
+        var outcome = _tasks.ConsumeRequest(requestId!);
         switch (outcome.Status)
         {
             case ConsumeStatus.Deleted:
-                _ops.Add("scan.task.consume", $"результат сбора «{outcome.RequestId ?? requestId}»", ip, true, path: outcome.File);
+                _ops.Add("scan.task.consume", $"результат задания «{outcome.RequestId ?? requestId}»", ip, true, path: outcome.File);
                 await WriteJsonAsync(context, 200, new Dictionary<string, object?>
                 {
                     ["ok"] = true,
@@ -2663,6 +2981,51 @@ public sealed class BridgeServer : IDisposable
             }
 
             throw new IOException("Не удалось подобрать уникальное имя для запроса сбора.");
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { /* ignore */ }
+        }
+    }
+
+    /// <summary>
+    /// Writes an HTTP <c>type=task</c> file into In atomically (hidden temp file,
+    /// flushed, then renamed). A name collision gets a <c>-2</c>, <c>-3</c>… suffix
+    /// before the extension.
+    /// </summary>
+    private string WriteTaskFile(string fileName, byte[] content)
+    {
+        var inDir = _tasks.InDir;
+        Directory.CreateDirectory(inDir);
+
+        var ext = Path.GetExtension(fileName);
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var temp = Path.Combine(inDir, $".tmp-{Guid.NewGuid():N}{ext}");
+
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(content, 0, content.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
+            for (var i = 1; i <= 1000; i++)
+            {
+                var name = i == 1 ? fileName : $"{stem}-{i}{ext}";
+                var final = Path.Combine(inDir, name);
+                try
+                {
+                    File.Move(temp, final);
+                    return name;
+                }
+                catch (IOException) when (File.Exists(final))
+                {
+                    // Same file name: try the next suffix.
+                }
+            }
+
+            throw new IOException("Не удалось подобрать уникальное имя для файла задания.");
         }
         finally
         {
@@ -4126,6 +4489,7 @@ public sealed class BridgeServer : IDisposable
         kind = v.Kind,
         request_id = v.RequestId,
         title = v.Title,
+        scenario = v.Scenario,
         consumed = v.Consumed,
         consumed_at = v.ConsumedAt,
     };

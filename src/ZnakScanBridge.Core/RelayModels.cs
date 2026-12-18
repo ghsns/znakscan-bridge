@@ -102,6 +102,13 @@ public sealed class RelayTaskPayload
 
     [JsonPropertyName("title")]
     public string? Title { get; set; }
+
+    /// <summary>
+    /// Warehouse scenario of an HTTP <c>type=task</c> request (receiving, shipping,
+    /// inventory, returns, pick). Null for ordinary file tasks and collect requests.
+    /// </summary>
+    [JsonPropertyName("scenario")]
+    public string? Scenario { get; set; }
 }
 
 /// <summary>Plaintext received inside a type=result envelope.</summary>

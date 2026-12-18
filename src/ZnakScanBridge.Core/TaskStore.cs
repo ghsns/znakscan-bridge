@@ -137,10 +137,11 @@ public sealed class TaskStore : IDisposable
 
     /// <summary>
     /// Active (<see cref="PackageStatus.Pending"/>/<see cref="PackageStatus.Claimed"/>)
-    /// collect package with this request id, or null. Used by <c>POST /scan/task</c>
-    /// to answer 409 before creating a second file for the same request.
+    /// package with this request id, regardless of kind, or null. Used by
+    /// <c>POST /scan/task</c> to answer 409 before creating a second file for the
+    /// same request.
     /// </summary>
-    public PackageView? FindActiveCollect(string requestId)
+    public PackageView? FindActiveRequest(string requestId)
     {
         if (string.IsNullOrWhiteSpace(requestId))
             return null;
@@ -148,17 +149,20 @@ public sealed class TaskStore : IDisposable
         lock (_gate)
         {
             ScanLocked(_time.GetUtcNow());
-            var state = FindActiveCollectLocked(requestId, exceptId: null);
+            var state = FindActiveRequestLocked(requestId.Trim(), exceptId: null);
             return state is null ? null : ToView(state);
         }
     }
 
+    /// <summary>Backward-compatible alias for <see cref="FindActiveRequest"/>.</summary>
+    public PackageView? FindActiveCollect(string requestId) => FindActiveRequest(requestId);
+
     /// <summary>
-    /// Latest collect package with this request id, including done/consumed/missing
-    /// ones, or null. Public: <c>GET/DELETE /scan/task?request_id=…</c> must see the
-    /// finished request too, not only an active one.
+    /// Latest package with this request id (collect or HTTP task), including
+    /// done/consumed/missing ones, or null. Public: <c>GET/DELETE /scan/task?request_id=…</c>
+    /// must see the finished request too, not only an active one.
     /// </summary>
-    public PackageDetails? FindCollect(string requestId)
+    public PackageDetails? FindRequest(string requestId)
     {
         if (string.IsNullOrWhiteSpace(requestId))
             return null;
@@ -166,38 +170,45 @@ public sealed class TaskStore : IDisposable
         lock (_gate)
         {
             ScanLocked(_time.GetUtcNow());
-            var state = FindCollectLocked(requestId.Trim());
+            var state = FindRequestLocked(requestId.Trim());
             return state is null ? null : ToDetails(state);
         }
     }
 
+    /// <summary>Backward-compatible alias for <see cref="FindRequest"/>.</summary>
+    public PackageDetails? FindCollect(string requestId) => FindRequest(requestId);
+
     /// <summary>
-    /// Collect request status for 1С: no user paths and no secrets, only the request
+    /// Request status for 1С: no user paths and no secrets, only the request
     /// id, the package, the request file name and (when available) the result.
+    /// Works for collect and HTTP <c>type=task</c> packages.
     /// </summary>
-    public CollectSnapshot GetCollect(string requestId)
+    public CollectSnapshot GetRequest(string requestId)
     {
         var id = (requestId ?? "").Trim();
         lock (_gate)
         {
             ScanLocked(_time.GetUtcNow());
-            var state = id.Length == 0 ? null : FindCollectLocked(id);
+            var state = id.Length == 0 ? null : FindRequestLocked(id);
             return state is null
                 ? new CollectSnapshot(CollectStatus.Missing, id.Length == 0 ? null : id,
-                    null, null, null, null, null, null, 0, null, null)
+                    null, null, null, null, null, null, 0, null, null, null, null)
                 : BuildCollectSnapshotLocked(state);
         }
     }
 
+    /// <summary>Backward-compatible alias for <see cref="GetRequest"/>.</summary>
+    public CollectSnapshot GetCollect(string requestId) => GetRequest(requestId);
+
     /// <summary>
-    /// 1С has processed the collect result: delete exactly that
-    /// <c>result_collect_…</c> file from Out and mark the package as consumed.
+    /// 1С has processed the result: delete exactly that result file from Out and
+    /// mark the package as consumed. Works for collect and HTTP task packages.
     /// The package stays in state.json, so a repeated delete answers
     /// <see cref="ConsumeStatus.Already"/> instead of an error. A pending/claimed
     /// request is <see cref="ConsumeStatus.NotReady"/>; the request file in In and
     /// every other result are never touched.
     /// </summary>
-    public ConsumeOutcome ConsumeCollect(string requestId)
+    public ConsumeOutcome ConsumeRequest(string requestId)
     {
         var id = (requestId ?? "").Trim();
         ConsumeOutcome outcome;
@@ -208,7 +219,7 @@ public sealed class TaskStore : IDisposable
         {
             var now = _time.GetUtcNow();
             ScanLocked(now);
-            var state = id.Length == 0 ? null : FindCollectLocked(id);
+            var state = id.Length == 0 ? null : FindRequestLocked(id);
 
             if (state is null)
             {
@@ -251,7 +262,7 @@ public sealed class TaskStore : IDisposable
                 else
                 {
                     var name = Path.GetFileName(path!);
-                    if (!name.StartsWith("result_collect_", StringComparison.OrdinalIgnoreCase))
+                    if (!name.StartsWith("result_", StringComparison.OrdinalIgnoreCase))
                     {
                         // Defensive: never delete anything that is not this result.
                         outcome = new ConsumeOutcome(ConsumeStatus.Failed, state.RequestId ?? id, name, state.Status,
@@ -264,10 +275,10 @@ public sealed class TaskStore : IDisposable
                             File.Delete(path!);
                             state.ConsumedAt = now;
                             _states.Put(state);
-                            if (TrySaveLocked("consume collect"))
+                            if (TrySaveLocked("consume request"))
                             {
                                 notify = true;
-                                _log?.Info($"Результат сбора «{state.RequestId ?? id}» забран 1С и удалён: {name}.");
+                                _log?.Info($"Результат задания «{state.RequestId ?? id}» забран 1С и удалён: {name}.");
                                 outcome = new ConsumeOutcome(ConsumeStatus.Deleted, state.RequestId ?? id, name, state.Status);
                             }
                             else
@@ -298,6 +309,9 @@ public sealed class TaskStore : IDisposable
             RaiseChanged(change);
         return outcome;
     }
+
+    /// <summary>Backward-compatible alias for <see cref="ConsumeRequest"/>.</summary>
+    public ConsumeOutcome ConsumeCollect(string requestId) => ConsumeRequest(requestId);
 
     /// <summary>
     /// Distinct phones seen in queue history (claims and results), newest first.
@@ -373,7 +387,7 @@ public sealed class TaskStore : IDisposable
                 return null;
 
             var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
-            var duplicate = FindActiveCollectLocked(requestId, id);
+            var duplicate = FindActiveRequestLocked(requestId, id);
             if (duplicate is not null)
                 return null;
 
@@ -409,6 +423,122 @@ public sealed class TaskStore : IDisposable
                 _states.Put(state);
                 if (!TrySaveLocked("register collect"))
                     return null;
+            }
+
+            view = ToView(state);
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: true);
+            Interlocked.Increment(ref _version);
+            _signal.Pulse();
+        }
+
+        RaiseChanged(change);
+        return view;
+    }
+
+    /// <summary>
+    /// Registers an HTTP <c>type=task</c> file just written to In by
+    /// <c>POST /scan/task</c>, without waiting for the watcher's stable-age window.
+    /// The package is an ordinary <see cref="TaskKind.Task"/> with the request id,
+    /// title and scenario attached so GET/DELETE and the relay can use it.
+    /// Returns null when the same request id is already active (the caller must
+    /// delete its own file) or the file cannot be read.
+    /// </summary>
+    public PackageView? TryRegisterHttpTaskFile(
+        string fileName,
+        string requestId,
+        string? title,
+        string scenario)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) ||
+            !string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(requestId) ||
+            string.IsNullOrWhiteSpace(scenario))
+            return null;
+
+        PackageChange change;
+        PackageView? view = null;
+        lock (_gate)
+        {
+            var now = _time.GetUtcNow();
+            var path = Path.Combine(_inDir, fileName);
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length <= 0 || fi.Length > _options.MaxTaskFileBytes)
+                return null;
+
+            var sha = TryHash(path, fi);
+            if (sha is null)
+                return null;
+
+            var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
+            var duplicate = FindActiveRequestLocked(requestId, id);
+            if (duplicate is not null)
+                return null;
+
+            var state = _states.Get(id);
+            if (state is null)
+            {
+                state = new PackageState
+                {
+                    Id = id,
+                    FileName = fi.Name,
+                    Size = fi.Length,
+                    Sha256 = sha,
+                    Doc = TaskDocument.ReadFromTaskFile(path) ?? TaskDocument.FromFileName(fi.Name),
+                    Kind = TaskKind.Task,
+                    RequestId = requestId,
+                    Title = title,
+                    Scenario = scenario,
+                    CreatedAt = SafeCreatedAt(fi, now),
+                    FirstSeenAt = now,
+                    Status = PackageStatus.Pending,
+                };
+                _states.Put(state);
+                if (!TrySaveLocked("register http task"))
+                    return null;
+                _log?.Info($"Задание «{requestId}» ({scenario}) создано по HTTP: {fi.Name}.");
+            }
+            else
+            {
+                var dirty = false;
+                if (state.Status == PackageStatus.Missing)
+                {
+                    state.Status = state.ResultReceivedAt is null ? PackageStatus.Pending : PackageStatus.Claimed;
+                    state.ClaimedAt = null;
+                    state.ClaimExpiresAt = null;
+                    state.ClaimedByName = null;
+                    state.RelaySendStartedAt = null;
+                    dirty = true;
+                }
+
+                if (!string.Equals(state.Kind, TaskKind.Task, StringComparison.Ordinal))
+                {
+                    state.Kind = TaskKind.Task;
+                    dirty = true;
+                }
+                if (!string.Equals(state.RequestId, requestId, StringComparison.Ordinal))
+                {
+                    state.RequestId = requestId;
+                    dirty = true;
+                }
+                if (!string.Equals(state.Title, title, StringComparison.Ordinal))
+                {
+                    state.Title = title;
+                    dirty = true;
+                }
+                if (!string.Equals(state.Scenario, scenario, StringComparison.Ordinal))
+                {
+                    state.Scenario = scenario;
+                    dirty = true;
+                }
+
+                if (dirty)
+                {
+                    _states.Put(state);
+                    if (!TrySaveLocked("register http task"))
+                        return null;
+                }
             }
 
             view = ToView(state);
@@ -1458,7 +1588,7 @@ public sealed class TaskStore : IDisposable
                 var id = ComputeId(fi.Name, fi.Length, fi.LastWriteTimeUtc, sha);
                 var state = _states.Get(id);
 
-                if (collect.IsValid && HasActiveCollectLocked(collect.RequestId!, id))
+                if (collect.IsValid && HasActiveRequestLocked(collect.RequestId!, id))
                 {
                     if (_rejectedLogged.Add(path))
                         _log?.Warn($"Файл {fi.Name}: запрос сбора «{collect.RequestId}» уже активен; " +
@@ -1486,6 +1616,16 @@ public sealed class TaskStore : IDisposable
                 }
                 else
                 {
+                    // An HTTP type=task package carries request_id/title/scenario
+                    // without any header in the file itself. Keep that metadata when
+                    // the watcher later sees the same ordinary task file.
+                    var keepHttpTaskMetadata =
+                        !collect.IsValid &&
+                        string.Equals(state.Kind, TaskKind.Task, StringComparison.Ordinal) &&
+                        !string.IsNullOrWhiteSpace(state.RequestId) &&
+                        !string.IsNullOrWhiteSpace(state.Scenario) &&
+                        string.Equals(state.FileName, fi.Name, StringComparison.OrdinalIgnoreCase);
+
                     var dirty = false;
                     if (state.Status == PackageStatus.Missing)
                     {
@@ -1513,8 +1653,15 @@ public sealed class TaskStore : IDisposable
                     }
 
                     var kind = collect.IsValid ? TaskKind.Collect : TaskKind.Task;
-                    var requestId = collect.IsValid ? collect.RequestId : null;
-                    var title = collect.IsValid ? collect.Title : null;
+                    var requestId = collect.IsValid ? collect.RequestId
+                        : keepHttpTaskMetadata ? state.RequestId
+                        : null;
+                    var title = collect.IsValid ? collect.Title
+                        : keepHttpTaskMetadata ? state.Title
+                        : null;
+                    var scenario = collect.IsValid ? null
+                        : keepHttpTaskMetadata ? state.Scenario
+                        : null;
                     if (!string.Equals(state.Kind, kind, StringComparison.Ordinal))
                     {
                         state.Kind = kind;
@@ -1528,6 +1675,11 @@ public sealed class TaskStore : IDisposable
                     if (!string.Equals(state.Title, title, StringComparison.Ordinal))
                     {
                         state.Title = title;
+                        dirty = true;
+                    }
+                    if (!string.Equals(state.Scenario, scenario, StringComparison.Ordinal))
+                    {
+                        state.Scenario = scenario;
                         dirty = true;
                     }
 
@@ -1696,27 +1848,28 @@ public sealed class TaskStore : IDisposable
         return now;
     }
 
-    /// <summary>Another active collect package with the same request_id is not allowed.</summary>
-    private bool HasActiveCollectLocked(string requestId, string exceptId) =>
-        FindActiveCollectLocked(requestId, exceptId) is not null;
+    /// <summary>Another active package (collect or HTTP task) with the same request_id is not allowed.</summary>
+    private bool HasActiveRequestLocked(string requestId, string exceptId) =>
+        FindActiveRequestLocked(requestId, exceptId) is not null;
 
-    private PackageState? FindActiveCollectLocked(string requestId, string? exceptId)
+    private PackageState? FindActiveRequestLocked(string requestId, string? exceptId)
     {
         return _states.All().FirstOrDefault(s =>
             (exceptId is null || !string.Equals(s.Id, exceptId, StringComparison.Ordinal)) &&
-            string.Equals(s.Kind, TaskKind.Collect, StringComparison.Ordinal) &&
+            !string.IsNullOrWhiteSpace(s.RequestId) &&
             string.Equals(s.RequestId, requestId, StringComparison.OrdinalIgnoreCase) &&
             s.Status is PackageStatus.Pending or PackageStatus.Claimed);
     }
 
     /// <summary>
-    /// Latest collect package with this request id, in any state. A request id may
-    /// be reused after ack, so the newest package wins; history stays in state.json.
+    /// Latest package (collect or HTTP task) with this request id, in any state.
+    /// A request id may be reused after ack, so the newest package wins; history
+    /// stays in state.json.
     /// </summary>
-    private PackageState? FindCollectLocked(string requestId)
+    private PackageState? FindRequestLocked(string requestId)
     {
         return _states.All()
-            .Where(s => string.Equals(s.Kind, TaskKind.Collect, StringComparison.Ordinal) &&
+            .Where(s => !string.IsNullOrWhiteSpace(s.RequestId) &&
                         string.Equals(s.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(s => s.FirstSeenAt)
             .ThenByDescending(s => s.CreatedAt)
@@ -1765,7 +1918,9 @@ public sealed class TaskStore : IDisposable
             resultFile,
             resultSize,
             resultSha,
-            resultPath);
+            resultPath,
+            string.IsNullOrWhiteSpace(state.Kind) ? TaskKind.Task : state.Kind,
+            state.Scenario);
     }
 
     private static PhoneRef? PhoneRefOf(string? id, string? name, DateTimeOffset? at)
@@ -1912,7 +2067,8 @@ public sealed class TaskStore : IDisposable
         s.ConsumedAt,
         s.ResultById,
         s.ResultByName,
-        s.ResultAt);
+        s.ResultAt,
+        s.Scenario);
 
     private static bool SameDevice(string? claimedBy, string device) =>
         !string.IsNullOrWhiteSpace(claimedBy) &&

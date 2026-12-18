@@ -32,10 +32,12 @@ public sealed class PackageState
     public string? Doc { get; set; }
     /// <summary><see cref="TaskKind.Task"/> or <see cref="TaskKind.Collect"/> (meta-only request).</summary>
     public string Kind { get; set; } = TaskKind.Task;
-    /// <summary>Collect request id from the In file, unique among active collect packages.</summary>
+    /// <summary>Request id (collect or HTTP <c>type=task</c>), unique among active packages.</summary>
     public string? RequestId { get; set; }
-    /// <summary>Optional human title of a collect request.</summary>
+    /// <summary>Optional human title of a request.</summary>
     public string? Title { get; set; }
+    /// <summary>Warehouse scenario of an HTTP <c>type=task</c> package (receiving, shipping, …).</summary>
+    public string? Scenario { get; set; }
     public DateTimeOffset? DoneAt { get; set; }
     public string? ProcessedPath { get; set; }
     public bool DeletedAfterProcess { get; set; }

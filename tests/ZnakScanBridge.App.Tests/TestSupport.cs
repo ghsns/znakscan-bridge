@@ -42,7 +42,8 @@ internal sealed class TestEnvironment : IDisposable
 {
     private readonly string _root;
 
-    public TestEnvironment(bool withForm = true, bool enableRelay = false, bool relayCodeUsed = false)
+    public TestEnvironment(bool withForm = true, bool enableRelay = false, bool relayCodeUsed = false,
+        bool relayWithPeer = false)
     {
         _root = Path.Combine(Path.GetTempPath(), "znakscan-app-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_root);
@@ -84,6 +85,11 @@ internal sealed class TestEnvironment : IDisposable
                 st.PendingAcks.Add("protocol-message");
                 st.PendingAcksSince = DateTimeOffset.UtcNow;
                 st.EverConnected = relayCodeUsed;
+                if (relayWithPeer)
+                {
+                    st.PhonePublicKey = keys.PublicKey;
+                    st.EverConnected = true;
+                }
             });
         }
 

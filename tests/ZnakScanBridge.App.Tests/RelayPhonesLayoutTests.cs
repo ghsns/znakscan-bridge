@@ -93,4 +93,92 @@ public sealed class RelayPhonesLayoutTests
             }
         });
     }
+
+    [Fact]
+    public void SwitchingToInternetTab_DoesNotThrow_WithPopulatedPhones()
+    {
+        Sta.Run(() =>
+        {
+            using var env = new TestEnvironment(withForm: false);
+            using var form = new MainForm(env.App);
+            form.Show();
+            Application.DoEvents();
+
+            var field = typeof(MainForm).GetField("_relayPhones",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            var list = Assert.IsType<ListView>(field!.GetValue(form));
+            var update = typeof(MainForm).GetMethod("UpdateRelayPhonesList",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            update!.Invoke(form, new object[] { SamplePhones() });
+            Application.DoEvents();
+
+            var tabs = UiTree.Descendants(form).OfType<TabControl>().Single();
+            var relayPage = tabs.TabPages[1];
+            var entered = 0;
+            relayPage.Enter += (_, _) => entered++;
+            tabs.SelectedIndex = 1;
+            Application.DoEvents();
+            Assert.True(entered > 0, "relay tab Enter event was not raised");
+            Assert.True(list.IsHandleCreated, "relay phones list must have a handle after tab switch");
+            Assert.Equal("Устройство", list.Columns[0].Text);
+
+            tabs.SelectedIndex = 0;
+            Application.DoEvents();
+            tabs.SelectedIndex = 1;
+            Application.DoEvents();
+            form.Hide();
+        });
+    }
+
+    /// <summary>
+    /// Регрессия 1.3.44: при первом показе вкладки «Связь через интернет» ListView
+    /// создаёт handle и в OnHandleCreated рассылает SizeChanged; в этот момент
+    /// Items.Count уже равен числу строк, а Items[i] ещё null. Ширины колонок
+    /// нельзя измерять по таким строкам — пересчёт должен быть отложен.
+    /// </summary>
+    [Fact]
+    public void SwitchingToInternetTab_WhileServicesRunning_DoesNotCrashOnListViewHandleCreation()
+    {
+        Sta.Run(() =>
+        {
+            Exception? uiError = null;
+            ThreadExceptionEventHandler handler = (_, e) => uiError = e.Exception;
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += handler;
+            try
+            {
+                using var env = new TestEnvironment(withForm: false, enableRelay: true, relayWithPeer: true);
+                env.App.Config.Update(c => c.RelayEnabled = false);
+                env.App.Start();
+                using var form = new MainForm(env.App);
+                form.Show();
+                Application.DoEvents();
+
+                var tabs = UiTree.Descendants(form).OfType<TabControl>().Single();
+                var relayPage = tabs.TabPages[1];
+                var entered = 0;
+                relayPage.Enter += (_, _) => entered++;
+                var field = typeof(MainForm).GetField("_relayPhones",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var list = Assert.IsType<ListView>(field!.GetValue(form));
+                Assert.True(list.Items.Count > 0, $"expected relay row before tab switch, got {list.Items.Count}");
+                tabs.SelectedIndex = 1;
+                Application.DoEvents();
+                Thread.Sleep(250);
+                Application.DoEvents();
+
+                Assert.True(entered > 0, "relay tab Enter event was not raised");
+                if (uiError is not null)
+                    Assert.Fail(uiError.ToString());
+                Assert.True(list.IsHandleCreated);
+                Assert.Equal("Устройство", list.Columns[0].Text);
+                Assert.True(list.Items.Count > 0, "expected the relay session row before/at tab switch");
+                form.Hide();
+            }
+            finally
+            {
+                Application.ThreadException -= handler;
+            }
+        }, 120000);
+    }
 }

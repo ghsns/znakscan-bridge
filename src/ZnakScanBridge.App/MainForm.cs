@@ -64,6 +64,7 @@ internal sealed class MainForm : DpiForm
     private bool _relayPhonesUpdating;
     private string? _relaySelectedSid;
     private Action? _relayLayout;
+    private bool _relayColumnsLayoutScheduled;
     private readonly QrOverlayPictureBox _relayQr;
     private readonly Label _relayLast;
     private readonly Button _relayCopyCode;
@@ -838,7 +839,7 @@ internal sealed class MainForm : DpiForm
                         {
                             list.Width = width;
                             if (ReferenceEquals(list, _relayPhones))
-                                LayoutRelayPhoneColumns();
+                                ScheduleRelayPhoneColumnsLayout();
                         }
                         else if (child == relayButtons)
                         {
@@ -3449,34 +3450,53 @@ internal sealed class MainForm : DpiForm
     private void LayoutRelayPhoneColumns()
     {
         const int columns = 6;
-        if (_relayPhones.Columns.Count != columns)
+        if (_relayPhonesUpdating || _relayPhones.IsDisposed ||
+            _relayPhones.Columns.Count != columns)
             return;
         var available = _relayPhones.ClientSize.Width;
         if (available <= 0)
             return;
+
+        // OnHandleCreated вставляет колонки в только что созданный ListView и
+        // синхронно рассылает SizeChanged. В этот момент Items.Count уже
+        // равен числу строк, но Items[i] ещё возвращает null. Не измеряем
+        // строки в таком состоянии — повторим после завершения создания окна.
+        if (_relayPhones.IsHandleCreated && _relayPhones.Items.Count > 0 &&
+            _relayPhones.Items[0] is null)
+        {
+            ScheduleRelayPhoneColumnsLayout();
+            return;
+        }
 
         var font = _relayPhones.Font;
         const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
         var desired = new int[columns];
         for (var column = 0; column < columns; column++)
         {
+            var header = _relayPhones.Columns[column];
+            if (header is null)
+                return;
             var needed = TextRenderer.MeasureText(
-                _relayPhones.Columns[column].Text, font,
+                header.Text, font,
                 new Size(int.MaxValue, int.MaxValue), flags).Width;
             foreach (ListViewItem item in _relayPhones.Items)
             {
-                if (column >= item.SubItems.Count)
+                if (item is null || item.SubItems is null || column >= item.SubItems.Count)
                     continue;
-                var text = item.SubItems[column].Text;
-                if (text.Length == 0)
+                var sub = item.SubItems[column];
+                if (sub is null)
+                    continue;
+                var text = sub.Text;
+                if (string.IsNullOrEmpty(text))
                     continue;
                 needed = Math.Max(needed, TextRenderer.MeasureText(
                     text, font, new Size(int.MaxValue, int.MaxValue), flags).Width);
             }
 
-            // 20 px — поля ячейки/заголовка с запасом; минимум 48 px не даёт
-            // колонке «Сверка»/«Код» превратиться в две буквы с многоточием.
-            desired[column] = Math.Max(48, needed + 20);
+            // 14 px — поля ячейки/заголовка; с запасом 20 px шесть колонок на
+            // минимальном окне 900 px уже не влезали и появлялась прокрутка.
+            // Минимум 48 px не даёт колонке превратиться в две буквы с многоточием.
+            desired[column] = Math.Max(48, needed + 14);
         }
 
         var total = desired.Sum();
@@ -3491,8 +3511,34 @@ internal sealed class MainForm : DpiForm
 
         for (var column = 0; column < columns; column++)
         {
-            if (_relayPhones.Columns[column].Width != desired[column])
-                _relayPhones.Columns[column].Width = desired[column];
+            var header = _relayPhones.Columns[column];
+            if (header is not null && header.Width != desired[column])
+                header.Width = desired[column];
+        }
+    }
+
+    /// <summary>
+    /// Откладывает пересчёт колонок до конца текущей обработки сообщения.
+    /// Нужно при SizeChanged во время OnHandleCreated, когда строки ListView
+    /// ещё недоступны. Повторные вызовы до выполнения схлопываются в один.
+    /// </summary>
+    private void ScheduleRelayPhoneColumnsLayout()
+    {
+        if (!IsHandleCreated || IsDisposed || _relayColumnsLayoutScheduled)
+            return;
+        _relayColumnsLayoutScheduled = true;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                _relayColumnsLayoutScheduled = false;
+                if (!IsDisposed)
+                    LayoutRelayPhoneColumns();
+            }));
+        }
+        catch (InvalidOperationException)
+        {
+            _relayColumnsLayoutScheduled = false;
         }
     }
 

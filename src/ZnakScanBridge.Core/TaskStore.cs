@@ -830,6 +830,53 @@ public sealed class TaskStore : IDisposable
     }
 
     /// <summary>
+    /// The phone reported a new operator-visible name inside an encrypted relay
+    /// message: rename the still-active claims of this relay session so the queue
+    /// shows the same name as for a local phone. History (received results and
+    /// operations already written) keeps the name it had at that moment.
+    /// </summary>
+    public int RenameRelayClaims(string ownerId, string? claimName)
+    {
+        var owner = (ownerId ?? "").Trim();
+        if (owner.Length == 0)
+            return 0;
+        var name = string.IsNullOrWhiteSpace(claimName) ? RelayDeviceName : claimName.Trim();
+
+        var updated = 0;
+        PackageChange change;
+        lock (_gate)
+        {
+            ScanLocked(_time.GetUtcNow());
+            foreach (var state in _states.All())
+            {
+                if (state.Status != PackageStatus.Claimed ||
+                    state.ResultReceivedAt is not null ||
+                    !string.Equals(state.ClaimedBy, owner, StringComparison.Ordinal) ||
+                    string.Equals(state.ClaimedByName, name, StringComparison.Ordinal))
+                    continue;
+                state.ClaimedByName = name;
+                _states.Put(state);
+                updated++;
+            }
+
+            if (updated > 0 && !TrySaveLocked("rename relay claims"))
+                updated = 0;
+
+            var views = BuildWaitingViewsLocked();
+            change = BuildChangeLocked(views, force: updated > 0);
+            if (updated > 0)
+            {
+                Interlocked.Increment(ref _version);
+                _signal.Pulse();
+            }
+        }
+
+        if (updated > 0)
+            RaiseChanged(change);
+        return updated;
+    }
+
+    /// <summary>
     /// Startup reconciliation: a relay claim that still carries a send lease or
     /// finite TTL was interrupted before a confirmed POST. Return it to Pending so
     /// the dispatcher can resend it; packages already in relay <c>sent</c> are

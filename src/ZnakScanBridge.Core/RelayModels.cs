@@ -149,6 +149,14 @@ public sealed class RelayResultPayload
     public string? RequestId { get; set; }
 
     /// <summary>
+    /// Operator-visible name of the phone («Приёмка Иван»), sent only inside the
+    /// E2E-encrypted payload. Null/blank in older Android builds and in messages
+    /// that do not carry a name; the Bridge then keeps its previous name.
+    /// </summary>
+    [JsonPropertyName("device_name")]
+    public string? DeviceName { get; set; }
+
+    /// <summary>
     /// Payload discriminator for lookup traffic that reuses <c>type=result</c>:
     /// <c>"lookup_request"</c>. Null for a normal file result.
     /// </summary>

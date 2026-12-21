@@ -82,8 +82,11 @@ public static class RelayLicense
     }
 }
 
-/// <summary>Progress message from the phone: its kind and, for release, the task id.</summary>
-public sealed record RelayProgressMessage(string Kind, string? TaskId);
+/// <summary>
+/// Progress message from the phone: its kind, the task id for release and the
+/// optional operator-visible phone name (decrypted from the E2E payload).
+/// </summary>
+public sealed record RelayProgressMessage(string Kind, string? TaskId, string? DeviceName = null);
 
 /// <summary>
 /// Generic parser for <c>type="progress"</c> payloads. The relay only allows the
@@ -98,6 +101,9 @@ public static class RelayProgress
 
     /// <summary>Phone is back on the internet channel: dispatch tasks to it again.</summary>
     public const string ResumeKind = "resume";
+
+    /// <summary>Phone reports its operator-visible name inside the encrypted payload.</summary>
+    public const string PresenceKind = "presence";
 
     public static RelayProgressMessage? Parse(byte[] plain)
     {
@@ -117,7 +123,8 @@ public static class RelayProgress
 
             return new RelayProgressMessage(
                 kind.Trim().ToLowerInvariant(),
-                GetString(root, "task_id")?.Trim());
+                GetString(root, "task_id")?.Trim(),
+                GetString(root, "device_name"));
         }
         catch (JsonException)
         {

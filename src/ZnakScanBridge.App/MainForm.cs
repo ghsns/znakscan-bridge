@@ -616,12 +616,15 @@ internal sealed class MainForm : DpiForm
             Width = 420,
             Margin = new Padding(0, 0, 0, 6),
         };
-        _relayPhones.Columns.Add("Телефон", 110);
-        _relayPhones.Columns.Add("Код", 100);
-        _relayPhones.Columns.Add("Статус", 120);
-        _relayPhones.Columns.Add("Сверка", 54);
-        _relayPhones.Columns.Add("Передача", 120);
-        _relayPhones.Columns.Add("Трафик", 135);
+        // Ширины ниже — только стартовые: LayoutRelayPhoneColumns() подгоняет
+        // каждую колонку под фактический заголовок/содержимое и ширину списка,
+        // чтобы имена, коды, статусы и трафик не обрезались по умолчанию.
+        _relayPhones.Columns.Add("Устройство", 150);
+        _relayPhones.Columns.Add("Код", 110);
+        _relayPhones.Columns.Add("Статус", 150);
+        _relayPhones.Columns.Add("Сверка", 75);
+        _relayPhones.Columns.Add("Передача", 190);
+        _relayPhones.Columns.Add("Трафик", 150);
         _relayPhones.SelectedIndexChanged += OnRelayPhoneSelected;
         _toolTip.SetToolTip(_relayPhones,
             "Телефоны интернет-режима. У каждого свой код, QR и код сверки. " +
@@ -832,7 +835,11 @@ internal sealed class MainForm : DpiForm
                         if (child is Label { AutoSize: true } label)
                             label.MaximumSize = new Size(width, 0);
                         else if (child is ListView list)
+                        {
                             list.Width = width;
+                            if (ReferenceEquals(list, _relayPhones))
+                                LayoutRelayPhoneColumns();
+                        }
                         else if (child == relayButtons)
                         {
                             relayButtons.Width = width;
@@ -2994,7 +3001,7 @@ internal sealed class MainForm : DpiForm
     private void UpdateRelayPhonesList(IReadOnlyList<RelayPhone> phones)
     {
         var signature = string.Join("|", phones.Select(p =>
-            $"{p.Sid}:{p.Name}:{p.Status.State}:{p.Status.Sas}:{p.Status.ShortCode}:{p.CodeUsed}:" +
+            $"{p.Sid}:{p.Name}:{p.Status.State}:{p.Status.Sparse}:{p.Status.Paused}:{p.Status.Sas}:{p.Status.ShortCode}:{p.CodeUsed}:" +
             $"{p.Status.LastTransferAt:O}:{p.Status.LastTransferName}"));
         if (!string.Equals(_relayPhones.Tag as string, signature, StringComparison.Ordinal))
         {
@@ -3034,6 +3041,7 @@ internal sealed class MainForm : DpiForm
             }
         }
 
+        LayoutRelayPhoneColumns();
         UpdateRelayPhoneTraffic(phones);
         UpdateRelayPhoneSelection(phones);
     }
@@ -3042,13 +3050,21 @@ internal sealed class MainForm : DpiForm
     private void UpdateRelayPhoneTraffic(IReadOnlyList<RelayPhone> phones)
     {
         var bySid = phones.ToDictionary(p => p.Sid, StringComparer.Ordinal);
+        var textChanged = false;
         foreach (ListViewItem item in _relayPhones.Items)
         {
             if (item.Tag is not string sid || !bySid.TryGetValue(sid, out var phone))
                 continue;
 
             if (item.SubItems.Count > 5)
-                item.SubItems[5].Text = RelayTrafficText.Short(phone.Traffic);
+            {
+                var traffic = RelayTrafficText.Short(phone.Traffic);
+                if (!string.Equals(item.SubItems[5].Text, traffic, StringComparison.Ordinal))
+                {
+                    item.SubItems[5].Text = traffic;
+                    textChanged = true;
+                }
+            }
 
             var last = string.IsNullOrWhiteSpace(phone.Status.LastTransferName)
                 ? "Передач ещё не было."
@@ -3057,6 +3073,11 @@ internal sealed class MainForm : DpiForm
                 $"{phone.Name}\n{RelayPhoneStateText(phone.Status)}\n{last}\n" +
                 RelayTrafficText.Detail(phone.Traffic);
         }
+
+        // Трафик обычно приходит уже после первого показа списка: расширяем
+        // колонку под новое значение, чтобы оно не оказалось обрезанным.
+        if (textChanged)
+            LayoutRelayPhoneColumns();
     }
 
     private void UpdateRelayPhoneSelection(IReadOnlyList<RelayPhone> phones)
@@ -3414,6 +3435,64 @@ internal sealed class MainForm : DpiForm
             _recent.Columns[1].Width = (int)(width * 0.18);
             _recent.Columns[2].Width = Math.Max(200, width - _recent.Columns[0].Width -
                                                       _recent.Columns[1].Width);
+        }
+    }
+
+    /// <summary>
+    /// Relay phone table: каждой колонке — ширина под её заголовок и текущие
+    /// значения (имя устройства, код, статус, сверка, передача, трафик), плюс
+    /// запас на поля. Если места больше — делим остаток между колонками; если
+    /// меньше — не сжимаем до обрезки, а оставляем горизонтальную прокрутку.
+    /// Метод идемпотентен: LayoutRelayRight и обновление строк вызывают его
+    /// многократно, в том числе на каждом DPI-масштабе.
+    /// </summary>
+    private void LayoutRelayPhoneColumns()
+    {
+        const int columns = 6;
+        if (_relayPhones.Columns.Count != columns)
+            return;
+        var available = _relayPhones.ClientSize.Width;
+        if (available <= 0)
+            return;
+
+        var font = _relayPhones.Font;
+        const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        var desired = new int[columns];
+        for (var column = 0; column < columns; column++)
+        {
+            var needed = TextRenderer.MeasureText(
+                _relayPhones.Columns[column].Text, font,
+                new Size(int.MaxValue, int.MaxValue), flags).Width;
+            foreach (ListViewItem item in _relayPhones.Items)
+            {
+                if (column >= item.SubItems.Count)
+                    continue;
+                var text = item.SubItems[column].Text;
+                if (text.Length == 0)
+                    continue;
+                needed = Math.Max(needed, TextRenderer.MeasureText(
+                    text, font, new Size(int.MaxValue, int.MaxValue), flags).Width);
+            }
+
+            // 20 px — поля ячейки/заголовка с запасом; минимум 48 px не даёт
+            // колонке «Сверка»/«Код» превратиться в две буквы с многоточием.
+            desired[column] = Math.Max(48, needed + 20);
+        }
+
+        var total = desired.Sum();
+        if (total < available - 4)
+        {
+            var extra = available - 4 - total;
+            var each = extra / columns;
+            var remainder = extra % columns;
+            for (var column = 0; column < columns; column++)
+                desired[column] += each + (column < remainder ? 1 : 0);
+        }
+
+        for (var column = 0; column < columns; column++)
+        {
+            if (_relayPhones.Columns[column].Width != desired[column])
+                _relayPhones.Columns[column].Width = desired[column];
         }
     }
 
@@ -3876,4 +3955,3 @@ internal sealed class MainForm : DpiForm
             : $"{Address} · {InterfaceName}";
     }
 }
-

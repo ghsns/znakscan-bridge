@@ -72,6 +72,8 @@ public sealed class RelaySessionWorker : IDisposable
     private bool _disposed;
     private int _invalidated;
     private RelayStatus _status;
+    /// <summary>Name reported by the phone inside E2E payloads; null for old phones.</summary>
+    private volatile string? _phoneName;
 
     public RelaySessionWorker(
         RelaySession session,
@@ -103,6 +105,7 @@ public sealed class RelaySessionWorker : IDisposable
         _onDeviceKnown = onDeviceKnown;
         _lastActivityUtc = _time.GetUtcNow();
         _startedUtc = _lastActivityUtc;
+        _phoneName = CleanPhoneName(_state.Current.PhoneDisplayName);
 
         _status = BuildStatus(
             string.IsNullOrWhiteSpace(_state.Current.PhonePublicKey) ? RelayState.WaitingPhone : RelayState.Connected,
@@ -115,9 +118,21 @@ public sealed class RelaySessionWorker : IDisposable
     public string Sid => _session.Sid;
     public string StatePath => _state.Path;
 
-    /// <summary>Operator-visible phone name; never sent to the relay.</summary>
-    public string DisplayName =>
-        string.IsNullOrWhiteSpace(_session.Name) ? "Телефон" : _session.Name.Trim();
+    /// <summary>
+    /// Operator-visible phone name; never sent to the relay. Prefer the name the
+    /// phone itself reported inside the encrypted relay messages (same «Имя этого
+    /// сканера» as in LAN mode); older builds fall back to the session label.
+    /// </summary>
+    public string DisplayName
+    {
+        get
+        {
+            var reported = _phoneName;
+            if (!string.IsNullOrWhiteSpace(reported))
+                return reported;
+            return string.IsNullOrWhiteSpace(_session.Name) ? "Телефон" : _session.Name.Trim();
+        }
+    }
 
     /// <summary>Claim owner id, unique per relay session (also used for release on delete).</summary>
     public string OwnerId => "relay:" + _session.Sid;
@@ -909,6 +924,11 @@ public sealed class RelaySessionWorker : IDisposable
             if (progress is null)
                 return; // непривычный progress — тихо игнорируем
 
+            // Имя приходит внутри шифрованного payload, в том числе в отдельном
+            // kind=presence после подключения/переименования. Старый Bridge просто
+            // подтверждает неизвестный kind и ничего не меняет.
+            NotePhoneDeviceName(progress.DeviceName);
+
             // The phone frees its own claim: the package goes back to the pool.
             if (string.Equals(progress.Kind, RelayProgress.ReleaseKind, StringComparison.Ordinal))
             {
@@ -942,6 +962,35 @@ public sealed class RelaySessionWorker : IDisposable
         {
             _log.Warn($"Relay: сообщение progress пропущено ({ex.GetType().Name}).");
         }
+    }
+
+    /// <summary>
+    /// Запоминает имя телефона из расшифрованного E2E-payload. Пустое/отсутствующее
+    /// имя (старые Android) ничего не меняет; смена имени не создаёт новую сессию,
+    /// а переименовывает активные задания этой сессии и следующие записи.
+    /// </summary>
+    private void NotePhoneDeviceName(string? raw)
+    {
+        var name = CleanPhoneName(raw);
+        if (name is null || string.Equals(name, _phoneName, StringComparison.Ordinal))
+            return;
+
+        _phoneName = name;
+        _state.Update(st => st.PhoneDisplayName = name);
+        var renamed = _tasks.RenameRelayClaims(OwnerId, ClaimName);
+        _log.Info($"Relay: телефон сессии {ShortSid(Sid)} сообщил имя «{name}»" +
+                  (renamed > 0 ? $"; переименовано активных заданий: {renamed}." : "."));
+    }
+
+    /// <summary>Same sanitising rules as LAN claims: no control chars, trimmed, ≤64.</summary>
+    private static string? CleanPhoneName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        var cleaned = new string(raw.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length == 0)
+            return null;
+        return cleaned.Length > 64 ? cleaned[..64] : cleaned;
     }
 
     /// <summary>
@@ -1063,6 +1112,10 @@ public sealed class RelaySessionWorker : IDisposable
 
         if (payload is null)
             return true;
+
+        // Имя задаётся на телефоне («Имя этого сканера») и лежит внутри E2E-
+        // конверта; наружу, в поля relay, оно не попадает.
+        NotePhoneDeviceName(payload.DeviceName);
 
         // «Информация о товаре» переиспользует type=result и различается по kind.
         if (string.Equals(payload.Kind, RelayLookupKinds.Request, StringComparison.OrdinalIgnoreCase))

@@ -202,6 +202,12 @@ public sealed class RelayRuntimeState
     public string? PhonePublicKey { get; set; }
     /// <summary>Stable per-installation hash reported by the relay (hmac:…).</summary>
     public string? PhoneDeviceId { get; set; }
+    /// <summary>
+    /// Operator-visible name the phone reported inside its encrypted messages
+    /// («Приёмка Иван»). Null until the first message from a new build; the
+    /// session label remains the fallback for older phones.
+    /// </summary>
+    public string? PhoneDisplayName { get; set; }
     public List<string> Queue { get; set; } = new();
     public List<string> Sent { get; set; } = new();
     public List<string> PendingAcks { get; set; } = new();
@@ -234,6 +240,7 @@ public sealed class RelayRuntimeState
         After = After,
         PhonePublicKey = PhonePublicKey,
         PhoneDeviceId = PhoneDeviceId,
+        PhoneDisplayName = PhoneDisplayName,
         Queue = Queue.ToList(),
         Sent = Sent.ToList(),
         PendingAcks = PendingAcks.ToList(),

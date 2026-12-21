@@ -67,6 +67,21 @@ public sealed class RelayLicenseTests
     }
 
     [Fact]
+    public void Progress_ParsesOptionalDeviceName_InsidePayload()
+    {
+        var parsed = RelayProgress.Parse(Encoding.UTF8.GetBytes(
+            "{\"kind\":\"presence\",\"device_name\":\"Приёмка Иван\"}"));
+
+        Assert.NotNull(parsed);
+        Assert.Equal(RelayProgress.PresenceKind, parsed!.Kind);
+        Assert.Equal("Приёмка Иван", parsed.DeviceName);
+
+        var old = RelayProgress.Parse(Encoding.UTF8.GetBytes("{\"kind\":\"pause\"}"));
+        Assert.NotNull(old);
+        Assert.Null(old!.DeviceName);
+    }
+
+    [Fact]
     public void Parse_DropsUnexpectedSourceAndLongPlan()
     {
         var json =

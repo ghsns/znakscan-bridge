@@ -696,6 +696,147 @@ public sealed class RelayServiceTests
         Assert.Equal(RelayState.Connected, lastSuccess.State);
     }
 
+    [Fact]
+    public async Task ProgressPresence_SetsPhoneName_AndRenamesActiveClaim()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_presence_name.json");
+        Assert.Equal("Телефон 1", f.Relay.Phones.Single().Name);
+
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Equal("Телефон 1 (интернет)", f.Tasks.GetTaskView(task.Id)!.ClaimedByName);
+
+        // Android 0.3.3: имя задано в «Связь с ПК» и приходит внутри E2E-payload.
+        var presence = f.PhoneMessage(RelayLicense.ProgressType, Encoding.UTF8.GetBytes(
+            "{\"kind\":\"presence\",\"device_name\":\"Приёмка Иван\"}"));
+        f.Fake.Inbox.Enqueue(presence);
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Equal("Приёмка Иван", f.Relay.Phones.Single().Name);
+        Assert.Equal("Приёмка Иван", f.Relay.State.PhoneDisplayName);
+        Assert.Equal("Приёмка Иван (интернет)", f.Tasks.GetTaskView(task.Id)!.ClaimedByName);
+        Assert.Single(f.Config.Current.RelaySessions);
+        Assert.Contains(presence.Id, f.Relay.State.Processed);
+        Assert.Contains(f.Fake.Posted, e => e.Type == "ack" && e.AckOf == presence.Id);
+        Assert.Equal(RelayState.Connected, f.Relay.Status.State);
+    }
+
+    [Fact]
+    public async Task ProgressPresence_NameChange_KeepsSession_AndPersists_BlankKeepsOld()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var sid = f.Relay.Phones.Single().Sid;
+
+        f.Fake.Inbox.Enqueue(f.PhoneMessage(RelayLicense.ProgressType, Encoding.UTF8.GetBytes(
+            "{\"kind\":\"presence\",\"device_name\":\"Приёмка Анна\"}")));
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+        Assert.Equal("Приёмка Анна", f.Relay.Phones.Single().Name);
+
+        f.Fake.Inbox.Enqueue(f.PhoneMessage(RelayLicense.ProgressType, Encoding.UTF8.GetBytes(
+            "{\"kind\":\"presence\",\"device_name\":\"Отгрузка Олег\"}")));
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Single(f.Config.Current.RelaySessions);
+        Assert.Equal(sid, f.Relay.Phones.Single().Sid);
+        Assert.Equal("Отгрузка Олег", f.Relay.Phones.Single().Name);
+        Assert.Equal("Отгрузка Олег", f.Relay.State.PhoneDisplayName);
+        Assert.Equal("Отгрузка Олег",
+            new RelayStateFile(f.Temp.Combine("relay-state.json")).ForSession(sid).Current.PhoneDisplayName);
+
+        // Пустое имя и старые сообщения без поля не должны стирать известное имя.
+        f.Fake.Inbox.Enqueue(f.PhoneMessage(RelayLicense.ProgressType, Encoding.UTF8.GetBytes(
+            "{\"kind\":\"presence\",\"device_name\":\"   \"}")));
+        f.Fake.Inbox.Enqueue(f.PhoneMessage(RelayLicense.ProgressType, Encoding.UTF8.GetBytes(
+            "{\"kind\":\"pause\"}")));
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+        Assert.Equal("Отгрузка Олег", f.Relay.Phones.Single().Name);
+        Assert.True(f.Relay.State.Paused);
+    }
+
+    [Fact]
+    public async Task ResultWithDeviceName_UsesItForResultBy_AndNextClaim()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_named_result.json");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+
+        var resultBytes = Encoding.UTF8.GetBytes("{\"ok\":true}");
+        var payload = new RelayResultPayload
+        {
+            TaskId = task.Id,
+            TaskName = task.File,
+            Name = "result.json",
+            ContentType = "application/json",
+            Size = resultBytes.Length,
+            Sha256 = Convert.ToHexString(SHA256.HashData(resultBytes)).ToLowerInvariant(),
+            DataBase64 = Convert.ToBase64String(resultBytes),
+            DeviceName = "Приёмка Мария",
+        };
+        f.Fake.Inbox.Enqueue(f.PhoneMessage("result",
+            JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api)));
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        var view = f.Tasks.GetTaskView(task.Id)!;
+        Assert.Equal("Приёмка Мария", view.ResultByName);
+        Assert.Equal("Приёмка Мария (интернет)", view.ClaimedByName);
+        Assert.Equal("Приёмка Мария", f.Relay.Phones.Single().Name);
+
+        var next = await f.QueueFileAsync("task_relay_named_next.json", "{\"items\":[2]}");
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Equal("Приёмка Мария (интернет)", f.Tasks.GetTaskView(next.Id)!.ClaimedByName);
+    }
+
+    [Fact]
+    public async Task MessagesWithoutDeviceName_KeepSessionLabel_ForOldAndroids()
+    {
+        using var f = new Fixture();
+        var task = await f.JoinAndQueueTaskAsync("task_relay_old_client.json");
+        Assert.Equal("Телефон 1", f.Relay.Phones.Single().Name);
+        Assert.True(await f.Relay.SendNextTaskAsync(CancellationToken.None));
+        Assert.Equal("Телефон 1 (интернет)", f.Tasks.GetTaskView(task.Id)!.ClaimedByName);
+
+        var resultBytes = Encoding.UTF8.GetBytes("{\"ok\":true}");
+        var payload = new RelayResultPayload
+        {
+            TaskId = task.Id,
+            TaskName = task.File,
+            Name = "result.json",
+            ContentType = "application/json",
+            Size = resultBytes.Length,
+            Sha256 = Convert.ToHexString(SHA256.HashData(resultBytes)).ToLowerInvariant(),
+            DataBase64 = Convert.ToBase64String(resultBytes),
+        };
+        f.Fake.Inbox.Enqueue(f.PhoneMessage("result",
+            JsonSerializer.SerializeToUtf8Bytes(payload, JsonDefaults.Api)));
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        Assert.Equal("Телефон 1", f.Relay.Phones.Single().Name);
+        var view = f.Tasks.GetTaskView(task.Id)!;
+        Assert.Equal("Телефон 1", view.ResultByName);
+        Assert.Equal("Телефон 1 (интернет)", view.ClaimedByName);
+    }
+
+    [Fact]
+    public async Task ProgressPresence_SanitizesName_AndLimitsTo64Chars()
+    {
+        using var f = new Fixture();
+        await f.JoinAsync();
+        var raw = "  " + new string('И', 70) + "\u0001  ";
+        var json = JsonSerializer.SerializeToUtf8Bytes(
+            new Dictionary<string, object?> { ["kind"] = "presence", ["device_name"] = raw },
+            JsonDefaults.Api);
+        f.Fake.Inbox.Enqueue(f.PhoneMessage(RelayLicense.ProgressType, json));
+
+        Assert.True(await f.Relay.PollOnceAsync(CancellationToken.None));
+
+        var expected = new string('И', 64);
+        Assert.Equal(expected, f.Relay.Phones.Single().Name);
+        Assert.Equal(expected, f.Relay.State.PhoneDisplayName);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

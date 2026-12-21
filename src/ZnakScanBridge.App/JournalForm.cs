@@ -48,7 +48,7 @@ internal sealed class JournalForm : DpiForm
             HeaderStyle = ColumnHeaderStyle.Nonclickable,
             Margin = new Padding(0),
         };
-        _list.Columns.Add("Время", 80);
+        _list.Columns.Add("Дата и время", 132);
         _list.Columns.Add("Событие", 150);
         _list.Columns.Add("Файл / детали", 380);
         _list.Columns.Add("Устройство", 240);
@@ -114,7 +114,7 @@ internal sealed class JournalForm : DpiForm
         if (_list.Columns.Count != 4)
             return;
         var width = Math.Max(400, _list.ClientSize.Width - 4);
-        _list.Columns[0].Width = (int)(width * 0.10);
+        _list.Columns[0].Width = Math.Max(132, (int)(width * 0.16));
         _list.Columns[1].Width = (int)(width * 0.18);
         _list.Columns[3].Width = (int)(width * 0.27);
         _list.Columns[2].Width = Math.Max(160, width - _list.Columns[0].Width -
@@ -139,7 +139,7 @@ internal sealed class JournalForm : DpiForm
             _list.Items.Clear();
             foreach (var entry in entries)
             {
-                var item = new ListViewItem(entry.Time.ToLocalTime().ToString("HH:mm:ss")) { Tag = entry };
+                var item = new ListViewItem(entry.Time.ToLocalTime().ToString("dd.MM.yy HH:mm:ss")) { Tag = entry };
                 item.SubItems.Add(UiText.KindLabel(entry.Kind));
                 item.SubItems.Add(entry.Detail);
 

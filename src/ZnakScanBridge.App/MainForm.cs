@@ -1687,7 +1687,7 @@ internal sealed class MainForm : DpiForm
             HeaderStyle = ColumnHeaderStyle.Nonclickable,
             Margin = new Padding(0),
         };
-        _recent.Columns.Add("Время", 72);
+        _recent.Columns.Add("Дата и время", 132);
         _recent.Columns.Add("Событие", 150);
         _recent.Columns.Add("Детали", 560);
         _recent.Resize += (_, _) => LayoutListColumns();
@@ -3410,7 +3410,7 @@ internal sealed class MainForm : DpiForm
         if (_recent is { Columns.Count: 3 })
         {
             var width = Math.Max(420, _recent.ClientSize.Width - 4);
-            _recent.Columns[0].Width = (int)(width * 0.10);
+            _recent.Columns[0].Width = Math.Max(132, (int)(width * 0.15));
             _recent.Columns[1].Width = (int)(width * 0.18);
             _recent.Columns[2].Width = Math.Max(200, width - _recent.Columns[0].Width -
                                                       _recent.Columns[1].Width);
@@ -3603,7 +3603,7 @@ internal sealed class MainForm : DpiForm
             _recent.Items.Clear();
             foreach (var op in snapshot)
             {
-                var item = new ListViewItem(op.Time.ToLocalTime().ToString("HH:mm:ss"));
+                var item = new ListViewItem(op.Time.ToLocalTime().ToString("dd.MM.yy HH:mm:ss"));
                 item.SubItems.Add(UiText.KindLabel(op.Kind));
                 var detail = op.Detail;
                 if (!string.IsNullOrWhiteSpace(op.Ip) && op.Ip != "?")
